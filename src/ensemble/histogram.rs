@@ -3,6 +3,8 @@
 //! dedicated bin. Unseen NaNs follow the larger child (right on a tie);
 //! median and quantile trees check for prior NaNs across the training
 //! column, other trees at that node. Infinite features are ordered observations.
+mod auc;
+pub use auc::HistAucSelection;
 mod batch;
 mod bins;
 mod features;
@@ -184,7 +186,7 @@ pub struct HistBoostedTrees {
     pub train_loss: Vec<f64>,
     /// Same convention as `train_loss`, only for a validation holdout.
     pub validation_loss: Option<Vec<f64>>,
-    /// Loss monitoring was enabled, even if every stage was fitted.
+    /// Early stopping was enabled, even if every stage was fitted.
     pub do_early_stopping: bool,
     pub stopped_early: bool,
 }
@@ -247,10 +249,17 @@ impl HistBoostedTrees {
         ))
     }
     fn scores(&self, x: &Matrix) -> Result<Matrix> {
+        self.scores_at(x, self.n_iter())
+    }
+    fn scores_at(&self, x: &Matrix, stage: usize) -> Result<Matrix> {
         check_x(x, self.thresholds.len())?;
+        if stage > self.n_iter() {
+            return Err("requested stage exceeds the fitted iteration count");
+        }
+        let trees = &self.trees[..stage * self.n_trees_per_iteration()];
         let mut scores = start(x.nrows(), &self.init);
-        if !batch::update(x, &mut scores, &self.trees) {
-            update(x, &mut scores, &self.trees);
+        if !batch::update(x, &mut scores, trees) {
+            update(x, &mut scores, trees);
         }
         if scores.iter().any(|v| !v.is_finite()) {
             return Err("histogram prediction overflow");
@@ -292,6 +301,11 @@ impl FittedHistGradientBoostingClassifier {
     }
     pub fn predict_proba(&self, x: &Matrix) -> Result<Matrix> {
         Ok(self.predict_log_proba(x)?.mapv_into(f64::exp))
+    }
+    /// Use the first `stage` complete iterations. Zero selects the initial
+    /// probabilities; `n_iter()` gives the ordinary final prediction.
+    pub fn predict_proba_at(&self, x: &Matrix, stage: usize) -> Result<Matrix> {
+        Ok(log_probabilities(self.scores_at(x, stage)?).mapv_into(f64::exp))
     }
     pub fn predict(&self, x: &Matrix) -> Result<Labels> {
         Ok(self.scores(x)?.map_axis(Axis(1), |r| {
@@ -431,15 +445,20 @@ fn train(
     weights: Option<&Vector>,
     cfg: HistBoostingOptions,
     seeds: HistBoostingSeeds,
+    mut auc: Option<&mut auc::Monitor<'_>>,
 ) -> Result<HistBoostedTrees> {
     cfg.validate()?;
     check_x(x, x.ncols())?;
     sample_weight::check(weights, x.nrows(), Rules::FINITE_MASS)?;
     // Stratification and min_samples_leaf count observations. Cuts, losses
     // and Newton statistics use their weights instead.
-    let mut rows: Vec<_> = (0..x.nrows()).collect();
+    let mut rows: Vec<_> = auc
+        .as_ref()
+        .map_or_else(|| (0..x.nrows()).collect(), |m| m.split.train.clone());
     let stopping = cfg.early_stopping.unwrap_or(rows.len() > 10_000);
-    let held = if stopping && let Some(fraction) = cfg.validation_fraction {
+    let held = if let Some(m) = &auc {
+        m.split.test.clone()
+    } else if stopping && let Some(fraction) = cfg.validation_fraction {
         let classes = match y {
             Target::Classes(labels, k) => Some((labels, k)),
             Target::Numbers(..) => None,
@@ -520,15 +539,25 @@ fn train(
         if let Some(loss) = &mut validation_loss {
             loss.push(y.evaluate(&held, weights, &scores, &mut grad)?);
         }
-        // Keep the last fitted stage. Compare the entire patience window
-        // to the loss immediately before it, including the initial baseline.
-        let history = validation_loss.as_ref().unwrap_or(&train_loss);
+        // Compare against the stage just before the window, including
+        // the baseline. Only the explicit AUC monitor sorts held-out scores.
+        let (history, maximize) = if let Some(m) = &mut auc {
+            (m.record(&scores)?, true)
+        } else {
+            (
+                validation_loss.as_ref().unwrap_or(&train_loss).as_slice(),
+                false,
+            )
+        };
         if stopping && history.len() > cfg.n_iter_no_change {
             let pivot = history.len() - cfg.n_iter_no_change - 1;
-            if history[pivot + 1..]
-                .iter()
-                .all(|&v| v >= history[pivot] - cfg.tol)
-            {
+            if history[pivot + 1..].iter().all(|&v| {
+                if maximize {
+                    v <= history[pivot] + cfg.tol
+                } else {
+                    v >= history[pivot] - cfg.tol
+                }
+            }) {
                 stopped_early = iter + 1 < cfg.max_iter;
                 break;
             }
@@ -662,6 +691,7 @@ impl HistGradientBoostingClassifier {
             weights,
             self.options,
             seeds,
+            None,
         )?;
         Ok(FittedHistGradientBoostingClassifier { model, classes })
     }
@@ -704,7 +734,14 @@ impl HistGradientBoostingRegressor {
         if y.len() != x.nrows() || y.iter().any(|v| !v.is_finite()) {
             return Err("expected one finite target per sample");
         }
-        train(x, Target::Numbers(y, loss), weights, self.options, seeds)
-            .map(FittedHistGradientBoostingRegressor)
+        train(
+            x,
+            Target::Numbers(y, loss),
+            weights,
+            self.options,
+            seeds,
+            None,
+        )
+        .map(FittedHistGradientBoostingRegressor)
     }
 }

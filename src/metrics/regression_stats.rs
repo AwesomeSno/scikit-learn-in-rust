@@ -557,15 +557,7 @@ impl RegressionStats {
         force_finite: bool,
         output_weights: Option<&Vector>,
     ) -> Result<f64> {
-        let values = self.raw_values(metric, force_finite)?;
-        let Some(w) = output_weights else {
-            return Ok(values.mean().unwrap());
-        };
-        let sum = w.sum();
-        if w.len() != values.len() || !sum.is_finite() || sum <= 0. || w.iter().any(|v| *v < 0.) {
-            return Err("expected nonnegative output weights with positive finite mass");
-        }
-        Ok(values.dot(&(w / sum)))
+        average_outputs(self.raw_values(metric, force_finite)?, output_weights)
     }
 
     pub fn variance_weighted(&self, metric: RegressionMetric, force_finite: bool) -> Result<f64> {
@@ -588,6 +580,17 @@ impl RegressionStats {
         let weights = Vector::from_iter(self.outputs.iter().map(|o| o.truth.scatter.ratio(scale)));
         self.average(metric, force_finite, Some(&weights))
     }
+}
+
+pub(super) fn average_outputs(values: Vector, weights: Option<&Vector>) -> Result<f64> {
+    let Some(w) = weights else {
+        return Ok(values.mean().unwrap());
+    };
+    let sum = w.sum();
+    if w.len() != values.len() || !sum.is_finite() || sum <= 0. || w.iter().any(|v| *v < 0.) {
+        return Err("expected nonnegative output weights with positive finite mass");
+    }
+    Ok(values.dot(&(w / sum)))
 }
 
 pub fn r2_score(y: &Vector, predicted: &Vector) -> Result<f64> {
