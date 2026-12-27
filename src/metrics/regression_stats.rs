@@ -2,7 +2,7 @@
 use crate::{
     Axis, Matrix, Result, Vector,
     sample_weight::{self, Rules},
-    sum_squares::Squares,
+    sum_squares::{Scaled, Squares},
 };
 use ndarray::ArrayView2;
 
@@ -28,9 +28,9 @@ fn finite_nonnegative(v: f64) -> bool {
 // constant offset then cancels before any small increments are added.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-struct Moments<S = Squares> {
+struct Moments<S = Scaled> {
     base: f64,
-    offset: f64,
+    offset: S,
     scatter: S,
 }
 
@@ -48,24 +48,41 @@ impl Moments {
             mean += step;
             sum += delta * (delta - step);
         }
-        self.offset = mean / Squares::TINY_SCALE;
+        self.offset = Scaled::offset(mean, Scaled::TINY_BITS);
         self.scatter = Squares::tiny_sum(sum);
     }
 
     fn is_valid(&self) -> bool {
-        self.base.is_finite() & self.offset.is_finite() & self.scatter.valid()
+        self.base.is_finite() & self.offset.valid_offset() & self.scatter.valid()
     }
 
     fn merge<const SCALED: bool>(&mut self, other: Self, fraction: f64, a: f64, b: f64) {
-        let d = (other.base - self.base) + (other.offset - self.offset);
-        self.offset += fraction * d;
-        self.scatter = if SCALED {
-            self.scatter
-                .plus(other.scatter.plus(Squares::correction(a, b, fraction, d)))
+        let delta = other.base - self.base;
+        if !SCALED {
+            let d = delta + (other.offset.unscaled() - self.offset.unscaled());
+            self.offset = Scaled::plain(self.offset.unscaled() + fraction * d);
+            self.scatter = self
+                .scatter
+                .plain_sum(other.scatter.unscaled() + (a * fraction) * d * d);
+            return;
+        }
+        // Work in common units until both the new mean and its contribution
+        // to scatter have been formed. This also works for a one-row shard.
+        if delta == 0. && self.offset == other.offset {
+            self.scatter = self.scatter.plus(other.scatter);
+            return;
+        }
+        let delta = Scaled::plain(delta);
+        let bits = if delta.small() && self.offset.small() && other.offset.small() {
+            Scaled::TINY_BITS
         } else {
-            self.scatter
-                .plain_sum(other.scatter.unscaled() + (a * fraction) * d * d)
+            0
         };
+        let offset = self.offset.in_units(bits);
+        let d = delta.in_units(bits) + (other.offset.in_units(bits) - offset);
+        self.offset = Scaled::offset(offset + fraction * d, bits);
+        let correction = Squares::correction(a, b, fraction, d, bits);
+        self.scatter = self.scatter.plus(other.scatter.plus(correction));
     }
 }
 
@@ -238,7 +255,7 @@ impl RegressionStats {
         } = serde::Deserialize::deserialize(d)?;
         let convert = |m: Moments<f64>| Moments {
             base: m.base,
-            offset: m.offset,
+            offset: Scaled::plain(m.offset),
             scatter: Squares::plain(m.scatter),
         };
         let outputs = outputs

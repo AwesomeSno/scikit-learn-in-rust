@@ -31,6 +31,39 @@ fn reversed_targets_keep_their_units_across_updates_and_merges() -> Result<()> {
 }
 
 #[test]
+fn subnormal_means_survive_single_rows_weights_and_shard_boundaries() -> Result<()> {
+    for s in [f64::from_bits(1), f64::from_bits(1024), f64::MIN_POSITIVE] {
+        let y = array![-s, s, -s, s];
+        let mut online = RegressionStats::default();
+        for &v in &y {
+            online.partial_fit_one(v, -v)?;
+        }
+        let first = array![-s, s, -s];
+        let mut left = RegressionStats::from_vectors(&first, &(-&first))?;
+        #[cfg(feature = "serde")]
+        {
+            left = serde_json::from_slice(&serde_json::to_vec(&left).unwrap()).unwrap();
+        }
+        let last = RegressionStats::from_vectors(&array![s], &array![-s])?;
+        let mut reversed = last.clone();
+        reversed.merge(&left)?;
+        left.merge(&last)?;
+        let weighted = RegressionStats::from_weighted(
+            &array![[-s], [s], [-s]],
+            &array![[s], [-s], [s]],
+            &array![1., 2., 1.],
+        )?;
+        for stats in [online, left, reversed, weighted] {
+            assert_eq!(stats.score(Rmse)?, 2. * s);
+            for metric in [R2, ExplainedVariance] {
+                assert!((stats.score(metric)? + 3.).abs() < 2e-14);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn tiny_columns_match_unit_weights_and_keep_a_constant_bias() -> Result<()> {
     // The smallest representable unit still has a meaningful root and
     // variance ratio. The other outputs exercise ordinary and constant data.
@@ -103,6 +136,9 @@ fn resume_tiny_squares_and_reject_bad_exponents() -> Result<()> {
     assert_eq!(loaded.score(R2)?, -3.);
     let mut bad = serde_json::to_value(&state).unwrap();
     bad["outputs"][0]["squared"]["shift"] = (-4000).into();
+    assert!(serde_json::from_value::<RegressionStats>(bad).is_err());
+    let mut bad = serde_json::to_value(&state).unwrap();
+    bad["outputs"][0]["truth"]["offset"] = serde_json::json!({"value": -0.5, "shift": -4000});
     assert!(serde_json::from_value::<RegressionStats>(bad).is_err());
     Ok(())
 }
