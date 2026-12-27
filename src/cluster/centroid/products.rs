@@ -116,7 +116,9 @@ fn step(x: &Matrix, centers: &Matrix, x_max: f64) -> Option<Matrix> {
             block_start + 2 * MIN_ROWS
         };
         let block = x.slice(s![block_start..end, ..]);
-        let scores = gemm_scores(block, centers)?;
+        // Lloyd reuses these products immediately to accumulate the next
+        // means. A short row can amortize the call below the query cutoff.
+        let scores = crate::accelerate::multiply(block, centers.t())?;
         let rows = block.as_slice()?.chunks_exact(p);
         let products = scores.as_slice()?.chunks_exact(k);
         for (row, scores) in rows.zip(products) {
@@ -152,7 +154,8 @@ pub(super) fn advance(
         || batch.weights.is_some()
         || !x.is_standard_layout()
         || x.nrows() < MIN_ROWS
-        || x.ncols() < 256
+        || x.ncols() < 32
+        || (x.ncols() < 256 && rayon::current_num_threads() != 1)
         || !(8..=64).contains(&centers.nrows())
         || centers.len() > Tiles::MAX_VALUES
     {

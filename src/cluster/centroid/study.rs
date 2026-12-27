@@ -165,6 +165,46 @@ fn moving_winners_rescan_on_ties_and_uncertain_norms() -> Result<()> {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn short_product_steps_preserve_the_ordered_fit() -> Result<()> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            for (n, p) in [(1024, 32), (1797, 64), (3073, 73)] {
+                let x = Matrix::from_shape_fn((n, p), |(i, j)| {
+                    (i % 10) as f64 + ((i * 13 + j * 7) % 19) as f64 / 100.
+                });
+                let initial = x.slice(ndarray::s![..10, ..]).to_owned();
+                let column_major = x.t().as_standard_layout().into_owned().reversed_axes();
+                let plain = Batch::new((&column_major).into(), None)?;
+                let batch = Batch::new((&x).into(), None)?;
+                let mut centers = initial.clone();
+                assert_eq!(
+                    super::products::advance(batch, &mut centers, 8, 0.),
+                    (2, true)
+                );
+                let (want, full, n) = plain.lloyd(initial.clone(), 8, 0.)?;
+                let (got, fit, m) = batch.lloyd(initial, 8, 0.)?;
+                assert_eq!(centers, want);
+                assert_eq!(
+                    (got, fit.rows, fit.inertia, m),
+                    (want, full.rows, full.inertia, n)
+                );
+                // Force an exact tie. Partial sums must not affect the fallback.
+                let mut tied = Matrix::zeros((10, p));
+                assert_eq!(
+                    super::products::advance(batch, &mut tied, 8, 0.),
+                    (0, false)
+                );
+                assert!(tied.iter().all(|&v| v == 0.));
+            }
+            Ok(())
+        })
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn certified_steps_match_ordered_scans_at_both_stopping_rules() -> Result<()> {
     let x = Matrix::from_shape_fn((2049, 257), |(i, j)| {
         (i % 8) as f64 + ((i * 7 + j * 3) % 23) as f64 / 100.
