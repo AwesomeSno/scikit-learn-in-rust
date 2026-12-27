@@ -248,6 +248,7 @@ def control_changes(before, after):
           "Counts compare those two engines only. Each row covers 71 cases.\n")
     print("| Criterion | Passed both | First only | Second only | Neither |")
     print("|---|---:|---:|---:|---:|")
+
     def passes(rows):
         for r in rows:
             criteria = axes(r, "sklearn", candidate="baseline")

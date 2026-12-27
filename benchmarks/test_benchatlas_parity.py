@@ -529,6 +529,23 @@ class ParityTests(unittest.TestCase):
                  if audit.paired(r["trials"], phase, "rust", "baseline")[-1]]
         self.assertEqual(flags, [("fraud", "fit")])
 
+    def test_risk_study_keeps_probabilities_steps_and_pilot_builds(self):
+        host, rows, refs, _, builds = audit.comparison(DATA / "parity-linear.jsonl", "linear")
+        other = audit.comparison(DATA / "parity-hist.jsonl", "hist")
+        self.assertEqual((host, builds), (other[0], other[-1]))
+        self.assertEqual([r["name"] for r in rows], ["fraud", "ieee", "bank", "credit"])
+        for row, ref in zip(rows, refs, strict=True):
+            self.assertEqual(row["quality"]["rust"], ref["quality"]["rust"])
+            self.assertFalse(audit.axes(row, "sklearn")[0])
+            for trial in row["trials"]:
+                for e in audit.report.ENGINES:
+                    oracle = "sklearn" if e == "sklearn" else "rust"
+                    self.assertEqual(trial[e]["iterations"], ref["trials"][0][oracle]["iterations"])
+        self.assertEqual([sum(t["rust"][phase][k] < t["baseline"][phase][k]
+                              for row in rows for t in row["trials"])
+                          for phase in ("fit", "predict") for k in ("cpu_median_ms", "median_ms")],
+                         [17, 16, 11, 7])
+
     def test_short_logistic_batches_cover_all_subject_folds(self):
         head, *trials = audit.records((DATA / "parity-veterans.jsonl").read_bytes())
         check = veterans.check

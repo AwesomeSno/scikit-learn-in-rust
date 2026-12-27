@@ -66,6 +66,58 @@ matched on six weighted binary logistic fits, with and without an
 intercept. We checked the objective, gradient and probabilities against
 independent calculations.
 
+### Single-thread gradients on the risk datasets
+
+**Keep the previous implementation.** Bank used less CPU and elapsed
+time to train in all six pairs. That result did not carry over to
+IEEE-CIS, the most expensive fit. The pilot left all four ranking
+deficits unchanged. In all 24 rounds each engine reproduced its own
+v9 probabilities, scores and optimizer step counts.
+
+The pilot keeps the same row groups and reduction order. A single
+thread reuses one gradient across groups. On IEEE-CIS this reduces
+the partial results from 64 arrays of 37 doubles (18,944 bytes for
+losses and gradients) to one array of 36 doubles (288 bytes) and a
+running loss. This saves little space relative to a 472,431 × 35
+matrix. It also avoids scheduling the groups through Rayon.
+
+Ratios below are **previous experimental Rust / pilot**, median
+[range] of six pairs. Each engine used one warm-up and three timed
+public calls per phase. Scores and steps read **Rust / scikit-learn**.
+
+| Split · metric ↑ | Score | Steps | Fit CPU [range] | Fit elapsed [range] | Prediction CPU [range] | Prediction elapsed [range] |
+|---|---:|---:|---:|---:|---:|---:|
+| Fraud · AP | .737544 / .740412 | 18 / 22 | 1.068 [.982, 1.101] | 1.419 [.868, 3.573] | .959 [.889, 1.194] | .545 [.148, 2.226] |
+| IEEE-CIS · AUC | .768767 / .770620 | 108 / 100 | .960 [.842, 1.108] | 1.039 [.286, 2.913] | .928 [.828, 1.364] | .768 [.352, 3.854] |
+| Bank · AP | .410906 / .410914 | 12 / 12 | 1.063 [1.030, 1.107] | 2.176 [1.289, 3.531] | .982 [.762, 1.065] | .803 [.256, 3.737] |
+| Home Credit · AUC | .737887 / .737893 | 20 / 21 | 1.006 [.911, 1.036] | 1.226 [.403, 2.543] | 1.027 [.837, 1.174] | .649 [.526, 1.290] |
+
+The pilot used less CPU in 17 of 24 fit pairs and less elapsed time
+in 16. The corresponding prediction counts were 11 and 7, although
+the prediction code was unchanged. No phase crossed the two-clock
+regression threshold against the previous wheel on these four splits.
+The [short-call comparison](#short-logistic-fits-on-veterans) below did
+find a regression. These results do not support a general speedup.
+
+The first two columns below give **scikit-learn / pilot** paired
+ratios. The memory columns are medians in MiB, in order **previous
+Rust / pilot / scikit-learn**. Worker peak takes the larger sampled
+phase peak in each round. Each increase uses its own starting RSS.
+
+| Split | Fit CPU / elapsed | Prediction CPU / elapsed | Worker peak | Fit increase | Prediction increase |
+|---|---:|---:|---:|---:|---:|
+| Fraud | 1.066 / .966 | .901 / .068 | 206.17 / 207.00 / 202.17 | 64.48 / 62.70 / 15.02 | 4.23 / 4.40 / .44 |
+| IEEE-CIS | .789 / .944 | .726 / .114 | 351.27 / 343.99 / 265.99 | 264.84 / 258.44 / 107.21 | 36.81 / 20.99 / 20.88 |
+| Bank | 1.135 / .922 | 1.187 / .136 | 100.37 / 101.46 / 137.88 | 16.68 / 16.83 / 2.23 | 3.67 / 3.69 / .03 |
+| Home Credit | 1.046 / .853 | .777 / .066 | 207.09 / 206.96 / 204.96 | 66.73 / 67.30 / 19.12 | 5.36 / 4.23 / .34 |
+
+On IEEE-CIS, scikit-learn used less CPU in all six fits and queries.
+Median training CPU was 1,499 ms versus 1,914 ms in the pilot. Its
+prediction took 3.19 ms of CPU and 4.08 ms elapsed, versus 4.61 and
+59.40 ms. Host contention makes the elapsed difference especially
+hard to interpret. [All trials](parity-linear.jsonl) ·
+[Stopping criteria and ranking quality](solver-stopping.md)
+
 ### Short logistic fits on Veterans
 
 Each of five stratified subject folds uses mirrored training pairs.
@@ -227,6 +279,29 @@ The larger block used less CPU on CIFAR and Fashion; the smaller block
 used less on Arxiv. Every ESC fold fits in one block at either size, yet
 its times varied. Keep the [existing block policy](ridge-query.md).
 [Measurements](parity-costs-labels.jsonl)
+
+#### When two products cancel
+
+We found a two-feature example where switching between dense and CSR
+queries changes the class. Fit `RidgeClassifier(fit_intercept=False)`
+on the two rows of `np.eye(2)` with labels `[0, 1]`. The default penalty
+is one. The two stored slopes have equal magnitude and opposite sign,
+so the exact margin for `[3., 3.]` is zero.
+
+| Build | Dense margin → label | CSR margin → label |
+|---|---:|---:|
+| Previous and proposed Rust | `5.55e-17` → 1 | `0` → 0 |
+| scikit-learn 1.10.0 | `0` → 0 | `1.11e-16` → 1 |
+
+Both libraries select class 1 only for a positive computed margin. A
+product rounded before addition can cancel exactly, while a fused
+multiply-add can retain the rounding error from the first product.
+The result depends on the arithmetic used by each kernel and platform.
+The [regression test](../../tests/test_prepared_input.py) checks that
+preparation preserves each format's computed margins and labels, even
+at large magnitudes. It also checks a zero row and points on either side
+of the boundary. We kept the existing decision rule: applying a fixed
+tolerance would also change some genuinely positive margins.
 
 ### Extra Trees
 
@@ -407,6 +482,7 @@ First, validate the aggregate recordings without the data:
 
 ```sh
 python3 -SB benchmarks/benchatlas_parity_report.py phases docs/research/parity-logistic-phases.jsonl
+python3 -SB benchmarks/benchatlas_parity_report.py linear docs/research/parity-linear.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py hist docs/research/parity-hist.jsonl
 python3 -SB benchmarks/benchatlas_veterans.py docs/research/parity-veterans.jsonl
 python3 -SB benchmarks/benchatlas_cold_rss.py docs/research/parity-cold-rss.jsonl

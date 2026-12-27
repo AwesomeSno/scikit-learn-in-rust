@@ -109,6 +109,35 @@ def test_prepared_ridge_margins_and_first_maximum(n_classes):
         model.decision_function(rust.prepare_input(np.ones((3, 7))))
 
 
+@pytest.mark.parametrize("n_classes", [2, 3, 10, 40])
+@pytest.mark.parametrize("storage", [np.asarray, sparse.csr_matrix])
+def test_ridge_cancellation_retains_the_decision_for_each_storage_format(n_classes, storage):
+    # With an identity design the first two classes tie at [t, t, 0, ...]
+    # in exact arithmetic. Dense and sparse products can round differently.
+    model = rust.RidgeClassifier(fit_intercept=False).fit(np.eye(n_classes), np.arange(n_classes))
+    rows = np.zeros((6, 2 * n_classes))[:, ::2]
+    rows[:4, :2] = np.array([0., 1.5, 3., 1e150])[:, None]
+    rows[4:, :2] = [[3. + 1e-10, 3.], [3., 3. + 1e-10]]
+    q = storage(rows)
+    margins = model.decision_function(q)
+    scores = np.column_stack((-margins, margins)) if n_classes == 2 else margins
+    bound = 16 * np.finfo(float).eps * np.maximum(1., rows[:4, 0])
+    assert np.all(np.abs(scores[:4, 0] - scores[:4, 1]) <= bound)
+    labels = scores.argmax(axis=1)
+    assert_array_equal(labels[[0, 4, 5]], [0, 0, 1])
+    assert_array_equal(model.predict(q), labels)
+    owned = rust.prepare_input(q)
+    if sparse.issparse(q):
+        q.data.fill(0.)
+    else:
+        q.fill(0.)
+    assert_array_equal(model.decision_function(owned), margins)
+    assert_array_equal(model.predict(owned), labels)
+    for call in (rust.prepare_input, model.decision_function, model.predict):
+        with pytest.raises(ValueError):
+            call(q[:0])
+
+
 def test_large_strided_prepared_queries_can_be_shared_after_mutation():
     rng = np.random.default_rng(749)
     raw = rng.normal(size=(8197, 130))

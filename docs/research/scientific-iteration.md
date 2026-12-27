@@ -27,6 +27,7 @@ learning outcomes or higher accuracy from making more attempts.
 | Does the choice of retrieval method improve quality? | [SciFact: fixed BM25, TF-IDF and full-sort controls](leave-one-out-and-retrieval.md#scifact-the-cost-of-changing-ranking-methods) |
 | Where does histogram training spend time? | [Native phase profiles](histogram-sample.md) and [seven paired comparisons](iteration-costs.md#histogram-boosting-gathering-derivatives-once) |
 | How sensitive is agreement to stopping? | [HAR](har-stopping.md) · [Binary ranking, probability scores and CoverType](solver-stopping.md) |
+| Does reusing a gradient help large logistic fits? | [Fraud, IEEE-CIS, Bank and Home Credit](iteration-costs.md#single-thread-gradients-on-the-risk-datasets) |
 | What changes on very short logistic calls? | [Batches of eight fits and 512 predictions across five Veterans folds](iteration-costs.md#short-logistic-fits-on-veterans) |
 | Does changing the forest seed change which score is higher? | [Extra Trees on 20 seeds, including ECG class recall](forest-seeds.md) |
 | What changes when a forest sees constant columns? | [Root partitions, sampling controls and temporal baselines](iteration-parity.md#extra-trees-constant-columns-change-the-comparison) |
