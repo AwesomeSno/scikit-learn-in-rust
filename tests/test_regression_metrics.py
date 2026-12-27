@@ -7,6 +7,14 @@ from sklearn import metrics
 from sklearn_rust import metrics as rust
 
 
+def test_reversed_tiny_targets_do_not_score_as_perfect():
+    s = 2.**-600
+    y = np.array([-s, s, -s, s])
+    assert rust.root_mean_squared_error(y, -y) == 2 * s
+    for score in (rust.r2_score, rust.explained_variance_score):
+        assert_allclose(score(y, -y, force_finite=False), -3., rtol=2e-14)
+
+
 @pytest.mark.parametrize("name", [
     "mean_absolute_error", "mean_squared_error", "root_mean_squared_error",
     "mean_absolute_percentage_error", "mean_pinball_loss", "r2_score", "explained_variance_score",

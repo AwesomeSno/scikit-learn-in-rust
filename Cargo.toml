@@ -35,6 +35,7 @@ full = [
 ]
 
 [dependencies]
+libm = "0.2"
 serde = { version = "1", features = ["derive"], optional = true }
 ndarray = { version = "0.17", features = ["rayon"] }
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }

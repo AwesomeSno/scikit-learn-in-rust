@@ -1,5 +1,5 @@
 //! Least squares, additive ridge statistics and sparse coordinate descent.
-use crate::{Axis, Labels, Matrix, Result, Vector, csr::Features};
+use crate::{Axis, Labels, Matrix, Result, Vector, csr::Features, reduction::roundoff};
 use nalgebra::{DMatrix, DVector};
 use ndarray::{ArrayView1, ArrayView2, Zip, linalg::general_mat_mul, s};
 use rayon::prelude::*;
@@ -156,13 +156,29 @@ impl Ridge {
 
 /// Merge independent shards in any fixed order. Stores O(p²) state for p features.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct RidgeStats {
     count: usize,
     mx: Vector,
     my: f64,
     gram: Matrix,
     rhs: Vector,
+    tail: MeanCorrection,
+}
+
+// A midpoint can fall between adjacent floating-point numbers. Keep the
+// lost fraction for later batches as well as for the current centered product.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+struct MeanCorrection {
+    x: Vector,
+    y: f64,
+}
+
+fn add_to_mean(high: &mut f64, low: &mut f64, delta: f64) {
+    let sum = *high + delta;
+    let residual = *low + roundoff(*high, delta, sum);
+    *high = sum + residual;
+    *low = roundoff(sum, residual, *high);
 }
 
 impl RidgeStats {
@@ -212,8 +228,17 @@ impl RidgeStats {
                 .for_each(|sum, &v, &origin| *sum += v - origin);
         }
         mx /= x.nrows() as f64;
-        mx += &base;
-        let my = y[0] + y.iter().map(|v| v - y[0]).sum::<f64>() / y.len() as f64;
+        let mut low = Vector::zeros(x.ncols());
+        Zip::from(&mut mx)
+            .and(&mut low)
+            .and(base)
+            .for_each(|mean, tail, &origin| add_to_mean(mean, tail, origin));
+        let (mut my, mut y_low) = (y[0], 0.);
+        add_to_mean(
+            &mut my,
+            &mut y_low,
+            y.iter().map(|v| v - y[0]).sum::<f64>() / y.len() as f64,
+        );
         // Center before multiplying, even for inputs with large offsets.
         // Reuse at most 128 KiB (or one wide row) for the centered design.
         let p = x.ncols();
@@ -221,23 +246,31 @@ impl RidgeStats {
         let mut block = Matrix::zeros((rows, p));
         let mut gram = Matrix::zeros((p, p));
         let mut rhs = Vector::zeros(p);
+        let adjusted = low.iter().any(|&v| v != 0.);
         for (features, targets) in x
             .axis_chunks_iter(Axis(0), rows)
             .zip(y.axis_chunks_iter(Axis(0), rows))
         {
             let mut z = block.slice_mut(s![..features.nrows(), ..]);
-            Zip::from(&mut z)
-                .and(features)
-                .and_broadcast(&mx)
-                .for_each(|out, &v, &mean| *out = v - mean);
+            let centered = Zip::from(&mut z).and(features).and_broadcast(&mx);
+            if adjusted {
+                centered
+                    .and_broadcast(&low)
+                    .for_each(|out, &v, &mean, &tail| *out = (v - mean) - tail);
+            } else {
+                centered.for_each(|out, &v, &mean| *out = v - mean);
+            }
             let b = rhs.as_slice_mut().unwrap();
             for (row, &target) in z.as_slice().unwrap().chunks_exact(p).zip(targets) {
-                let residual = target - my;
+                let residual = (target - my) - y_low;
                 for (sum, &value) in b.iter_mut().zip(row) {
                     *sum += value * residual;
                 }
             }
             general_mat_mul(1., &z.t(), &z, 1., &mut gram);
+        }
+        if !crate::finite_matrix(gram.view()) || rhs.iter().any(|v| !v.is_finite()) {
+            return Err("ridge statistics overflow; rescale inputs");
         }
         Ok(Self {
             count: x.nrows(),
@@ -245,6 +278,7 @@ impl RidgeStats {
             rhs,
             mx,
             my,
+            tail: MeanCorrection { x: low, y: y_low },
         })
     }
 
@@ -258,16 +292,28 @@ impl RidgeStats {
             .ok_or("sample count overflow")?;
         let fraction = other.count as f64 / n as f64;
         let weight = self.count as f64 * fraction;
-        let dx = &other.mx - &self.mx;
-        let dy = other.my - self.my;
-        self.gram += &other.gram;
-        for (i, mut row) in self.gram.rows_mut().into_iter().enumerate() {
+        let mut dx = &other.mx - &self.mx;
+        Zip::from(&mut dx)
+            .and(&other.tail.x)
+            .and(&self.tail.x)
+            .for_each(|d, &r, &l| *d += r - l);
+        let dy = (other.my - self.my) + (other.tail.y - self.tail.y);
+        let mut gram = &self.gram + &other.gram;
+        for (i, mut row) in gram.rows_mut().into_iter().enumerate() {
             row.scaled_add(weight * dx[i], &dx);
         }
-        self.rhs += &other.rhs;
-        self.rhs.scaled_add(weight * dy, &dx);
-        self.mx.scaled_add(fraction, &dx);
-        self.my += fraction * dy;
+        let mut rhs = &self.rhs + &other.rhs;
+        rhs.scaled_add(weight * dy, &dx);
+        if !crate::finite_matrix(gram.view()) || rhs.iter().any(|v| !v.is_finite()) {
+            return Err("ridge statistics overflow; rescale inputs");
+        }
+        self.gram = gram;
+        self.rhs = rhs;
+        Zip::from(&mut self.mx)
+            .and(&mut self.tail.x)
+            .and(&dx)
+            .for_each(|mean, tail, &delta| add_to_mean(mean, tail, fraction * delta));
+        add_to_mean(&mut self.my, &mut self.tail.y, fraction * dy);
         self.count = n;
         Ok(())
     }
@@ -292,11 +338,39 @@ impl RidgeStats {
             .ok_or("ill-conditioned system; increase alpha")?
             .solve(&b);
         let coef = Vector::from_iter(w.iter().copied());
-        let intercept = self.my - self.mx.dot(&coef);
+        let intercept = (self.my - self.mx.dot(&coef)) + (self.tail.y - self.tail.x.dot(&coef));
         if !intercept.is_finite() || coef.iter().any(|v| !v.is_finite()) {
             return Err("ridge solution overflow; rescale inputs");
         }
         Ok(LinearModel { intercept, coef })
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for RidgeStats {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        #[serde(rename = "RidgeStats")]
+        struct State<'a> {
+            count: usize,
+            mx: &'a Vector,
+            my: f64,
+            gram: &'a Matrix,
+            rhs: &'a Vector,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tail: Option<&'a MeanCorrection>,
+        }
+        let include =
+            !s.is_human_readable() || self.tail.y != 0. || self.tail.x.iter().any(|&x| x != 0.);
+        State {
+            count: self.count,
+            mx: &self.mx,
+            my: self.my,
+            gram: &self.gram,
+            rhs: &self.rhs,
+            tail: include.then_some(&self.tail),
+        }
+        .serialize(s)
     }
 }
 
@@ -313,6 +387,8 @@ impl<'de> serde::Deserialize<'de> for RidgeStats {
             #[serde(deserialize_with = "crate::matrix_state::read")]
             gram: Matrix,
             rhs: Vector,
+            #[serde(default)]
+            tail: Option<MeanCorrection>,
         }
         let State {
             count,
@@ -320,26 +396,89 @@ impl<'de> serde::Deserialize<'de> for RidgeStats {
             my,
             gram,
             rhs,
+            tail,
         } = State::deserialize(deserializer)?;
         let p = mx.len();
-        if count == 0
-            || p == 0
-            || rhs.len() != p
-            || gram.dim() != (p, p)
-            || !my.is_finite()
-            || mx.iter().chain(&rhs).chain(&gram).any(|v| !v.is_finite())
-            || gram.diag().iter().any(|&v| v < 0.)
-        {
-            return Err(serde::de::Error::custom(
-                "invalid ridge sufficient statistics",
-            ));
-        }
-        Ok(Self {
+        let tail = tail.unwrap_or_else(|| MeanCorrection {
+            x: Vector::zeros(p),
+            y: 0.,
+        });
+        Self {
             count,
             mx,
             my,
             gram,
             rhs,
-        })
+            tail,
+        }
+        .checked()
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl RidgeStats {
+    /// Read a positional binary record saved through 0.14.0, with
+    /// `#[serde(deserialize_with = "RidgeStats::deserialize_legacy")]`.
+    /// Named JSON and CBOR fields already default the missing remainder to zero.
+    pub fn deserialize_legacy<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Legacy {
+            count: usize,
+            mx: Vector,
+            my: f64,
+            #[serde(deserialize_with = "crate::matrix_state::read")]
+            gram: Matrix,
+            rhs: Vector,
+        }
+        let Legacy {
+            count,
+            mx,
+            my,
+            gram,
+            rhs,
+        } = serde::Deserialize::deserialize(d)?;
+        let tail = MeanCorrection {
+            x: Vector::zeros(mx.len()),
+            y: 0.,
+        };
+        Self {
+            count,
+            mx,
+            my,
+            gram,
+            rhs,
+            tail,
+        }
+        .checked()
+        .map_err(serde::de::Error::custom)
+    }
+
+    fn checked(self) -> Result<Self> {
+        let Self {
+            count,
+            mx,
+            my,
+            gram,
+            rhs,
+            tail,
+        } = &self;
+        let p = mx.len();
+        if *count == 0
+            || p == 0
+            || rhs.len() != p
+            || tail.x.len() != p
+            || my + tail.y != *my
+            || mx.iter().zip(&tail.x).any(|(&m, &r)| m + r != m)
+            || gram.dim() != (p, p)
+            || !my.is_finite()
+            || mx.iter().chain(rhs).chain(gram).any(|v| !v.is_finite())
+            || gram.diag().iter().any(|&v| v < 0.)
+        {
+            return Err("invalid ridge sufficient statistics");
+        }
+        Ok(self)
     }
 }

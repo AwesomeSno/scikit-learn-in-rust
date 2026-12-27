@@ -21,8 +21,8 @@ pub use voting_classifier::{
 
 mod histogram;
 pub use histogram::{
-    FittedHistGradientBoostingClassifier, FittedHistGradientBoostingRegressor, HistBoostedTrees,
-    HistBoostingOptions, HistBoostingSeeds, HistGradientBoostingClassifier,
+    FittedHistGradientBoostingClassifier, FittedHistGradientBoostingRegressor, HistAucSelection,
+    HistBoostedTrees, HistBoostingOptions, HistBoostingSeeds, HistGradientBoostingClassifier,
     HistGradientBoostingRegressor, HistNode, HistRegressionLoss, HistTree,
 };
 

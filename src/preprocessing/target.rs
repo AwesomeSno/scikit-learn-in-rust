@@ -3,7 +3,7 @@
 use super::LabelEncoder;
 use crate::{
     Array2, Labels, Matrix, Result, Vector, check_folds, mt19937::Mt19937, stratified_ids,
-    validation_range,
+    sum_squares::Squares, validation_range,
 };
 use std::cmp::Ordering;
 
@@ -74,7 +74,7 @@ fn compare<T: PartialOrd>(a: &T, b: &T) -> Ordering {
 struct Stats {
     n: usize,
     mean: f64,
-    m2: f64,
+    m2: Squares,
 }
 
 impl Stats {
@@ -91,7 +91,10 @@ impl Stats {
         Self {
             n,
             mean: self.mean + delta * r,
-            m2: self.m2 + b.m2 + delta * delta * (self.n as f64 * r),
+            m2: self
+                .m2
+                .plus(b.m2)
+                .plus(Squares::weighted(self.n as f64 * r, delta)),
         }
     }
 
@@ -102,11 +105,13 @@ impl Stats {
         let n = self.n as f64;
         let weight = if let Some(s) = smooth {
             n / (n + s)
-        } else if prior.m2 == 0. {
+        } else if prior.m2.is_zero() {
             return prior.mean;
         } else {
-            let variance = prior.m2 / prior.n as f64;
-            variance / (variance + self.m2 / n / n)
+            // Divide the centered sums before normalizing by counts. Either
+            // population variance alone can be too small to represent.
+            let relative = self.m2.ratio(prior.m2) * (prior.n as f64 / n);
+            n / (n + relative)
         };
         self.mean * weight + prior.mean * (1. - weight)
     }
@@ -130,7 +135,12 @@ fn aggregate(
             let delta = v - part.mean;
             part.n += 1;
             part.mean += delta / part.n as f64;
-            part.m2 += delta * (v - part.mean);
+            // Use the same centered correction as merging a singleton.
+            // Each fold keeps its own units; no held-out label sets the scale.
+            if part.n > 1 {
+                let weight = (part.n - 1) as f64 / part.n as f64;
+                part.m2 = part.m2.plus(Squares::weighted(weight, delta));
+            }
         }
         scratch.push((group.len(), all, part));
         all = all.merge(part);
@@ -316,7 +326,7 @@ impl<T: PartialOrd + Clone> TargetEncoder<T> {
                 |_, f, train| priors[c * count + f] = train,
             );
             means[c] = globals[c].mean;
-            if !means[c].is_finite() || !globals[c].m2.is_finite() {
+            if !means[c].is_finite() || !globals[c].m2.valid() {
                 return Err("target moments overflow");
             }
         }
@@ -363,8 +373,17 @@ impl<T: PartialOrd + Clone> TargetEncoder<T> {
                     }
                 }
             }
+            if table.iter().any(|v| !v.is_finite()) {
+                return Err("non-finite target encoding");
+            }
             categories.push(keys);
             encodings.push(table);
+        }
+        if output
+            .as_ref()
+            .is_some_and(|z| z.iter().any(|v| !v.is_finite()))
+        {
+            return Err("non-finite cross-fitted target encoding");
         }
         let fit = TargetMap {
             categories,
