@@ -95,10 +95,26 @@ with replacement from sampling without replacement within one library.
 | Shuttle 43 | −.004578 (4) | −.001591 (3) | −.004046 (4) | −.000006 (6) |
 | Shuttle 44 | +.000316 (6) | +.000010 (6) | −.000659 (6) | −.000330 (4) |
 
-On AnnThyroid 42 with replacement, Rust AP ranged from .287194 to
-.433946 and scikit-learn from .289484 to .418741. The paired difference
-ranged from −.102903 to +.072110. The distributions overlap, and
-partitions of the same dataset share observations. The default remains
+The next table keeps replacement on and separates each historical
+control (forest seed equal to the split number) from the twelve new
+seeds. The range is the minimum and maximum AP over the twelve fits.
+Each engine won at least three times on every split. Subtracting the
+two medians need not recover the median paired difference above.
+
+| Split | Control AP, Rust / scikit-learn | Rust median [range] | scikit-learn median [range] |
+|---|---:|---:|---:|
+| AnnThyroid 42 | .285304 / .331932 | .33864 [.28719, .43395] | .34159 [.28948, .41874] |
+| AnnThyroid 43 | .307204 / .350106 | .34791 [.33140, .37976] | .35198 [.31359, .39183] |
+| AnnThyroid 44 | .330511 / .319259 | .30943 [.27891, .39245] | .30351 [.25439, .42012] |
+| Shuttle 42 | .977413 / .984915 | .97693 [.97435, .98540] | .97747 [.97007, .98869] |
+| Shuttle 43 | .970213 / .966294 | .97561 [.96560, .98974] | .98096 [.95627, .98657] |
+| Shuttle 44 | .979068 / .959005 | .97120 [.95560, .98289] | .97226 [.95597, .98032] |
+
+The paired difference on AnnThyroid 42 ranged from −.102903 to
++.072110. Partitions of the same dataset share observations. The
+[split tests](../../tests/test_forest_controls.py) check that duplicate
+vectors stay together, relabelling leaves both partitions unchanged,
+and a changed control stops the sweep. The default remains
 `True` in Rust and `False` in scikit-learn. Pass an explicit value to
 compare like with like. No seed or threshold was chosen on the holdouts.
 The [recording](parity-isolation.jsonl) and report below include all
@@ -189,10 +205,13 @@ table = metrics.confusion_matrix(y, pred, labels=["elm", "oak", "fir"],
 assert table.tolist() == [[0., 0., 0.], [.6, .4, 0.], [0., 0., 0.]]
 ```
 
-Supply finite, nonnegative weights with positive total mass. The matrix
+Use nonempty label vectors for the two counts. The confusion matrix
+also accepts single-column inputs. Supply finite, nonnegative weights
+with positive total mass, including for raw counts. The matrix
 uses signed 64-bit counts for integer weights and doubles for fractional
 weights or normalized results. Empty rows and columns divide to zero.
-The library rejects an integer total beyond the signed 64-bit range.
+Repeated labels map to their last requested position. The library
+rejects a retained integer total beyond the signed 64-bit range.
 `zero_one_loss` sums mistakes directly: when a correct answer weighs
 `2**60` and a mistake weighs one, the raw error is still one. Subtraction
 from a rounded total can lose it.

@@ -1,6 +1,7 @@
 """Offline invariants for the fixed-split forest diagnostics."""
 import importlib
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 
@@ -65,6 +66,32 @@ def test_anomaly_split_is_fixed_and_control_failure_stops_before_sweep(controls)
     with pytest.raises(ValueError, match="changed split"):
         controls.isolate(case, frozen, engines)
     assert len(fits) == 2
+
+
+def test_anomaly_partitions_keep_duplicates_together_and_ignore_labels(controls):
+    pytest.importorskip("pandas")
+    from atlas.tabular import anomalies
+
+    # Every feature vector has two labels. Changing even the held-out
+    # prevalence must leave training membership and query order unchanged.
+    x = np.repeat(np.arange(60.).reshape(20, 3), 2, axis=0)
+
+    def splits(y):
+        data = BytesIO()
+        np.savez(data, X=x, y=y)
+        data.seek(0)
+        return list(anomalies("shuttle", data, {}))
+
+    original = splits(np.arange(len(x)) % 2)
+    relabelled = splits(np.zeros(len(x)))
+    assert [case.seed for case in original] == [42, 43, 44]
+    for case, other in zip(original, relabelled, strict=True):
+        assert case.y is other.y is None
+        assert case.naive == .5 and other.naive == 0.
+        assert case.x.shape == (32, 3) and case.q.shape == (8, 3)
+        assert not set(map(tuple, case.x)).intersection(map(tuple, case.q))
+        assert_array_equal(case.x, other.x)
+        assert_array_equal(case.q, other.q)
 
 
 def test_leaf_counts_include_conflicting_training_labels(controls):

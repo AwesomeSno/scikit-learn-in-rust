@@ -216,6 +216,31 @@ class ParityTests(unittest.TestCase):
                          [4, 4, 2, 8])
         self.assertEqual(sum(r["shape"][2] for r in audit.cost_cases("labels", rows)), 70603)
 
+    def test_har_and_lloyd_reproduce_the_original_v6_controls(self):
+        path = DATA / "benchatlas-v6/screen.jsonl"
+        self.assertEqual(audit.sha256(path.read_bytes()).hexdigest(),
+                         "c61803df3509fe35822d01e78011bc091ade23b7088f6ece69461c90b8250bc0")
+        old, before = audit.recording(path)
+        host, after = audit.reference()
+        for key in ("threads", "seed", "sklearn", "numpy", "scipy", "rounds", "repeats"):
+            self.assertEqual(old[key], host[key])
+
+        def controls(rows):
+            for row in rows:
+                if row["model"] == "cluster" or (row["name"], row["model"]) == ("har", "linear"):
+                    # Keep both engines' hashes and fit diagnostics. Only the
+                    # PCA timer, measurements and binary identities may differ.
+                    row["source"].pop("shared_pca_ms", None)
+                    for trial in row["trials"]:
+                        for run in trial.values():
+                            for field in ("fit", "predict", "extension_sha256", "wrapper_sha256"):
+                                run.pop(field, None)
+                    yield row
+
+        expected = list(controls(before))
+        self.assertEqual(len(expected), 6)
+        self.assertTrue(audit.same(expected, list(controls(after))))
+
     def test_first_replay_keeps_the_closed_prefix_and_all_frozen_predictions(self):
         path = DATA / "parity-replay-previous.jsonl"
         lines = path.read_bytes().splitlines(keepends=True)
@@ -242,6 +267,9 @@ class ParityTests(unittest.TestCase):
         self.validate(partial, dict(h, rounds=2), rows[:1], "rounds")
         self.validate(partial, dict(h, screen_sha256="a" * 64), rows[:1], "wrong reference")
         self.validate(partial, h, [rows[1]], "changed (name|model)")
+        bad = deepcopy(rows[:1])
+        bad[0]["trials"][0]["rust"]["fit"]["cpu_median_ms"] += 1e-12
+        self.validate(partial, h, bad, "phase times")
 
     def test_replay_stability_separates_control_from_candidate_changes(self):
         _, rows, _, _, _ = audit.comparison(DATA / "parity-replay-previous.jsonl", "screen")
@@ -302,6 +330,30 @@ class ParityTests(unittest.TestCase):
         pair["sklearn"]["fit"]["cpu_median_ms"] = .7
         row["quality"]["rust"]["score"] += 1.
         self.assertFalse(audit.fast_cases([row], "fit", 10))
+
+    def test_joint_sensitivity_keeps_both_phase_clocks_and_full_scores_separate(self):
+        _, rows = audit.reference()
+        strict = audit.joint_on_both_clocks(rows, unrounded=True)
+        self.assertEqual(len(strict), 24)
+        self.assertLess(strict, audit.joint_on_both_clocks(rows))
+        # A small RMSE change can preserve the six-decimal tie. A CPU
+        # tie on either phase still fails the two-clock comparison.
+        row = deepcopy(rows[3])
+        self.assertEqual(row["metric"], "rmse")
+        pair, = row["trials"]
+        for phase in ("fit", "predict"):
+            pair["rust"][phase].update(median_ms=1., cpu_median_ms=1., peak_mib=1.)
+            pair["sklearn"][phase].update(median_ms=2., cpu_median_ms=2., peak_mib=2.)
+        row["quality"]["rust"]["score"] = 1.00000001
+        row["quality"]["sklearn"]["score"] = 1.
+        self.assertEqual(audit.joint_on_both_clocks([row]), {1})
+        self.assertFalse(audit.joint_on_both_clocks([row], unrounded=True))
+        for phase in ("fit", "predict"):
+            pair["rust"][phase]["cpu_median_ms"] = 2.
+            self.assertFalse(audit.joint_on_both_clocks([row]))
+            pair["rust"][phase]["cpu_median_ms"] = 1.
+        row["model"] = "online"
+        self.assertFalse(audit.joint_on_both_clocks([row]))
 
     def test_repeated_speedups_distinguish_rounded_quality_and_longer_workflows(self):
         _, rows, refs, _, _ = audit.comparison(DATA / "parity-replay-previous.jsonl", "screen")
@@ -386,7 +438,8 @@ class ParityTests(unittest.TestCase):
         audit.validate_phase(noop, noop=True)
         for bad in (noop, dict(sample, trials_ms=[2., 3., float("inf")]),
                     dict(sample, median_ms=2.), dict(sample, cpu_trials_ms=[1., 3.]),
-                    dict(sample, extra_mib=3.), dict(sample, baseline_mib=-1.)):
+                    dict(sample, cpu_trials_ms=[True, 2., 3.]), dict(sample, extra_mib=3.),
+                    dict(sample, baseline_mib=-1.), dict(sample, baseline_mib=True, extra_mib=11.)):
             with self.assertRaises(ValueError):
                 audit.validate_phase(bad)
 
@@ -433,6 +486,11 @@ class ParityTests(unittest.TestCase):
             self.validate(fn, h, rows, reason)
 
         changed("isolation", audit.forest, lambda r: r[1]["trials"][3].update(bootstrap=True), "policy")
+        changed("isolation", audit.forest, lambda r: r[0]["trials"][0].update(seed=False), "seed")
+        changed("isolation", audit.forest, lambda r: r[0]["options"].update(bootstrap=1), "control")
+        changed("isolation", audit.forest, lambda r: r[0]["controls"]["rust"].update(score=.5), "control")
+        changed("isolation", audit.forest, lambda r: r[0]["trials"][0]["results"]["rust"].update(ap=True),
+                "average precision")
         changed("isolation", audit.forest, lambda r: r.pop(), "missing forest")
         changed("extra", audit.forest, lambda r: r[0]["trials"][0]["results"]["rust"]["leaves"].pop(),
                 "tree aggregates")

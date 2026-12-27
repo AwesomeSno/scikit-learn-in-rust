@@ -50,6 +50,17 @@ def test_binary_counts_match_reference_with_zero_weight_rows(normalize, weights)
                     getattr(api, name)(y, pred, **opts)
 
 
+@pytest.mark.parametrize("fn", [rust.accuracy_score, rust.zero_one_loss])
+def test_count_modes_keep_the_vector_contract(fn):
+    y = np.array([1, 0, 1])
+    for normalize in (True, False):
+        for invalid in (y[:0], y[:, None], np.column_stack([y, 1 - y])):
+            with pytest.raises(ValueError):
+                fn(invalid, invalid, normalize=normalize)
+        with pytest.raises(TypeError):
+            fn(y, y, normalize)
+
+
 @pytest.mark.parametrize("w", [None, [2, 3, 5, 7], [1., .25, 0., 1.5], [0] * 4])
 @pytest.mark.parametrize("norm", [None, "true", "pred", "all"])
 @pytest.mark.parametrize("labels", [None, ["elm", "oak", "fir"]])

@@ -43,6 +43,12 @@ elapsed times for predictions and updates. Phase CPU and RSS
 increase counts therefore cover 69 cases. The starting RSS of each
 phase includes retained allocations from earlier work.
 
+We also count joint wins under two stricter rules on those 69 batch
+cases. First require lower process CPU time as well as lower elapsed
+time for **both** phases. Then compare the unrounded primary scores.
+These checks show how many wins depend on clock choice or rounding.
+The four original requirements and their targets stay fixed.
+
 One round can detect a changed split or prediction. The host
 experienced heavy load, swap pressure and intermittent pauses reading
 data. Timing differences can reflect contention. Use the six-round
@@ -99,6 +105,14 @@ The second uses `7260e4da`, with the opt-in metrics and owned inputs.
 Both replays use the ordinary array interface. They exclude the
 experimental Lloyd, gradient, histogram and sparse-pair changes.
 See the [build identities](iteration-costs.md#reproduction).
+
+The [original v6 cases](benchatlas-v6/screen.jsonl) in issues
+[#688](https://github.com/dmoliveira/scikit-learn-in-rust/issues/688)
+and [#689](https://github.com/dmoliveira/scikit-learn-in-rust/issues/689)
+also match v9. For the five K-means cases and HAR logistic regression,
+the [offline test](../../benchmarks/test_benchatlas_parity.py) compares
+both engines' inputs, settings, scores, prediction hashes, warnings and
+fit diagnostics after excluding timings, RSS and build identities.
 
 The original recorder and scorer remain available. Relative to the
 frozen v9 runner sources, only the full replay's version selection

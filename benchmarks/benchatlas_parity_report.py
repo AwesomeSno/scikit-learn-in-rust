@@ -45,7 +45,18 @@ def recording(path):
     # Reject duplicate keys, truncated writes and nonstandard numeric constants
     # before the historical loader checks timings, quality and worker identities.
     records(path.read_bytes())
-    return report.load([path])
+    host, rows = report.load([path])
+    # The historical loader accepts close cached medians. Check exact
+    # reconstruction before deciding who crossed a time or memory cutoff.
+    for row in rows:
+        for trial in row["trials"]:
+            for run in trial.values():
+                online = row["model"] == "online"
+                if online:
+                    validate_clock(run["replay"], "cpu_", host["repeats"])
+                for phase in (run["fit"], run["predict"], *run.get("csr_conversion", {}).values()):
+                    validate_phase(phase, repeats=host["repeats"], cpu=not online)
+    return host, rows
 
 
 def check_study(head, script):
@@ -60,7 +71,7 @@ def check_study(head, script):
     }
     require(all(head.get(k) == reference[k] for k in ("cpu", "python", "numpy", *versions[script])),
             "changed study environment")
-    require(head["threads"] == 1 and head["screen"] == V9 == sha256(FROZEN.read_bytes()).hexdigest()
+    require(same(head["threads"], 1) and head["screen"] == V9 == sha256(FROZEN.read_bytes()).hexdigest()
             and head["script"] == sha256(Path(__file__).with_name(script).read_bytes()).hexdigest(),
             "unexpected study protocol")
     if script in ("benchatlas_forest_controls.py", "benchatlas_time_controls.py"):
@@ -178,6 +189,15 @@ def clock_ratios(frozen, rows):
             if ref["model"] != "online" and report.cpu_time(ref, "sklearn", "fit") >= 50]
 
 
+def joint_on_both_clocks(rows, *, unrounded=False):
+    """Stricter sensitivity check on batch cases with two separate CPU readings."""
+    return {i for i, row in enumerate(rows, 1)
+            if row["model"] != "online" and not gaps(row)
+            and all(report.cpu_time(row, "rust", p) < report.cpu_time(row, "sklearn", p)
+                    for p in ("fit", "predict"))
+            and (not unrounded or quality_counts([row], None)[2] == 0)}
+
+
 def ledger(screens):
     """List the same case across screens; never pool timings or count it twice."""
     names = list(screens)
@@ -204,6 +224,9 @@ def ledger(screens):
     for axis, label in enumerate(("Quality at least as high", "Faster fit", "Faster prediction", "Lower peak")):
         counts(label, ({i for i, r in enumerate(rows) if axes(r, "sklearn")[axis]} for rows in screens.values()))
     counts("All four", ({i for i, r in enumerate(rows) if not gaps(r)} for rows in screens.values()))
+    counts("All four and lower CPU in both phases", (joint_on_both_clocks(rows) for rows in screens.values()))
+    counts("Also retain unrounded quality", (joint_on_both_clocks(rows, unrounded=True)
+                                            for rows in screens.values()))
     for phase in ("fit", "predict"):
         counts(f"{phase}: lower CPU", ({i for i, r in enumerate(rows) if r["model"] != "online"
                                        and report.cpu_time(r, "rust", phase) < report.cpu_time(r, "sklearn", phase)}
@@ -327,7 +350,10 @@ def replays(before, after):
     result = ledger(screens)
     print("\nThe first five rows and worker peak cover 71 cases. The others cover 69 batch cases. "
           "The last column counts the same cases across all three screens. Projections use one fit.\n")
-    print("## Primary score sensitivity\n")
+    strict = set.intersection(*(joint_on_both_clocks(rs, unrounded=True) for rs in screens.values()))
+    print("Joint wins that also retained unrounded quality and used less CPU in both phases "
+          "in every screen (case numbers):", ", ".join(f"{n:02d}" for n in sorted(strict)) or "None")
+    print("\n## Primary score sensitivity\n")
     print("Rust better / tied / worse than scikit-learn. The six-decimal comparison determines joint wins.\n")
     print("| Screen | Six decimals | Eight decimals | Unrounded |")
     print("|---|---:|---:|---:|")
@@ -432,14 +458,20 @@ def validate_pairs(trials, engines, rng=None):
                 require(list(a) == order, "changed seeded engine order")
 
 
-def validate_phase(values, *, noop=False):
-    for field in ("", "cpu_"):
-        times = values[field + "trials_ms"]
-        require(len(times) == 3 and all(isfinite(t) and (t >= 0 if noop else t > 0) for t in times)
-                and median(times) == values[field + "median_ms"], "invalid phase times")
-    require(0 < values["baseline_mib"] <= values["peak_mib"] < float("inf")
-            and values["peak_mib"] - values["baseline_mib"] == values["extra_mib"] >= 0,
-            "invalid phase RSS")
+def validate_clock(values, prefix, repeats, noop=False):
+    times, cached = values[prefix + "trials_ms"], values[prefix + "median_ms"]
+    require(isinstance(times, list) and len(times) == repeats and type(cached) in (int, float)
+            and all(type(t) in (int, float) and isfinite(t) and (t >= 0 if noop else t > 0) for t in times)
+            and median(times) == cached, "invalid phase times")
+
+
+def validate_phase(values, *, noop=False, repeats=3, cpu=True):
+    validate_clock(values, "", repeats, noop)
+    if cpu:
+        validate_clock(values, "cpu_", repeats, noop)
+    start, peak, extra = (values[k] for k in ("baseline_mib", "peak_mib", "extra_mib"))
+    require(all(type(v) in (int, float) and isfinite(v) for v in (start, peak, extra))
+            and 0 < start <= peak and peak - start == extra, "invalid phase RSS")
 
 
 def paired(trials, phase, new, old):
@@ -476,20 +508,21 @@ def forest(path):
     refs = {(r["name"], r["tag"]): r for r in frozen if r["model"] == kind and r["name"] in names}
     for row in rows:
         ref = refs.pop((row["name"], row["tag"]), None)
-        require(ref and all(row[k] == ref[k] for k in ("options", "sha256", "truth_sha256", "shape"))
-                and row["controls"] == {e: ref["quality"][e] for e in ("rust", "sklearn")},
+        require(ref and all(same(row[k], ref[k]) for k in ("options", "sha256", "truth_sha256", "shape"))
+                and same(row["controls"], {e: ref["quality"][e] for e in ("rust", "sklearn")}),
                 "changed forest control")
         trials = row["trials"]
         require(all(set(t["results"]) == {"rust", "sklearn"} for t in trials), "missing forest engine")
         print(row["name"], row["tag"])
         if kind == "isolation":
-            require([(t["seed"], t["bootstrap"]) for t in trials] ==
-                    [(i, b) for i in range(12) for b in (True, False)], "changed seed or policy")
+            require(same([(t["seed"], t["bootstrap"]) for t in trials],
+                         [(i, b) for i in range(12) for b in (True, False)]), "changed seed or policy")
             scores = {}
             for mode in (True, False):
                 for e in ("rust", "sklearn"):
                     values = scores[e, mode] = [t["results"][e]["ap"] for t in trials if t["bootstrap"] == mode]
-                    require(all(0 <= v <= 1 for v in values), "invalid average precision")
+                    require(all(type(v) in (int, float) and 0 <= v <= 1 for v in values),
+                            "invalid average precision")
                     for t in trials:
                         if t["bootstrap"] == mode:
                             check_digest(t["results"][e]["sha256"])
