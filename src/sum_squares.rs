@@ -11,6 +11,17 @@ pub(crate) struct Squares {
 }
 
 impl Squares {
+    // With unit weights and a total below 2^-900, this scale leaves room
+    // for every term. Even (2^-1074 * 2^600)^2 is normal.
+    pub const TINY_SCALE: f64 = f64::from_bits((1023 + 600) << 52);
+
+    pub fn tiny_sum(sum: f64) -> Self {
+        if sum == 0. {
+            return Self::default();
+        }
+        Self::from_parts(sum, -1200)
+    }
+
     pub fn plain(value: f64) -> Self {
         Self { value, shift: 0 }
     }
