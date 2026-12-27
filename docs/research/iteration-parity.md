@@ -166,7 +166,8 @@ overhead and scheduling delays. Other work, including partitioning and
 updating predictions, lies outside the three intervals. Host load varied
 substantially: HAR fits ranged from 24.1 to 85.9 seconds. Use the
 [recording](parity-hist-phases.jsonl) to locate work inside a fit.
-Release-wheel comparisons measure public-call performance separately.
+The [seven release-wheel comparisons](iteration-costs.md#histogram-boosting-gathering-derivatives-once)
+measure public-call performance separately.
 See the [logistic profiles and pilot checks](iteration-costs.md#logistic-regression).
 
 ## Single-label metrics

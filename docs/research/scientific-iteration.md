@@ -25,12 +25,14 @@ learning outcomes or higher accuracy from making more attempts.
 | How many scored resamples fit in four seconds? | [Leave-one-out Ridge and independent replay of 309 seeds](leave-one-out-and-retrieval.md#four-seconds-for-resampling) |
 | Does faster centering help the default Ridge grid? | [Paired searches and longer prediction batches](leave-one-out-and-retrieval.md#centering-the-default-ridge-grid) |
 | Does the choice of retrieval method improve quality? | [SciFact: fixed BM25, TF-IDF and full-sort controls](leave-one-out-and-retrieval.md#scifact-the-cost-of-changing-ranking-methods) |
-| Where does histogram training spend time? | [Native phase profiles and a rejected optimization](histogram-sample.md) |
+| Where does histogram training spend time? | [Native phase profiles](histogram-sample.md) and [seven paired comparisons](iteration-costs.md#histogram-boosting-gathering-derivatives-once) |
 | How sensitive is agreement to stopping? | [HAR](har-stopping.md) · [Binary ranking, probability scores and CoverType](solver-stopping.md) |
 | Does changing the forest seed change which score is higher? | [Extra Trees on 20 seeds, including ECG class recall](forest-seeds.md) |
 | What changes when a forest sees constant columns? | [Root partitions, sampling controls and temporal baselines](iteration-parity.md#extra-trees-constant-columns-change-the-comparison) |
 | What accounts for the remaining time and memory gaps? | [Logistic evaluations, 18 component measurements and the short-row Lloyd experiment](iteration-costs.md) |
+| Can a lower memory peak hide a larger increase during a call? | [MolHIV and Amazon in fresh processes](iteration-costs.md#fresh-workers-at-three-sizes) |
 | How much does a sparse pair count help Ridge? | [MovieLens, repeated pairs and an eight-indicator control](iteration-sparse.md) |
+| How expensive is sparse input conversion? | [One, 512 and full-size queries](iteration-sparse.md#what-does-a-sparse-prediction-cost) |
 | Which operations accept an owned feature matrix? | [Examples](iteration-parity.md#reusing-a-feature-matrix) and [one versus ten calls, including conversion](iteration-parity.md#when-does-reuse-help) |
 | Which gaps persist across BenchAtlas screens? | [Matched cases and replay protocol](iteration-replay.md) |
 | Which historical cases can we compare? | [v1](benchatlas-746357ff/README.md) · [v9](benchatlas-v9/README.md) · [Case checks](../../benchmarks/benchatlas_iteration_report.py) |

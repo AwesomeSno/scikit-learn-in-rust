@@ -8,10 +8,12 @@ from random import Random
 from tempfile import TemporaryDirectory
 import unittest
 
+import benchatlas_cold_rss as cold
 import benchatlas_movie_batches as batches
 import benchatlas_movie_pairs as movies
 import benchatlas_parity_report as audit
 import benchatlas_prepared_batches as snapshots
+import benchatlas_sparse_queries as queries
 
 
 DATA = audit.FROZEN.parent.parent
@@ -213,6 +215,36 @@ class ParityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unmatched screen"):
                 audit.ledger(dict(v9=rows, after=after))
 
+    def test_large_speedups_need_both_clocks_and_quality_on_the_same_batch(self):
+        _, rows = audit.reference()
+        self.assertEqual(audit.fast_cases(rows, "fit", 100), {("taxi", "ridge", "")})
+        self.assertEqual(len(audit.fast_cases(rows, "predict", 10)), 3)
+        row = next(r for r in rows if r["name"] == "taxi")
+        pair, = row["trials"]
+        for k in ("cpu_median_ms", "median_ms"):
+            pair["rust"]["fit"][k] = 1.
+            pair["sklearn"]["fit"][k] = 10.
+        self.assertTrue(audit.fast_cases([row], "fit", 10))
+        pair["sklearn"]["fit"]["cpu_median_ms"] = 9.999
+        self.assertFalse(audit.fast_cases([row], "fit", 10))
+        pair["sklearn"]["fit"]["cpu_median_ms"] = 10.
+        row["quality"]["rust"]["score"] += 1.
+        self.assertFalse(audit.fast_cases([row], "fit", 10))
+
+    def test_generated_indicator_queries_keep_the_two_widths_and_all_four_phases(self):
+        head, *rows = audit.records((DATA / "parity-synthetic-queries.jsonl").read_bytes())
+        builds = self.validate(queries.check, head, rows)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(builds, snapshots.check(DATA / "parity-prepared-batches.jsonl"))
+        hashes = "".join(s[k] for r in rows for s in r["samples"] for k in ("indices", "output"))
+        self.assertEqual(audit.sha256(hashes.encode()).hexdigest(),
+                         "f94a117246f14c30dcbfc7220cd7c5ec5189fbca952a0d3863c4818cba23c7e5")
+        self.validate(queries.check, head, rows[:1], "synthetic protocol")
+        self.validate(queries.check, dict(head, seed=42), rows, "synthetic protocol")
+        self.validate(queries.check, head, rows[::-1], "query sizes")
+        rows[0]["samples"][-1]["phases"].pop("native")
+        self.validate(queries.check, head, rows, "query batch")
+
     def test_component_controls(self):
         _, rows = audit.report.load([audit.FROZEN])
         sparse = audit.cost_cases("ridge", rows)[-1]
@@ -242,6 +274,31 @@ class ParityTests(unittest.TestCase):
                     dict(sample, extra_mib=3.), dict(sample, baseline_mib=-1.)):
             with self.assertRaises(ValueError):
                 audit.validate_phase(bad)
+
+    def test_fresh_memory_workers_require_matching_inputs_and_copies(self):
+        head, *rows = audit.records((DATA / "parity-cold-rss.jsonl").read_bytes())
+        builds = self.validate(cold.check, head, rows)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(builds, snapshots.check(DATA / "parity-prepared-batches.jsonl"))
+        self.assertEqual(audit.sha256("".join(r["inputs"] for r in rows).encode()).hexdigest(),
+                         "a97ccc95960f24e14b7c70d271f6269a2548869df000a66ad7995e7ef5b03f6e")
+        self.assertEqual([r["design"]["copy_bytes"] for r in rows],
+                         [8 * 120 * (32901 // d) for d in (8, 2, 1)]
+                         + [8 * 6 * (112433 // d) for d in (8, 2, 1)])
+        self.validate(cold.check, dict(head, rounds=4), rows, "memory protocol")
+        self.validate(cold.check, head, rows[:-1], "incomplete size")
+        for edit, reason in (
+                (lambda r: r["design"].update(output_bytes=0), "size or payload"),
+                (lambda r: r.update(inputs="0" * 64), "full case"),
+                (lambda r: r["outputs"].update(sklearn="f" * 64), "full case"),
+                (lambda r: r["trials"].pop(), "paired round"),
+                (lambda r: r["trials"][0]["sklearn"].update(output="f" * 64), "outputs"),
+                (lambda r: r["trials"][2]["control"].update(extension_sha256="f" * 64), "mixed rust"),
+                (lambda r: r["trials"][1]["control"]["copy"].update(peak_mib=0), "RSS"),
+                (lambda r: r["trials"][2]["control"]["noop"].update(cpu_median_ms=-1), "phase times")):
+            bad = deepcopy(rows)
+            edit(bad[-1])
+            self.validate(cold.check, head, bad, reason)
 
     def test_forest_phase_and_temporal_evidence(self):
         with redirect_stdout(StringIO()):

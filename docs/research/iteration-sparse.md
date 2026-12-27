@@ -126,6 +126,43 @@ modules, so compare peaks only within the same study. The prediction
 and memory results warrant a quieter replication before adopting the
 solver. [Batch measurements](parity-movie-batches.jsonl)
 
+## What does a sparse prediction cost?
+
+We fitted Ridge once on 8,192 generated rows per design with penalty
+one. Each row has a unit entry in each of three or eight disjoint groups
+of columns. Queries use the same field widths and stored-value counts
+as Taxi and Rossmann. These synthetic cases isolate the two sizes and
+index conversion paths; their feature distributions differ from the
+real datasets. Every path matched SciPy's sparse product with the fitted
+coefficients plus the intercept exactly.
+
+Values are **microseconds of process CPU per call** on the proposed
+release. The columns time the ordinary public call, `_features` alone,
+the native model on owned input and the public model on that same
+owned input. The last two columns exclude preparation. Each entry is
+the median of three timed batches divided by calls per batch. We used
+one worker per design. The small batches use prefixes of the full query.
+
+| Columns · entries per row | Query rows | Calls | Public | Conversion | Native | Prepared public |
+|---|---:|---:|---:|---:|---:|---:|
+| 291 · 3 | 1 | 1,024 | 3.429 | 2.675 | .358 | .731 |
+| | 512 | 256 | 13.449 | 8.293 | 4.109 | 4.688 |
+| | 707,156 | 4 | 9,046 | 4,152 | 4,738.75 | 4,637.75 |
+| 3,382 · 8 | 1 | 1,024 | 2.701 | 2.326 | .334 | .621 |
+| | 512 | 256 | 20.312 | 10.215 | 6.434 | 7.359 |
+| | 46,830 | 4 | 1,254.75 | 725 | 587 | 556 |
+
+The larger query has 2,828,625 offsets and indices together, above
+the [direct widening threshold](csr-input-buffers.md). The smaller
+one has 421,471, so it stages unsigned indices in NumPy. At full size,
+conversion took 3.97–4.20 ms for three fields and .71–.75 ms for eight.
+These are separate measurements. On the three-field input, median
+elapsed time was 30.15 ms for the ordinary call and 42.02 ms for the
+prepared call despite the lower CPU time for the latter. For a decision
+on reuse, see the [paired workflows including conversion](iteration-parity.md#when-does-reuse-help).
+[Synthetic measurements](parity-synthetic-queries.jsonl) ·
+[Sparse boundary tests](../../tests/test_prepared_input.py)
+
 ## Reproduction
 
 The [runner](../../benchmarks/benchatlas_movie_pairs.py) validates
@@ -141,6 +178,9 @@ digest, `82375cfb…`. Set `ATLAS`, `SCRATCH` and `OUT` as in the
 python3 -SB benchmarks/benchatlas_movie_pairs.py docs/research/parity-movie-pairs.jsonl
 python3 -SB benchmarks/benchatlas_movie_batches.py \
   docs/research/parity-movie-pairs.jsonl docs/research/parity-movie-batches.jsonl
+python3 -SB benchmarks/benchatlas_sparse_queries.py docs/research/parity-synthetic-queries.jsonl
+TMPDIR="$SCRATCH" PYTHONPATH="$NEW" python -B benchmarks/benchatlas_sparse_queries.py \
+  "$OUT/synthetic-queries.jsonl" --record
 TMPDIR="$SCRATCH" PYTHONPATH="$PAIR" python -B benchmarks/benchatlas_movie_pairs.py \
   "$OUT/movie-pairs.jsonl" --atlas "$ATLAS" --baseline "$NEW"
 TMPDIR="$SCRATCH" python -B benchmarks/benchatlas_movie_batches.py \

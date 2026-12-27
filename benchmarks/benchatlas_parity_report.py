@@ -139,6 +139,14 @@ def gaps(row):
     return tuple(name for name, ok in zip(GOALS, axes(row, "sklearn")) if not ok)
 
 
+def fast_cases(rows, phase, factor):
+    """Require the same speed threshold on CPU and elapsed, with quality retained."""
+    return {(r["name"], r["model"], r["tag"]) for r in rows
+            if r["model"] != "online" and axes(r, "sklearn")[0]
+            and all(clock(r, "sklearn", phase) >= factor * clock(r, "rust", phase)
+                    for clock in (report.cpu_time, report.timing))}
+
+
 def ledger(screens):
     """List the same case across screens; never pool timings or count it twice."""
     names = list(screens)
@@ -155,9 +163,25 @@ def ledger(screens):
               " | ".join(", ".join(m) or "all pass" for m in missing), "|")
     print("\nAll four passed in every screen:", common)
     print("Same single unmet requirement in every screen:", single)
+    print("\n| vs scikit-learn | " + " | ".join(names) + " | In all |")
+    print("|---|" + "---:|" * (len(names) + 1))
+
+    def counts(label, groups):
+        sets = list(map(set, groups))
+        print("|", label, "|", " | ".join(str(len(s)) for s in sets), "|", len(set.intersection(*sets)), "|")
+
+    counts("All four", ({i for i, r in enumerate(rows) if not gaps(r)} for rows in screens.values()))
     for phase in ("fit", "predict"):
-        sets = [set(report.clock_gaps(rows, "sklearn", phase)) for rows in screens.values()]
-        print(phase, "slower on both clocks in every screen:", len(set.intersection(*sets)))
+        counts(f"{phase}: slower on both clocks", (report.clock_gaps(rows, "sklearn", phase)
+                                                   for rows in screens.values()))
+        for factor in (10, 100):
+            counts(f"{phase}: quality and ≥{factor}× on both clocks",
+                   (fast_cases(rows, phase, factor) for rows in screens.values()))
+    for phase, label in ((None, "worker peak"), ("fit", "fit increase"), ("predict", "query increase")):
+        counts(f"Higher {label}", (report.memory_gaps(rows, "sklearn", phase) for rows in screens.values()))
+    for n in (1, 10, 100):
+        counts(f"Projected: quality and faster fit + {n} × prediction on both clocks",
+               (report.reuse_wins(rows, "sklearn", n) for rows in screens.values()))
     return common, single
 
 

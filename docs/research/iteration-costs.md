@@ -68,6 +68,51 @@ and independent calculations of the objective, gradient and probabilities.
 The [native histogram profile](iteration-parity.md#where-histogram-training-spends-time)
 explains the choice of experiment.
 
+## Histogram boosting: gathering derivatives once
+
+Only HAR, with 561 features, could use the new path. It packs the row
+index, gradient and Hessian for nodes with 256–8,192 rows, at least 32
+four-column blocks and nonconstant curvature. This uses at most 192 KiB
+of scratch on this host. The existing binary-indicator loop still has
+priority. The other six inputs have at most 50 features and serve as
+controls. Each fit used 40 stages, 15 leaves at most, 64 bins and no
+early stopping. All seven prediction hashes matched the previous Rust
+wheel and v9.
+
+Ratios are **control / pilot** in six reversed-order rounds with three
+timed calls per phase. Brackets give the range. The fit and prediction
+columns compare the two Rust builds. The last column uses scikit-learn
+as the control and gives CPU ratios for fit / prediction.
+
+| Case · Rust quality | Fit CPU [range] | Fit elapsed [range] | Prediction CPU | vs scikit-learn |
+|---|---:|---:|---:|---:|
+| HAR · macro F1 .928265 | 1.039 [.986, 1.069] | 1.322 [1.000, 1.615] | 1.201 | .704 / 4.990 |
+| Fraud · AP .722263 | .950 [.898, .999] | .591 [.255, 1.058] | 1.013 | .552 / 1.572 |
+| Breast Cancer · AUC .996362 | .999 [.909, 1.059] | .746 [.312, 1.178] | 1.130 | 4.017 / 6.427 |
+| Concrete · RMSE 5.477883 | 1.053 [.822, 1.298] | .612 [.270, 1.413] | 1.068 | 5.315 / 2.534 |
+| Bike · MAE 74.225283 | 1.020 [.813, 1.242] | 1.670 [.318, 9.990] | 1.215 | 1.274 / 4.466 |
+| Housing · RMSE 56578.521862 | .974 [.578, 1.413] | .843 [.382, 3.946] | 1.041 | 1.470 / 4.200 |
+| Bank · AP .460730 | 1.023 [.916, 1.116] | 1.486 [.681, 3.132] | 1.016 | .801 / 5.523 |
+
+HAR fit CPU fell in four pairs. Its paired median reduction was 3.73%,
+while scikit-learn still used less training CPU in **all six** pairs
+and had macro F1 .927594. The median of each worker's larger phase
+peak was 144.41 / 145.31 / 207.74 MiB (previous / pilot / scikit-learn).
+Fit RSS increases were 38.82 / 38.62 / 33.63 MiB. The pilot used less
+prediction CPU than scikit-learn in all 42 pairs across seven cases.
+Prediction code was unchanged, so this comparison cannot establish a
+benefit from packing derivatives.
+
+The **Fraud control** triggered the regression rule: pilot / previous
+fit time rose 5.31% on CPU and 69.51% on the elapsed clock at the
+paired medians. All six CPU pairs slowed. The median worker peak fell
+from 225.18 to 203.62 MiB but the median fit increase rose from 80.20
+to 83.64 MiB. The new loop cannot run on these 30 columns. The experiment
+cannot separate scheduling, compiler effects and the cost of testing
+the branch. With a small HAR improvement and an unexplained control
+regression, we kept the change experimental.
+[All trials and phase measurements](parity-hist.jsonl)
+
 ## Components of a public call
 
 The [runner](../../benchmarks/benchatlas_binding_costs.py) verifies the
@@ -182,8 +227,58 @@ Preparing all query rows later added 50.77 MiB, close to their 50.86 MiB
 payload. Repeating the full copy after the size sweep added just 0.03
 MiB. A small RSS increase cannot establish that a copy was avoided.
 Each recording includes starting RSS, sampled peak and increase. The
-size sweep shares a worker within a case; fresh processes at each size
-would be needed to isolate allocator reuse.
+size sweep shares a worker within a case. The next experiment starts
+new workers at every size.
+
+### Fresh workers at three sizes
+
+We varied the first ⅛, ½ and all training rows for MolHIV Extra Trees
+and the same fractions of the query for Amazon Ridge. The other matrix
+stayed fixed. Each of six reversed-order rounds started three processes:
+Rust, scikit-learn and a control. The control first returned a reference
+to the existing matrix, then made a column-major copy for MolHIV or
+prepared a Rust input for Amazon. Estimator processes never ran these
+controls. Prediction starts after fitting in the same estimator process.
+The [recording](parity-cold-rss.jsonl) contains 108 workers, each with
+a sampled warm-up and three separate timed calls per phase.
+
+All numbers are MiB. Payload is one float64 input of the indicated
+size. The next three columns give sampled increases over the phase's
+own start, median [range]. Worker peak is the median of the larger
+fit and query peaks in each round.
+
+| Phase · rows | Payload | Copy control | Rust | scikit-learn | Worker peak, Rust / scikit-learn |
+|---|---:|---:|---:|---:|---:|
+| MolHIV fit · 4,112 | 3.765 | 3.812 [3.812, 3.828] | 5.789 [5.703, 6.031] | 3.312 [2.891, 4.578] | 76.52 / 141.02 |
+| MolHIV fit · 16,450 | 15.060 | 15.109 [14.984, 29.125] | 18.109 [17.422, 21.312] | 10.492 [9.844, 15.578] | 101.41 / 154.09 |
+| MolHIV fit · 32,901 | 30.122 | 35.109 [30.172, 46.844] | 36.836 [34.031, 44.266] | 25.594 [21.562, 52.266] | 129.19 / 170.41 |
+| Amazon query · 14,054 | .643 | .891 [.891, .906] | .188 [.188, .828] | .031 [.031, .047] | 76.32 / 130.96 |
+| Amazon query · 56,216 | 2.573 | 2.922 [2.828, 3.172] | .188 [.188, .203] | .484 [.484, .922] | 79.21 / 133.99 |
+| Amazon query · 112,433 | 5.147 | 6.062 [5.797, 6.109] | 5.367 [5.359, 6.094] | 1.016 [.484, 1.344] | 86.19 / 136.03 |
+
+In 29 of 36 no-copy controls the measured increase was at most
+.03125 MiB. The median was .03125 MiB and the maximum .4375 MiB.
+These observations describe variation in this control. They cannot
+bound short peaks missed by sampling. Even the isolated 30.12 MiB copy
+had a 16.67 MiB spread. MolHIV's full training increase was higher for
+Rust in four pairs, by a median 9.24 MiB across all six. The 4,113-row
+probability matrix needs .063 MiB and belongs to the later query.
+
+Amazon's full public query added **4.34 MiB more** in the median pair.
+All six differences exceeded 4 MiB. The output alone needs .858 MiB.
+The input copy is large enough to explain the difference, although the
+experiment cannot attribute individual allocations. At half size the
+direction reversed. Retained buffers and sampling make a direct
+subtraction of payload sizes unreliable.
+
+Both engines reproduced their full-size v9 output hashes. MolHIV ROC
+AUC was .764042 / .757127 and Amazon NDCG@10 was .018625 for both.
+The smaller inputs check scaling only. Full-size paired scikit-learn /
+Rust CPU ratios were 1.393 [1.372, 1.625] for MolHIV training and 1.392
+[1.126, 2.405] for Amazon prediction. Elapsed ratios were 1.704
+[.604, 1.977] and 2.195 [1.122, 4.165]. The full Rust Amazon prediction
+took .778 ms of CPU at the median. A longer batch would be needed
+to support a timing decision.
 
 ## Why the short-row Lloyd change stayed experimental
 
@@ -259,6 +354,8 @@ First, validate the aggregate recordings without the data:
 
 ```sh
 python3 -SB benchmarks/benchatlas_parity_report.py phases docs/research/parity-logistic-phases.jsonl
+python3 -SB benchmarks/benchatlas_parity_report.py hist docs/research/parity-hist.jsonl
+python3 -SB benchmarks/benchatlas_cold_rss.py docs/research/parity-cold-rss.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py cluster docs/research/parity-lloyd.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py batches docs/research/parity-lloyd-batches.jsonl
 for study in ridge labels trees text; do
@@ -266,8 +363,8 @@ for study in ridge labels trees text; do
 done
 ```
 
-Set `OLD` to the installation for `d5d955f8`, `LLOYD` to `e43bf6aa`,
-and `PILOT` to `128b7ec4`. The component studies used the `e43bf6aa`
+Set `OLD` to the installation for `d5d955f8`, `NEW` to `7260e4da`,
+`LLOYD` to `e43bf6aa` and `PILOT` to `128b7ec4`. The component studies used the `e43bf6aa`
 estimator code (native digest prefix `7c018d33`). The paired Digits
 and snapshot measurements used a build with the Lloyd change
 (`18589e90`); the gradient and histogram trial used `e72af67e`.
@@ -302,6 +399,7 @@ test binary. Use the recorded identity when auditing existing timings.
 
 ```sh
 export TMPDIR="$SCRATCH"
+PYTHONPATH="$NEW" python -B benchmarks/benchatlas_cold_rss.py "$OUT/cold-rss.jsonl" --atlas "$ATLAS"
 for study in ridge labels trees text; do
   PYTHONPATH="$LLOYD" python -B benchmarks/benchatlas_binding_costs.py "$ATLAS" "$study" \
     --output "$OUT/costs-$study.jsonl"
