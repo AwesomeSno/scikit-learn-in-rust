@@ -2524,6 +2524,7 @@ dependencies = [
  "ferrolearn-preprocess",
  "ferrolearn-sparse",
  "ferrolearn-tree",
+ "libm",
  "murmur3",
  "nalgebra 0.35.0",
  "ndarray",

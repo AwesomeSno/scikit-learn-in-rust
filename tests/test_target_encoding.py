@@ -9,6 +9,15 @@ from sklearn.preprocessing import TargetEncoder as Reference
 from sklearn_rust import TargetEncoder
 
 
+@pytest.mark.parametrize("k", [-537, -538, -900])
+def test_empirical_bayes_preserves_small_units(k):
+    x = np.array([0, 0, 1, 1] * 2)[:, None]
+    y = x[:, 0] * 2.**k
+    encoder = TargetEncoder(target_type="continuous", cv=KFold(2))
+    assert_array_equal(encoder.fit_transform(x, y)[:, 0], y)
+    assert_array_equal(encoder.transform(x)[:, 0], y)
+
+
 @pytest.mark.parametrize("start,dtype", [
     (7, np.int32), (-(2**63), np.int64), (2**53, np.uint64), (2**63, np.uint64),
 ])

@@ -23,6 +23,14 @@ pub(super) mod scorecard;
 pub(super) mod sensitivity;
 pub(super) mod traffic;
 
+fn mean_if_scored(sum: f64, count: usize) -> Option<f64> {
+    if count == 0 {
+        None
+    } else {
+        Some(sum / count as f64)
+    }
+}
+
 pub(super) fn events(dir: &Path) -> Result<Vec<u8>> {
     read_bounded(&dir.join("events.jsonl"), 4 * 1024 * 1024)
 }

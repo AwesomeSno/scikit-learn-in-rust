@@ -16,6 +16,15 @@ from sklearn.utils import get_tags
 import sklearn_rust as rust
 
 
+def test_incremental_ridge_retains_a_fractional_mean_after_reload(restore):
+    b = 2.**52
+    model = rust.Ridge(alpha=.5).fit([[b], [b + 1]], [0., 1.])
+    assert_allclose(model.coef_, [.5], rtol=1e-12)
+    resumed = restore(model)
+    resumed.partial_fit([[b + 2]], [2.])
+    assert_allclose(resumed.coef_, [.8], rtol=1e-12)
+
+
 @pytest.mark.parametrize("rows", [np.asarray, sparse.csr_array])
 def test_ridge_balancing_counts_a_row_even_if_its_loss_has_zero_weight(rows, restore):
     # The same inputs as the native comparison, plus a query between two

@@ -4,6 +4,51 @@ use sklearn_rust::{
 };
 
 #[test]
+fn empirical_bayes_is_invariant_to_small_target_units() -> Result<()> {
+    let x = array![
+        [0.],
+        [0.],
+        [f64::NAN],
+        [f64::NAN],
+        [0.],
+        [0.],
+        [f64::NAN],
+        [f64::NAN]
+    ];
+    let cfg = TargetEncoder {
+        target_type: TargetType::Continuous,
+        ..Default::default()
+    };
+    for k in [0, -536, -537, -538, -600, -1018] {
+        let s = 2f64.powi(k);
+        for ids in [
+            array![0, 0, 0, 0, 1, 1, 1, 1],
+            array![1, 1, 1, 1, 0, 0, 0, 0],
+        ] {
+            let y = array![0., 0., s, s, 0., 0., s, s];
+            let (map, train) = cfg.fit_transform_with_folds(&x, &y, &ids)?;
+            assert_eq!(train.column(0), y);
+            assert_eq!(map.transform(&x)?.column(0), y);
+            assert_eq!(cfg.fit(&x, &y)?.transform(&array![[7.]])?[[0, 0]], s / 2.);
+
+            // Conditional variance s²/4, prior variance 3s²/16. With two
+            // observations the conditional mean gets weight 3/5; with four, 3/4.
+            let y = array![0., s, 0., 0., 0., s, 0., 0.];
+            let (map, train) = cfg.fit_transform_with_folds(&x, &y, &ids)?;
+            assert!((train[[0, 0]] / s - 0.4).abs() < 1e-13);
+            assert!((map.transform(&x)?[[0, 0]] / s - 0.4375).abs() < 1e-13);
+            let mut extreme = y;
+            extreme[0] = 1e120;
+            let (_, perturbed) = cfg.fit_transform_with_folds(&x, &extreme, &ids)?;
+            for i in 0..4 {
+                assert_eq!(train.row(i), perturbed.row(i));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn complements_match_independent_refits_without_using_validation_targets() -> Result<()> {
     let x = Array2::from_shape_fn((103, 3), |(i, j)| i % (5 + j * 9));
     let y = Vector::from_shape_fn(103, |i| ((i * 7) % 19) as f64 + 0.32);
