@@ -8,6 +8,7 @@ from random import Random
 from tempfile import TemporaryDirectory
 import unittest
 
+import benchatlas_movie_pairs as movies
 import benchatlas_parity_report as audit
 
 
@@ -41,6 +42,44 @@ class ParityTests(unittest.TestCase):
             bad = deepcopy(turns)
             edit(bad[-1]["rust"])
             self.validate(audit.lloyd_batches, h, bad, reason)
+
+    def test_sparse_pair_designs_and_independent_solution(self):
+        path = DATA / "parity-movie-pairs.jsonl"
+        head, *rows = map(json.loads, path.read_bytes().splitlines())
+        builds = self.validate(movies.check, head, rows)
+        self.assertNotEqual(builds["baseline"][0], builds["rust"][0])
+        self.assertEqual(builds["baseline"][1], builds["rust"][1])
+        self.assertEqual(rows[0]["reference"],
+                         "3ad9719067ad08f39a436b5b0f63feeb8e116ce7b6ba391abb8c2028ec526194")
+        for row in rows:
+            # RMSE is a norm divided by sqrt(n). The change between two
+            # predictors cannot exceed their worst errors against the reference.
+            for e in ("baseline", "sklearn", "tight"):
+                self.assertLessEqual(abs(row["quality"][e]["score"] - row["quality"]["rust"]["score"]),
+                                     row["errors"][e] + row["errors"]["rust"] + 1e-14)
+        self.validate(movies.check, head, rows[:-1], "incomplete")
+        self.validate(movies.check, dict(head, tight=dict(head["tight"], tol=.001)), rows, "protocol")
+        for i, edit, reason in (
+                (0, lambda r: r["quality"]["baseline"].update(score=.8), "MovieLens"),
+                (1, lambda r: r.update(reference="a" * 64), "synthetic"),
+                (1, lambda r: r.update(residual=1e-4), "reference solve"),
+                (0, lambda r: r["errors"].update(tight=1e-6), "precision"),
+                (1, lambda r: r["errors"].update(rust=1e-6), "precision"),
+                (2, lambda r: r["quality"]["rust"].update(sha256="f" * 64), "count-table"),
+                (1, lambda r: r["trials"][1]["tight"].update(warnings=["stopped"]), "response"),
+                (0, lambda r: r["trials"].pop(), "paired round"),
+                (2, lambda r: r["trials"][1]["baseline"].update(extension_sha256="b" * 64), "mixed")):
+            bad = deepcopy(rows)
+            edit(bad[i])
+            self.validate(movies.check, head, bad, reason)
+
+    def test_quit_before_replaying_truncated_or_ambiguous_records(self):
+        for data, error in ((b"{}\n{}", "truncated"), (b'{"seed":1,"seed":2}\n', "duplicate"),
+                            (b'{"cpu":NaN}\n', "non-finite")):
+            with TemporaryDirectory() as d, self.assertRaisesRegex(ValueError, error):
+                path = Path(d) / "screen.jsonl"
+                path.write_bytes(data)
+                audit.comparison(path, "screen", partial=True)
 
     def test_snapshot_workflows_include_conversion_and_reject_partial_suites(self):
         host, refs = audit.report.load([audit.FROZEN])
