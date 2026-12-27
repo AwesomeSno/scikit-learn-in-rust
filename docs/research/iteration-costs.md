@@ -189,10 +189,45 @@ would be needed to isolate allocator reuse.
 
 The [pilot](https://github.com/dmoliveira/scikit-learn-in-rust/commit/e43bf6aa4db4428eb6adb9999f3452e4ea534833)
 extended the matrix product in the unweighted Lloyd step to 32–255
-features on one thread. All three Digits initializations reproduced
-their v9 labels, centers, inertia and iteration counts. We retimed
-these short calls in batches of eight fits and 128 predictions on
-1,797 rows × 64 features. Each round takes the median of three batches.
+features on one thread. In the [five-case comparison](parity-lloyd.jsonl),
+both Rust builds reproduced their v9 labels, centers, inertia and
+iteration counts. Scikit-learn returned exactly the same labels as
+Rust on every case. The comparisons use identical starting centers,
+one initialization, a limit of 30 steps and ten clusters. Each round
+uses the median of three public calls.
+
+The table gives paired **previous Rust / pilot** ratios across six
+rounds, median [range]. Peak is the median of each round's larger
+fit and prediction RSS, in MiB. The last column includes scikit-learn.
+
+| Input · ARI ↑ | Steps | Fit CPU | Prediction CPU | Worker peak, previous / pilot / scikit-learn |
+|---|---:|---:|---:|---:|
+| Digits 42 · .515027 | 26 | 1.997 [1.681, 4.327] | .903 [.830, 2.290] | 66.18 / 68.27 / 130.06 |
+| Digits 43 · .472154 | 17 | 2.147 [1.572, 3.519] | 1.085 [.787, 1.973] | 65.88 / 67.57 / 129.85 |
+| Digits 44 · .533373 | 23 | 2.109 [1.706, 2.569] | .929 [.636, 1.065] | 66.10 / 68.30 / 119.84 |
+| MNIST pixels · .403808 | 30 | .987 [.801, 1.144] | .903 [.678, 1.550] | 819.10 / 818.89 / 842.12 |
+| MNIST PCA32 · .399322 | 30 | 1.966 [1.142, 2.303] | .933 [.655, 1.167] | 99.73 / 98.00 / 160.87 |
+
+MNIST has 60,000 training rows and 10,000 test rows. The 784-pixel
+case already used the wide path. Its training CPU ratios straddled
+one. With 32 components the pilot used less training CPU in all six
+rounds. Elapsed fit ratios were .904 [.461, 1.384] for pixels and
+1.791 [.787, 7.720] for PCA32. Against scikit-learn, median fit CPU
+ratios were .880 and 1.397, and prediction CPU ratios .645 and .798.
+
+Both MNIST inputs raised prediction concerns. In the direction
+**pilot / previous**, median CPU and elapsed increases were 10.7%
+and 53.7% on pixels, 7.8% and 104.2% on PCA32. Five of six elapsed
+pairs slowed on each. We compute increases from the six individual
+ratios in that direction. With an even number of rounds, inverting a
+median can give a different value. After the first run stopped, the
+restart retained the three complete Digits cases byte for byte and
+began again with MNIST pixels.
+
+### Longer Digits calls
+
+We retimed these short calls in batches of eight fits and 128 predictions
+on 1,797 rows × 64 features. Each round takes the median of three batches.
 
 Ratios are the median [minimum, maximum] of six paired **previous
 Rust / pilot** times. Values above one favor the pilot. Worker peak
@@ -224,6 +259,7 @@ First, validate the aggregate recordings without the data:
 
 ```sh
 python3 -SB benchmarks/benchatlas_parity_report.py phases docs/research/parity-logistic-phases.jsonl
+python3 -SB benchmarks/benchatlas_parity_report.py cluster docs/research/parity-lloyd.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py batches docs/research/parity-lloyd-batches.jsonl
 for study in ridge labels trees text; do
   python3 -SB benchmarks/benchatlas_parity_report.py costs "docs/research/parity-costs-$study.jsonl"

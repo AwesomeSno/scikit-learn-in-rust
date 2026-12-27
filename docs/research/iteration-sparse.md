@@ -106,8 +106,8 @@ versus 66.61 and 68.39 MiB for previous Rust.
 
 We repeated the two Rust builds with fresh workers and the same splits.
 The [batch validator](../../benchmarks/benchatlas_movie_batches.py) checks
-the original recording, both native and wrapper digests and the output
-of each timed phase's final model. There were six reversed-order rounds
+the original recording, both native and wrapper digests and each
+worker's final predictions. There were six reversed-order rounds
 with three timed batches per phase.
 
 | Case | Calls per fit / query batch | Fit CPU ratio [range] | Query CPU ratio [range] | Query elapsed ratio [range] | Query CPU wins |
@@ -121,10 +121,10 @@ MovieLens again showed a large improvement in fit CPU. Prediction took
 pilot / previous Rust. This misses the 5% regression threshold on CPU,
 but five of six CPU pairs favored the original. The eight-indicator
 fit changed little. The MovieLens worker peaks were 154.09 / 155.76
-MiB (previous / pilot). The [batch runner](parity-movie-batches.jsonl)
-loads additional Python modules, so compare peaks only within the same
-study. The prediction and memory results warrant a quieter replication
-before adopting the solver.
+MiB (previous / pilot). The batch runner loads additional Python
+modules, so compare peaks only within the same study. The prediction
+and memory results warrant a quieter replication before adopting the
+solver. [Batch measurements](parity-movie-batches.jsonl)
 
 ## Reproduction
 

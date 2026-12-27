@@ -108,6 +108,19 @@ class ParityTests(unittest.TestCase):
         self.assertEqual(build["extension"],
                          "18589e90e80d437d4826a87eeebdea048733e9a78cc13747bd8c4370b2542cf6")
 
+    def test_lloyd_recovery_preserves_fits_prefix_and_shared_builds(self):
+        path = DATA / "parity-lloyd.jsonl"
+        lines = path.read_bytes().splitlines(keepends=True)
+        self.assertEqual(audit.sha256(b"".join(lines[:4])).hexdigest(),
+                         "cd4325ef9dd9186c0e0d9084e7647613b04805b5cf16aa294a90ce90e4e9bc03")
+        with redirect_stdout(StringIO()):
+            builds = audit.short_products(path)
+            self.assertEqual(builds, audit.lloyd_batches(DATA / "parity-lloyd-batches.jsonl"))
+        h, *rows = map(json.loads, lines)
+        self.validate(audit.short_products, h, rows[:-1], "complete cluster")
+        rows[-1]["trials"][-1]["rust"]["centers_sha256"] = "0" * 64
+        self.validate(audit.short_products, h, rows, "different Rust Lloyd fits")
+
     def test_snapshot_workflows_include_conversion_and_reject_partial_suites(self):
         host, refs = audit.report.load([audit.FROZEN])
         tasks = ["fraud", "har", "santander", "ieee", "news", "imdb", "movies", "rossmann", "taxi"]
