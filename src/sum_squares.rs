@@ -1,4 +1,4 @@
-//! Nonnegative sums that may be smaller than the least positive `f64`.
+//! Nonnegative sums that may fall outside the range of `f64`.
 //! Keep the existing multiply/add order and overflow checks in the normal
 //! range. Only split exponents when an intermediate would lose precision.
 use libm::{frexp, scalbn};
@@ -45,6 +45,13 @@ impl Squares {
         }
     }
 
+    // A finite log1p difference has magnitude below 2^10. Unlike ordinary
+    // regression, a sum above MAX can therefore still give a bounded mean.
+    #[cfg(feature = "serde")]
+    pub fn valid_log_sum(self) -> bool {
+        self.valid() || ((1025..=1044).contains(&self.shift) && (0.5..1.).contains(&self.value))
+    }
+
     fn parts(self) -> (f64, i32) {
         let (m, e) = frexp(self.value);
         (m, e + self.shift)
@@ -53,7 +60,7 @@ impl Squares {
     fn from_parts(m: f64, e: i32) -> Self {
         let (value, adjust) = frexp(m);
         let shift = e + adjust;
-        if shift > -1022 {
+        if (-1021..=1024).contains(&shift) {
             Self::plain(scalbn(value, shift))
         } else {
             Self { value, shift }
@@ -65,7 +72,7 @@ impl Squares {
         let square = weight * delta * delta;
         if (square < f64::MIN_POSITIVE || weight < f64::MIN_POSITIVE) && delta != 0. && weight > 0.
         {
-            Self::small_product(weight, delta)
+            Self::split_product(weight, delta)
         } else {
             Self::plain(square)
         }
@@ -87,10 +94,27 @@ impl Squares {
     }
 
     #[cold]
-    fn small_product(weight: f64, delta: f64) -> Self {
+    fn split_product(weight: f64, delta: f64) -> Self {
         let (w, i) = frexp(weight);
         let (d, j) = frexp(delta);
         Self::from_parts(w * d * d, i + j * 2)
+    }
+
+    pub fn log_term(weight: f64, delta: f64) -> Self {
+        if weight > f64::MAX / (1024. * 1024.) && delta != 0. {
+            Self::split_product(weight, delta)
+        } else {
+            Self::weighted(weight, delta)
+        }
+    }
+
+    pub fn add_log_sum(self, other: Self) -> Self {
+        let sum = self.plus(other);
+        if sum.value.is_finite() {
+            sum
+        } else {
+            self.align_and_add(other)
+        }
     }
 
     #[inline]
