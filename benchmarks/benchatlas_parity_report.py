@@ -1,0 +1,606 @@
+"""Audit a post-v9 comparison with the v9 candidate as the new Rust control."""
+import argparse
+from hashlib import sha256
+from itertools import pairwise
+import json
+from math import ceil, isclose, isfinite
+from pathlib import Path
+from random import Random
+from re import fullmatch
+from statistics import median
+
+import benchatlas_report as report
+from benchatlas_resume import records, recorded_orders, same, validate_diagnostics
+from atlas.builds import check_builds
+
+
+FROZEN = Path(__file__).resolve().parents[1] / "docs/research/benchatlas-v9/screen.jsonl"
+V9 = "7c37f7c25c96fce7853a3c61e073c51c1a88eaad6de10b6dad453c9f9cd8c68e"
+PREVIOUS = "19ceb1634f6d590695d2fc98608a6b8229e14ae7"
+GOALS = dict(quality=.95, fit=.90, prediction=.90, peak=.95, joint=.80)
+SNAPSHOTS = {
+    "LogisticRegression": ("fraud", "har", "santander", "ieee"),
+    "MultinomialNB": ("news", "imdb"),
+    "Ridge": ("movies", "rossmann", "taxi"),
+}
+PILOTS = {"hist": ("har", "fraud", "cancer", "concrete", "bike", "housing", "bank"),
+          "linear": ("fraud", "ieee", "bank", "credit")}
+
+
+def require(test, message):
+    if not test:
+        raise ValueError(message)
+
+
+def check_digest(value):
+    require(isinstance(value, str) and fullmatch("[0-9a-f]{64}", value), "invalid SHA-256")
+
+
+def reference():
+    require(sha256(FROZEN.read_bytes()).hexdigest() == V9, "changed frozen v9 recording")
+    return report.load([FROZEN])
+
+
+def recording(path):
+    # Reject duplicate keys, truncated writes and nonstandard numeric constants
+    # before the historical loader checks timings, quality and worker identities.
+    records(path.read_bytes())
+    return report.load([path])
+
+
+def check_study(head, script):
+    with FROZEN.open() as stream:
+        reference = json.loads(next(stream))
+    versions = {
+        "benchatlas_forest_controls.py": ("sklearn",),
+        "benchatlas_time_controls.py": ("sklearn", "pandas", "pyarrow"),
+        "benchatlas_prepared.py": ("scipy", "host"),
+        "benchatlas_lloyd_batches.py": ("host",),
+        "benchatlas_binding_costs.py": ("scipy", "psutil"),
+    }
+    require(all(head.get(k) == reference[k] for k in ("cpu", "python", "numpy", *versions[script])),
+            "changed study environment")
+    require(head["threads"] == 1 and head["screen"] == V9 == sha256(FROZEN.read_bytes()).hexdigest()
+            and head["script"] == sha256(Path(__file__).with_name(script).read_bytes()).hexdigest(),
+            "unexpected study protocol")
+    if script in ("benchatlas_forest_controls.py", "benchatlas_time_controls.py"):
+        for k in ("extension", "wrappers"):
+            check_digest(head[k])
+
+
+def check_case(row, old):
+    key = (old["name"], old["model"], old["tag"])
+    for field in ("name", "model", "tag", "seed", "shape", "nnz", "metric", "sha256",
+                  "truth_sha256", "options", "sklearn_options", "naive", "estimator",
+                  "target_shape", "ridge_reference"):
+        require(same(row[field], old[field]), f"{key}: changed {field}")
+    require(row["source"].keys() == old["source"].keys(), f"{key}: changed source metadata")
+    for field, value in row["source"].items():
+        if field == "shared_pca_ms":
+            require(0 < value < float("inf"), f"{key}: invalid PCA timing")
+        else:
+            require(same(value, old["source"][field]), f"{key}: changed {field}")
+    for result in row["quality"].values():
+        check_digest(result["sha256"])
+        json.dumps(result, allow_nan=False)
+    require(0 <= row["max_output_gap"] < float("inf"), f"{key}: invalid prediction gap")
+    original = old["trials"][0]
+    for engine, ref in (("baseline", "rust"), ("sklearn", "sklearn")):
+        require(row["quality"][engine] == old["quality"][ref], f"{key}: changed {engine} control")
+    for trial in row["trials"]:
+        validate_diagnostics(row, trial, dict(original, baseline=original["rust"]))
+    if old["ridge_errors"] is not None:
+        require("max_rust_output_gap" in row and row["ridge_errors"]["baseline"] <= 1e-8,
+                "missing or inaccurate independent Ridge comparison")
+
+
+def axes(row, engine):
+    return (report.quality_cost(row, "rust") <= report.quality_cost(row, engine),
+            report.timing(row, "rust", "fit") < report.timing(row, engine, "fit"),
+            report.timing(row, "rust", "predict") < report.timing(row, engine, "predict"),
+            report.peak(row, "rust") < report.peak(row, engine))
+
+
+def recorder():
+    scripts = Path(__file__).parent
+    files = [scripts / "benchatlas.py", scripts / "workload_curve.py", *sorted((scripts / "atlas").glob("*.py"))]
+    return sha256(b"".join(p.read_bytes() for p in files)).hexdigest()
+
+
+def joint(rows):
+    flags = [axes(r, "sklearn") for r in rows]
+    counts = [*map(sum, zip(*flags)), sum(map(all, flags))]
+    return {label: (n, ceil(target * len(rows))) for (label, target), n in zip(GOALS.items(), counts)}
+
+
+def compare_screens(rows, frozen):
+    """Compare with the same reference on the same cases, even when Rust controls differ."""
+    before, after = joint(frozen), joint(rows)
+    print("vs scikit-learn | previous | current | target | cases short")
+    for label, (count, goal) in after.items():
+        print(label, before[label][0], count, goal, max(0, goal - count), sep=" | ")
+    for change in (True, False):
+        print("gained" if change else "lost", "joint vs sklearn:")
+        for i, (row, old) in enumerate(zip(rows, frozen, strict=True), 1):
+            prev, now = axes(old, "sklearn"), axes(row, "sklearn")
+            if all(now) == change != all(prev):
+                differences = [k for k, a, b in zip(GOALS, prev, now) if a != b]
+                print(i, report.title(row), ", ".join(differences))
+    for phase in ("fit", "predict"):
+        old, new = (report.clock_gaps(r, "sklearn", phase) for r in (frozen, rows))
+        common = old.keys() & new.keys()
+        print(phase, "slower on both clocks in both screens:", len(common))
+        for key in sorted(common, key=lambda k: (-new[k][1], k)):
+            print(*key, "CPU excess (ms), previous / current", old[key][1], new[key][1])
+
+
+def check_screen(host, prior):
+    require(host["screen_sha256"] == V9, "wrong reference")
+    require(host["baseline_revision"] == PREVIOUS, "expected the post-v9 main branch control")
+    require(host["benchmark_version"] == 10 and host["candidate_revision"]
+            and not host.get("wrappers_only") and host["candidate_revision"] != PREVIOUS,
+            "unexpected screen build")
+    require(host["runner_sha256"] == recorder(), "changed screen recorder")
+    for field in ("seed", "threads", "rounds", "repeats", "check_ridge", "check_bytecode",
+                  "profile_csr", "sklearn", "numpy", "scipy", "pandas", "pyarrow", "psutil",
+                  "python", "cpu", "host", "cpu_timer", "cpu_resolution_s"):
+        require(same(host[field], prior[field]), f"changed {field}")
+
+
+def controls(kind, frozen):
+    if kind == "screen":
+        return frozen
+    if kind == "cluster":
+        return [r for r in frozen if r["model"] == kind]
+    return [r for name in PILOTS[kind] for r in frozen if r["name"] == name and r["model"] == kind]
+
+
+def comparison(path, kind, *, partial=False):
+    host, rows = recording(path)
+    prior, frozen = reference()
+    if kind == "screen":
+        check_screen(host, prior)
+    else:
+        check_wheels(host, prior)
+    refs = controls(kind, frozen)
+    require(0 < len(rows) < len(refs) if partial else len(rows) == len(refs) > 0,
+            f"expected a {'partial' if partial else 'complete'} {kind} comparison")
+    builds = {}
+    check_builds(rows[0]["trials"][0], builds, False)
+    if kind in PILOTS:
+        require(builds["rust"][1] == builds["baseline"][1], "different pilot wrappers")
+    rng = Random(42)
+    for row, old in zip(rows, refs):
+        check_case(row, old)
+        for trial, order in zip(row["trials"], recorded_orders(host["rounds"], rng), strict=True):
+            require(list(trial) == order, "changed seeded engine order")
+        if kind == "screen":
+            require(list(row["trials"][0]) == list(old["trials"][0]), "different engine order")
+            require(builds["baseline"][1] == old["trials"][0]["rust"]["wrapper_sha256"],
+                    "different reference Python wrapper")
+    return host, rows, refs, rng, builds
+
+
+def screen(path):
+    _, rows, frozen, _, _ = comparison(path, "screen")
+    require(len(rows) == 71 and len({r["name"] for r in rows}) == 36, "incomplete screen")
+    print("36 datasets, 71 cases; candidate output hashes identical to v9:",
+          sum(row["quality"]["rust"]["sha256"] == old["quality"]["rust"]["sha256"]
+              for row, old in zip(rows, frozen)))
+    for sparse in (False, True):
+        checked = [r for r in rows if r["ridge_errors"] and bool(r["nnz"]) == sparse]
+        require(len(checked) == (2 if sparse else 6), "missing Ridge controls")
+        print("sparse" if sparse else "dense", "maximum Ridge error:",
+              max(r["ridge_errors"]["rust"] for r in checked))
+    print("reference | quality | fit | prediction | peak | all four")
+    for engine in ("sklearn", "baseline"):
+        flags = [axes(r, engine) for r in rows]
+        print(engine, *map(sum, zip(*flags)), sum(map(all, flags)), sep=" | ")
+        print("CPU wins, 69 batch workloads:", *[sum(
+            report.cpu_time(r, "rust", phase) < report.cpu_time(r, engine, phase)
+            for r in rows if r["model"] != "online") for phase in ("fit", "predict")])
+        for phase in ("fit", "predict"):
+            print(phase, "higher phase RSS increases:", sum(
+                report.typical_rss(r, "rust", phase, "extra_mib") >
+                report.typical_rss(r, engine, phase, "extra_mib") for r in rows if r["model"] != "online"))
+    compare_screens(rows, frozen)
+
+
+def validate_pairs(trials, engines, rng=None):
+    require(len(trials) == 6 and all(set(t) == set(engines) for t in trials), "missing paired round")
+    order = list(engines)
+    for i, (a, b) in enumerate(pairwise(trials)):
+        if i % 2 == 0:
+            require(list(a) == list(reversed(b)), "engine order not reversed")
+            if rng is not None:
+                rng.shuffle(order)
+                require(list(a) == order, "changed seeded engine order")
+
+
+def validate_phase(values, *, noop=False):
+    for field in ("", "cpu_"):
+        times = values[field + "trials_ms"]
+        require(len(times) == 3 and all(isfinite(t) and (t >= 0 if noop else t > 0) for t in times)
+                and median(times) == values[field + "median_ms"], "invalid phase times")
+    require(0 < values["baseline_mib"] <= values["peak_mib"] < float("inf")
+            and values["peak_mib"] - values["baseline_mib"] == values["extra_mib"] >= 0,
+            "invalid phase RSS")
+
+
+def paired(trials, phase, new, old):
+    result, flag = [], []
+    for clock in ("cpu_median_ms", "median_ms"):
+        pairs = [t[old][phase][clock] / t[new][phase][clock] for t in trials]
+        require(all(isfinite(r) and r > 0 for r in pairs), "invalid paired time")
+        result.append(f"{median(pairs):.3f} [{min(pairs):.3f}, {max(pairs):.3f}] "
+                      f"{sum(r > 1 for r in pairs)}/6")
+        flag.append((median([1 / r for r in pairs]) > 1.05, sum(r < 1 for r in pairs) >= 5))
+    slower = all(r[0] for r in flag) and any(r[1] for r in flag)
+    rss = [median(t[e][phase]["peak_mib"] for t in trials) for e in (old, new)]
+    increase = [median(t[e][phase]["extra_mib"] for t in trials) for e in (old, new)]
+    return [*result, f"{rss[0]:.2f} / {rss[1]:.2f}", f"{increase[0]:.2f} / {increase[1]:.2f}", slower]
+
+
+def spread(values):
+    return f"{median(values):.6f} [{min(values):.6f}, {max(values):.6f}]"
+
+
+def gap(a, b):
+    changes = [x - y for x, y in zip(a, b, strict=True)]
+    return f"{spread(changes)}; wins/ties/losses " + "/".join(map(str, (
+        sum(v > 0 for v in changes), changes.count(0), sum(v < 0 for v in changes))))
+
+
+def forest(path):
+    head, *rows = records(path.read_bytes())
+    kind = head["study"]
+    check_study(head, "benchatlas_forest_controls.py")
+    require(kind in ("isolation", "extra"), "unknown forest protocol")
+    _, frozen = report.load([FROZEN])
+    names = ("thyroid", "shuttle") if kind == "isolation" else ("bank", "cancer")
+    refs = {(r["name"], r["tag"]): r for r in frozen if r["model"] == kind and r["name"] in names}
+    for row in rows:
+        ref = refs.pop((row["name"], row["tag"]), None)
+        require(ref and all(row[k] == ref[k] for k in ("options", "sha256", "truth_sha256", "shape"))
+                and row["controls"] == {e: ref["quality"][e] for e in ("rust", "sklearn")},
+                "changed forest control")
+        trials = row["trials"]
+        require(all(set(t["results"]) == {"rust", "sklearn"} for t in trials), "missing forest engine")
+        print(row["name"], row["tag"])
+        if kind == "isolation":
+            require([(t["seed"], t["bootstrap"]) for t in trials] ==
+                    [(i, b) for i in range(12) for b in (True, False)], "changed seed or policy")
+            scores = {}
+            for mode in (True, False):
+                for e in ("rust", "sklearn"):
+                    values = scores[e, mode] = [t["results"][e]["ap"] for t in trials if t["bootstrap"] == mode]
+                    require(all(0 <= v <= 1 for v in values), "invalid average precision")
+                    for t in trials:
+                        if t["bootstrap"] == mode:
+                            check_digest(t["results"][e]["sha256"])
+                a, b = scores["rust", mode], scores["sklearn", mode]
+                print(mode, spread(a), spread(b), gap(a, b), sep=" | ")
+            for e in ("rust", "sklearn"):
+                print(e, "without minus with", gap(scores[e, False], scores[e, True]))
+        else:
+            require([t["seed"] for t in trials] == list(range(42, 62)), "changed forest seeds")
+            n = row["options"]["n_estimators"]
+            for e in ("rust", "sklearn"):
+                builds = [t["results"][e] for t in trials]
+                for b in builds:
+                    require(len(b["depths"]) == len(b["leaves"]) == len(b["roots"]) == n
+                            and all(0 <= d <= row["options"]["max_depth"] and 1 <= leaves <= 2 ** d
+                                    for d, leaves in zip(b["depths"], b["leaves"]))
+                            and all(v >= 0 for v in b["feature_counts"])
+                            and all((root is None and depth == 0)
+                                    or (root is not None and 0 <= root[0] < row["shape"][1] and isfinite(root[1]))
+                                    for root, depth in zip(b["roots"], b["depths"]))
+                            and sum(b["feature_counts"]) == sum(b["leaves"]) - n
+                            and len(b["feature_counts"]) == row["shape"][1]
+                            and 0 <= b["singleton_fraction"] <= 1 and 1 <= b["mean_support"] <= row["shape"][0]
+                            and .5 <= b["mean_confidence"] <= 1 and 0 <= b["training_brier"] <= 1,
+                            "invalid tree aggregates")
+                print(e, "mean leaves per tree", spread([sum(b["leaves"]) / n for b in builds]))
+                print(e, "depth cap fraction", spread([b["depths"].count(row["options"]["max_depth"]) / n
+                                                       for b in builds]))
+                for field in ("singleton_fraction", "mean_support", "mean_confidence", "training_brier"):
+                    print(e, field, spread([b[field] for b in builds]))
+                counts = [sum(v) for v in zip(*(b["feature_counts"] for b in builds))]
+                print(e, "most split features", sorted(range(len(counts)), key=counts.__getitem__,
+                                                       reverse=True)[:5])
+    require(not refs, "missing forest controls")
+
+
+def roots(path):
+    data = json.loads(path.read_bytes())
+    extra = path.with_name("parity-extra.jsonl").read_bytes()
+    require(data["script"] == sha256(Path(__file__).with_name("benchatlas_roots.py").read_bytes()).hexdigest()
+            and data["extra"] == sha256(extra).hexdigest(), "changed root study")
+    for row in map(json.loads, extra.splitlines()[1:]):
+        r = data[row["name"]]
+        same = [(t["seed"], i, a[0]) for t in row["trials"] for i, (a, b) in enumerate(zip(
+            t["results"]["rust"]["roots"], t["results"]["sklearn"]["roots"], strict=True))
+                if a and b and a[0] == b[0]]
+        ex = r["example"]
+        require(r["trees"] == 640 and r["same_feature"] == len(same)
+                and 0 <= r["same_partition"] <= len(same), "invalid root counts")
+        if r["same_partition"] < len(same):
+            require((ex["seed"], ex["tree"], ex["feature"]) in same
+                    and 0 < ex["changes"] == abs(ex["left"][0] - ex["left"][1]) < row["shape"][0],
+                    "invalid root example")
+        print(row["name"], r)
+    for k in ("constant_0", "constant_30"):
+        for e in ("rust", "sklearn"):
+            counts = data[k][e]
+            require(len(counts) == 20 and all(isinstance(c, int) and 0 <= c <= 32 for c in counts),
+                    "invalid synthetic tree counts")
+            print(k, e, sum(counts), "/ 640", "range", min(counts), max(counts))
+
+
+def time_controls(path):
+    head, *rows = records(path.read_bytes())
+    check_study(head, "benchatlas_time_controls.py")
+    _, frozen = report.load([FROZEN])
+    streams = [r for r in frozen if r["model"] == "online"]
+    require([r["tag"] for r in rows] == ["raw", "history", "jan11", "jan18"], "unexpected time windows")
+    for row, ref in zip(rows[:2], streams, strict=True):
+        model = row["model"]
+        expected = ref["quality"]["rust"]
+        require(row["name"] == ref["name"] and row["inputs"] == ref["sha256"]
+                and row["prediction"] == expected["sha256"] and model["accuracy"] == expected["score"]
+                and row["persistence"]["accuracy"] == ref["naive"]
+                and row["persistence"] == rows[0]["persistence"]
+                and all(isclose(model[k] / 1000, expected[key])
+                        for k, key in (("worst", "rolling_min"), ("last", "rolling_last")))
+                and all(0 <= d["worst"] <= d["last"] <= 1000 and 0 <= d["worst_start"] <= ref["shape"][2] - 1000
+                        for d in (model, row["persistence"])), "changed online control")
+        print(row["tag"], model, "lag one", row["persistence"])
+    for row, following in zip(rows[2:], (rows[3]["train"], frozen[-1]["shape"][0]), strict=True):
+        require(row["name"] == "taxi" and min(row["train"], row["validation"], row["embargo"]) > 0
+                and row["train"] + row["validation"] + row["embargo"] == following, "invalid embargo")
+        for field in ("training", "queries", "target", "truth"):
+            check_digest(row[field])
+        methods = row["methods"]
+        require(set(methods) == {"ridge", "zone", "cell"}, "missing Taxi control")
+        zones = methods["ridge"]["zones"]
+        for k, m in methods.items():
+            check_digest(m["prediction"])
+            scores = m["zones"]
+            require(0 <= m["fallbacks"] <= row["validation"] and zones and zones.keys() == scores.keys()
+                    and sum(v[0] for v in scores.values()) <= row["validation"]
+                    and all(count == zones[z][0] >= 30 and isfinite(mae) and mae >= 0
+                            for z, (count, mae) in scores.items())
+                    and all(0 < m[f] and isfinite(m[f]) for f in ("mae", "cpu_ms", "elapsed_ms")),
+                    "invalid Taxi aggregates")
+            wins = sum(v[1] < zones[z][1] for z, v in scores.items())
+            print(row["tag"], k, m["mae"], m["fallbacks"], wins, "/", len(zones),
+                  "CPU / elapsed ms", m["cpu_ms"], m["elapsed_ms"])
+
+
+def phases(path):
+    head, *rows = records(path.read_bytes())
+    require(head["threads"] == head["warmup"] == 1 and head["runner"] ==
+            sha256(Path(__file__).with_name("benchatlas_solver_phases.py").read_bytes()).hexdigest(),
+            "unexpected phase protocol")
+    prior, frozen = reference()
+    require(head["cpu"] == prior["cpu"], "changed profile host")
+    check_digest(head["test"])
+    hist = head["repeats"] == 6
+    names = ["har", "fraud"] if hist else ["fraud", "har", "santander", "porto", "ieee", "cover"]
+    require([r["name"] for r in rows] == names, "incomplete profile")
+    if hist:
+        prior = FROZEN.parent.parent / "histogram-prior-phases.jsonl"
+        states = {r["name"]: r["state"] for r in map(json.loads, prior.read_bytes().splitlines()[1:])}
+    for row in rows:
+        ref, = [r for r in frozen if r["name"] == row["name"] and r["model"] == ("hist" if hist else "linear")]
+        require(row["inputs"] == ref["sha256"] and row["options"] == ref["options"], "changed profile inputs")
+        if hist:
+            runs = [(bins, build, score, total) for (bins, total), (build, score)
+                    in zip(row["bins_and_fit_ms"], row["build_and_score_ms"], strict=True)]
+            require(len(runs) == 6 and row["state"] == states[row["name"]] and all(
+                min(b, h, s) > 0 and b+h+s < t and isfinite(t) for b, h, s, t in runs), "invalid tree profile")
+            print(row["name"], "binning, accumulation, cut scoring (% of fit)",
+                  *[spread([100 * t[i] / t[3] for t in runs]) for i in range(3)])
+        else:
+            runs = row["trials"]
+            require(head["repeats"] == len(runs) == 3
+                    and row["probabilities"] == ref["quality"]["rust"]["sha256"]
+                    and all(t["steps"] == ref["trials"][0]["rust"]["iterations"] < t["calls"]
+                            and t["calls"] == runs[0]["calls"] and 0 < t["objective_s"] < t["fit_s"]
+                            and isfinite(t["fit_s"]) and 0 < t["response_s"] < float("inf")
+                            for t in runs), "invalid logistic profile")
+            print(row["name"], runs[0]["steps"], "steps,", runs[0]["calls"], "evaluations,",
+                  spread([100 * t["objective_s"] / t["fit_s"] for t in runs]), "% of fit,",
+                  spread([1000 * t["objective_s"] / t["calls"] for t in runs]), "ms/eval,",
+                  spread([1000 * t["response_s"] for t in runs]), "ms/query")
+
+
+def check_wheels(host, prior):
+    for key in ("benchmark_version", "threads", "seed", "check_bytecode", "profile_csr",
+                "host", "cpu", "cpu_timer", "cpu_resolution_s", "python", "sklearn", "numpy",
+                "scipy", "pandas", "pyarrow", "psutil"):
+        require(same(host.get(key), prior[key]), f"changed wheel comparison: {key}")
+    require(host["repeats"] == 3 and host["rounds"] == 6 and not host["check_ridge"]
+            and not host.get("wrappers_only") and host["runner_sha256"] == recorder()
+            and host["screen_sha256"] == V9
+            and host["baseline_revision"] and host["candidate_revision"]
+            and host["baseline_revision"] != host["candidate_revision"], "unexpected protocol")
+
+
+def wheel_comparison(path, kind):
+    _, rows, _, _, builds = comparison(path, kind)
+    for row in rows:
+        print(report.title(row), row["shape"], report.metric(row), "Rust / sklearn",
+              row["quality"]["rust"]["score"], row["quality"]["sklearn"]["score"])
+        print("worker peak MiB, baseline / rust / sklearn:", *[round(median(
+            max(t[e][p]["peak_mib"] for p in ("fit", "predict")) for t in row["trials"]), 2)
+            for e in report.ENGINES])
+        for phase in ("fit", "predict"):
+            for engine in ("baseline", "sklearn"):
+                print(row["name"], row["tag"], phase, engine,
+                      *paired(row["trials"], phase, "rust", engine), sep=" | ")
+    return builds
+
+
+def short_products(path):
+    return wheel_comparison(path, "cluster")
+
+
+def lloyd_batches(path):
+    head, *trials = records(path.read_bytes())
+    check_study(head, "benchatlas_lloyd_batches.py")
+    require((head["rounds"], head["repeats"], head["fits"], head["queries"]) == (6, 3, 8, 128),
+            "changed Digits batch protocol")
+    validate_pairs(trials, ("baseline", "rust"), Random(731))
+    tags = ["seed42", "seed43", "seed44"]
+    builds = {}
+    for trial in trials:
+        for by_seed in trial.values():
+            require(list(by_seed) == tags, "changed seed order")
+            for row in by_seed.values():
+                require(not row["warnings"], "unexpected Digits warning")
+                for phase in ("fit", "predict"):
+                    validate_phase(row[phase])
+    for tag in tags:
+        by_tag = [{e: s[tag] for e, s in t.items()} for t in trials]
+        for trial in by_tag:
+            check_builds(trial, builds, False)
+        for phase in ("fit", "predict"):
+            print(tag, phase, *paired(by_tag, phase, "rust", "baseline"), sep=" | ")
+    return builds
+
+
+def prepared(path, *, partial=False):
+    head, *rows = records(path.read_bytes())
+    _, frozen = report.load([FROZEN])
+    check_study(head, "benchatlas_prepared.py")
+    require((head["rounds"], head["repeats"]) == (6, 3), "unexpected snapshot protocol")
+    tasks = [n for group in SNAPSHOTS.values() for n in group]
+    require(head["tasks"] == tasks and 0 < len(rows) <= len(tasks) and (len(rows) < len(tasks)) == partial
+            and [r["name"] for r in rows] == tasks[:len(rows)],
+            "missing snapshot cases")
+    rng = Random(749)
+    for row in rows:
+        config = row["config"]
+        for k in ("extension", "wrappers"):
+            check_digest(row["build"][k])
+        require(row["name"] in SNAPSHOTS.get(config["estimator"], ()), "unexpected snapshot case")
+        ref, = [r for r in frozen if r["name"] == row["name"] and r["estimator"] == config["estimator"]]
+        require(all(row[k] == ref[k] for k in ("sha256", "truth_sha256"))
+                and row["build"] == rows[0]["build"] and config["prediction"] == ref["quality"]["rust"]["sha256"]
+                and all(config[k] == ref[k] for k in ("options", "shape", "nnz"))
+                and config["targets"] == ref["target_shape"]
+                and config["method"] == ("predict" if ref["estimator"] == "Ridge" else "predict_proba"),
+                "unexpected snapshot control")
+        validate_pairs(row["trials"], ("array", "prepared"), rng)
+        for trial in row["trials"]:
+            for name, phases in trial.items():
+                expected = {"one", "ten"} | ({"retained", "conversion"} if name == "prepared" else set())
+                require(phases.keys() == expected, "missing snapshot phase")
+                for values in phases.values():
+                    validate_phase(values)
+        for phase in ("one", "ten"):
+            print(row["name"], phase, *paired(row["trials"], phase, "prepared", "array"), sep=" | ")
+        print("worker peak MiB, one and ten only, array / prepared:", *[round(median(
+            max(t[e][p]["peak_mib"] for p in ("one", "ten")) for t in row["trials"]), 2)
+            for e in ("array", "prepared")])
+        for field in ("cpu_median_ms", "median_ms", "baseline_mib", "peak_mib", "extra_mib"):
+            print("conversion / retained", field, *[round(median(t["prepared"][p][field]
+                                                                 for t in row["trials"]), 4)
+                                                    for p in ("conversion", "retained")])
+        _, width, queries = config["shape"]
+        values = (queries + 1 + 2 * config["nnz"][1]) if config["nnz"] else queries * width
+        print("owned payload MiB on 64-bit:", round(8 * values / 2**20, 3))
+    return rng, rows[0]["build"]
+
+
+def cost_cases(kind, frozen):
+    if kind == "labels":
+        return [r for name in ("cifar", "fashion", "arxiv", "esc") for r in frozen
+                if r["name"] == name and r["model"] == "ridge_class"]
+    names = {"ridge": ("bike", "ames", "movies"), "trees": ("bike", "housing", "bank", "mol"),
+             "text": ("news", "imdb")}
+    require(kind in names, "unknown component study")
+    estimators = dict(ridge="Ridge", trees="ExtraTrees", text="MultinomialNB")
+    return [r for name in names[kind] for r in frozen if r["name"] == name
+            and r["estimator"].startswith(estimators[kind])]
+
+
+def cost_checks(kind, ref, checks):
+    n, p, queries = ref["shape"]
+    if kind == "ridge":
+        require(0 <= checks["output_error"] <= (1e-5 if ref["nnz"] else 1e-8)
+                and all(0 <= checks[k] < float("inf") for k in ("slope_residual", "intercept_residual")),
+                "invalid independent Ridge comparison")
+        if ref["nnz"]:
+            require(0 <= checks["reference_residual"] <= 1e-7 and 0 < checks["reference_steps"] <= 4000
+                    and p <= checks["gram_nnz"] <= p * p, "invalid sparse solve")
+            return {"train_input", "owned_solve", "query_input", "owned_response"}
+        require(checks["reference_rank"] == p, "invalid augmented solve")
+        return {"products", "factor_solve", "query_input", "owned_response"}
+    if kind == "trees":
+        check_digest(checks["training_partitions"])
+        leaves, depths = checks["leaves"], checks["depths"]
+        require(len(leaves) == len(depths) == ref["options"]["n_estimators"]
+                and checks["nodes"] == 2 * sum(leaves) - len(leaves)
+                and all(0 <= d <= ref["options"]["max_depth"] and 1 <= size <= min(n, 2**d)
+                        for d, size in zip(depths, leaves)), "invalid topology")
+        return {"column_copy"}
+    classes = dict(fashion=10, cifar=10, arxiv=40, esc=50, news=20, imdb=2)
+    require(checks["classes"] == classes[ref["name"]], "wrong class count")
+    if kind == "labels":
+        check_digest(checks["margins"])
+        require(checks["block_errors"].keys() == {"512", "2048"}
+                and all(0 <= v <= 1e-7 for v in checks["block_errors"].values()), "invalid margins")
+        return {"query_input", "owned_margins", "first_maximum", "owned_response", "block_512", "block_2048"}
+    check_digest(checks["counts"])
+    require(0 <= checks["empty_rows"] <= queries, "invalid sparse rows")
+    return {"train_input", "owned_fit", "query_input", "owned_response", "reference_scores", "reference_softmax"}
+
+
+def binding_costs(path):
+    head, *rows = records(path.read_bytes())
+    check_study(head, "benchatlas_binding_costs.py")
+    _, frozen = report.load([FROZEN])
+    require(head["repeats"] == 3, "changed component settings")
+    kind = head["study"]
+    refs = cost_cases(kind, frozen)
+    require(len(rows) == len(refs) > 0, "missing component cases")
+    for row, ref in zip(rows, refs, strict=True):
+        config = row["config"]
+        for field in ("extension", "wrappers"):
+            check_digest(row[field])
+            require(row[field] == rows[0][field], "mixed component builds")
+        probability = ref["estimator"] in ("ExtraTreesClassifier", "MultinomialNB")
+        require(all(ref[k] == row[k] for k in ("name", "model", "tag"))
+                and all(config[k] == ref[k] for k in ("estimator", "shape", "options", "nnz"))
+                and config["targets"] == ref["target_shape"] and config["study"] == kind
+                and config["method"] == ("predict_proba" if probability else "predict")
+                and row["inputs"] == ref["sha256"] and row["truth"] == ref["truth_sha256"]
+                and config["prediction"] == ref["quality"]["rust"]["sha256"], "changed component inputs")
+        checks = row["checks"]
+        extra = cost_checks(kind, ref, checks)
+        phases = row["phases"]
+        expected = {"noop", "fit", "predict"} | {f"{k}_{d}" for d in (8, 2, 1) for k in ("noop", "copy")}
+        n = ref["shape"][2]
+        cols = (checks.get("classes", 2) if probability else 1)
+        require(row["output_bytes"] == n * cols * 8 and phases.keys() == extra | expected,
+                "changed component stages or output size")
+        print(report.title(ref), ref["shape"], "quality", ref["quality"]["rust"]["score"], checks)
+        print("phase | CPU ms | elapsed ms | initial, peak, increase (MiB)")
+        for name, values in phases.items():
+            validate_phase(values, noop=name.startswith("noop"))
+            print(name, *(round(values[k], 5) for k in ("cpu_median_ms", "median_ms", "baseline_mib",
+                                                       "peak_mib", "extra_mib")), sep=" | ")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    studies = dict(screen=screen, cluster=short_products, batches=lloyd_batches, prepared=prepared, forest=forest,
+                   phases=phases, roots=roots, time=time_controls, costs=binding_costs,
+                   hist=lambda path: wheel_comparison(path, "hist"),
+                   linear=lambda path: wheel_comparison(path, "linear"))
+    parser.add_argument("study", choices=studies)
+    parser.add_argument("path", type=Path)
+    args = parser.parse_args()
+    studies[args.study](args.path)

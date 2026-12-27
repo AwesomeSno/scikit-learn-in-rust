@@ -1,0 +1,252 @@
+"""Standard-library checks of the replay and two-clock decision rule."""
+from copy import deepcopy
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+from random import Random
+from tempfile import TemporaryDirectory
+import unittest
+
+import benchatlas_parity_report as audit
+
+
+DATA = audit.FROZEN.parent.parent
+
+
+class ParityTests(unittest.TestCase):
+    def validate(self, fn, head, rows, reason=None):
+        with TemporaryDirectory() as d, redirect_stdout(StringIO()):
+            path = Path(d) / "record.jsonl"
+            path.write_text("".join(json.dumps(row) + "\n" for row in [head, *rows]))
+            if reason is None:
+                return fn(path)
+            with self.assertRaisesRegex(ValueError, reason):
+                fn(path)
+
+    def test_long_batches_require_stable_distinct_builds_and_the_recorded_budget(self):
+        h, *turns = map(json.loads, (DATA / "parity-lloyd-batches.jsonl").read_bytes().splitlines())
+        builds = self.validate(audit.lloyd_batches, h, turns)
+        self.assertNotEqual(builds["rust"][0], builds["baseline"][0])
+        for field, value, reason in (("queries", 127, "protocol"), ("numpy", "other", "environment"),
+                                     ("script", "f" * 64, "protocol"), ("threads", 2, "protocol")):
+            self.validate(audit.lloyd_batches, dict(h, **{field: value}), turns, reason)
+        self.validate(audit.lloyd_batches, h, turns[:-1], "paired round")
+        self.validate(audit.lloyd_batches, h, [turns[1], turns[0], *turns[2:]], "seeded")
+        for edit, reason in (
+                (lambda t: t["seed44"].update(extension_sha256="f" * 64), "mixed rust"),
+                (lambda t: t["seed43"].update(warnings=["tie"]), "warning"),
+                (lambda t: t.pop("seed42"), "seed order"),
+                (lambda t: t["seed44"]["predict"].update(peak_mib=0), "RSS")):
+            bad = deepcopy(turns)
+            edit(bad[-1]["rust"])
+            self.validate(audit.lloyd_batches, h, bad, reason)
+
+    def test_snapshot_workflows_include_conversion_and_reject_partial_suites(self):
+        host, refs = audit.report.load([audit.FROZEN])
+        tasks = ["fraud", "har", "santander", "ieee", "news", "imdb", "movies", "rossmann", "taxi"]
+        h = {k: host[k] for k in ("cpu", "host", "python", "numpy", "scipy", "threads")}
+        script = Path(__file__).with_name("benchatlas_prepared.py")
+        h.update(tasks=tasks, repeats=3, rounds=6, screen=audit.sha256(audit.FROZEN.read_bytes()).hexdigest(),
+                 script=audit.sha256(script.read_bytes()).hexdigest())
+        rng, rows = Random(749), []
+        sample = dict(trials_ms=[2., 3., 4.], median_ms=3., cpu_trials_ms=[1., 2., 3.],
+                      cpu_median_ms=2., baseline_mib=10., peak_mib=12., extra_mib=2.)
+        for name in tasks:
+            ref, = [r for r in refs if r["name"] == name and r["estimator"] in audit.SNAPSHOTS]
+            cfg = {k: ref[k] for k in ("estimator", "shape", "options", "nnz")}
+            cfg.update(targets=ref["target_shape"], prediction=ref["quality"]["rust"]["sha256"],
+                       method="predict" if ref["estimator"] == "Ridge" else "predict_proba")
+            array = dict(one=sample, ten=sample)
+            modes = dict(array=array, prepared=dict(array, retained=sample, conversion=sample))
+            trials, order = [], list(modes)
+            for _ in range(3):
+                rng.shuffle(order)
+                trials.extend({key: modes[key] for key in turn} for turn in (order, reversed(order)))
+            rows.append(dict(name=name, sha256=ref["sha256"], truth_sha256=ref["truth_sha256"],
+                             config=cfg, build=dict(extension="a" * 64, wrappers="b" * 64), trials=trials))
+        self.validate(audit.prepared, h, rows)
+        self.validate(audit.prepared, dict(h, tasks=tasks[:-1]), rows[:-1], "missing snapshot")
+        self.validate(audit.prepared, h, rows[:-1], "missing snapshot")
+        def resume(path):
+            return audit.prepared(path, partial=True)
+
+        resumed, build = self.validate(resume, h, rows[:-1])
+        self.assertEqual(build, rows[-1]["build"])
+        audit.validate_pairs(rows[-1]["trials"], ("array", "prepared"), resumed)
+        self.assertEqual(rng.getstate(), resumed.getstate())
+        self.validate(resume, h, rows, "missing snapshot")
+        self.validate(resume, h, rows[1:], "missing snapshot")
+        for edit, reason in (
+                (lambda r: r["build"].update(wrappers="c" * 64), "snapshot control"),
+                (lambda r: r["config"].update(method="predict_proba"), "snapshot control"),
+                (lambda r: r["config"].update(prediction="f" * 64), "snapshot control"),
+                (lambda r: r["trials"][0]["prepared"].pop("conversion"), "snapshot phase"),
+                (lambda r: r["trials"][1]["array"]["ten"].update(cpu_median_ms=0.), "phase times")):
+            bad = deepcopy(rows)
+            edit(bad[-1])
+            self.validate(audit.prepared, h, bad, reason)
+
+    def test_joint_counts_use_the_same_case_and_the_right_direction(self):
+        _, rows = audit.report.load([audit.FROZEN])
+        self.assertEqual(audit.joint(rows), {
+            "quality": (58, 68), "fit": (47, 64), "prediction": (51, 64),
+            "peak": (64, 68), "joint": (31, 57)})
+        for row in rows:
+            self.assertEqual(all(audit.axes(row, "sklearn")), audit.report.joint_level(row, "sklearn") == 3)
+        self.assertEqual([len(audit.cost_cases(k, rows)) for k in ("ridge", "trees", "text", "labels")],
+                         [4, 4, 2, 8])
+        self.assertEqual(sum(r["shape"][2] for r in audit.cost_cases("labels", rows)), 70603)
+
+    def test_component_controls(self):
+        _, rows = audit.report.load([audit.FROZEN])
+        sparse = audit.cost_cases("ridge", rows)[-1]
+        checks = dict(output_error=1e-9, slope_residual=.0001, intercept_residual=1e-10,
+                      reference_steps=17, gram_nnz=50000, reference_residual=1e-10)
+        self.assertIn("owned_solve", audit.cost_checks("ridge", sparse, checks))
+        with self.assertRaisesRegex(ValueError, "sparse solve"):
+            audit.cost_checks("ridge", sparse, dict(checks, reference_residual=1e-3))
+        with self.assertRaisesRegex(ValueError, "independent Ridge"):
+            audit.cost_checks("ridge", sparse, dict(checks, output_error=float("nan")))
+        for kind, bad, reason in (
+                ("trees", dict(nodes=90, leaves=[2] * 32, depths=[1] * 32, training_partitions="a" * 64),
+                 "topology"),
+                ("labels", dict(classes=10, margins="b" * 64, block_errors={"512": 0}), "margins"),
+                ("text", dict(classes=2, counts="c" * 64, empty_rows=0), "class count")):
+            with self.assertRaisesRegex(ValueError, reason):
+                audit.cost_checks(kind, audit.cost_cases(kind, rows)[0], bad)
+
+    def test_clock_resolution_and_rss_controls(self):
+        sample = dict(cpu_trials_ms=[1., 2., 3.], cpu_median_ms=2., trials_ms=[2., 3., 4.],
+                      median_ms=3., baseline_mib=10., peak_mib=12., extra_mib=2.)
+        audit.validate_phase(sample)
+        noop = dict(sample, cpu_trials_ms=[0., 0., .001], cpu_median_ms=0.)
+        audit.validate_phase(noop, noop=True)
+        for bad in (noop, dict(sample, trials_ms=[2., 3., float("inf")]),
+                    dict(sample, median_ms=2.), dict(sample, cpu_trials_ms=[1., 3.]),
+                    dict(sample, extra_mib=3.), dict(sample, baseline_mib=-1.)):
+            with self.assertRaises(ValueError):
+                audit.validate_phase(bad)
+
+    def test_forest_phase_and_temporal_evidence(self):
+        with redirect_stdout(StringIO()):
+            audit.forest(DATA / "parity-isolation.jsonl")
+            audit.forest(DATA / "parity-extra.jsonl")
+            audit.roots(DATA / "parity-roots.json")
+            audit.phases(DATA / "parity-hist-phases.jsonl")
+            audit.phases(DATA / "parity-logistic-phases.jsonl")
+            audit.time_controls(DATA / "parity-time-controls.jsonl")
+            for kind in ("trees", "ridge", "text", "labels"):
+                audit.binding_costs(DATA / f"parity-costs-{kind}.jsonl")
+
+    def test_changed_records_are_rejected_offline(self):
+        def changed(name, fn, edit, reason):
+            h, *rows = map(json.loads, (DATA / f"parity-{name}.jsonl").read_bytes().splitlines())
+            edit(rows)
+            self.validate(fn, h, rows, reason)
+
+        changed("isolation", audit.forest, lambda r: r[1]["trials"][3].update(bootstrap=True), "policy")
+        changed("isolation", audit.forest, lambda r: r.pop(), "missing forest")
+        changed("extra", audit.forest, lambda r: r[0]["trials"][0]["results"]["rust"]["leaves"].pop(),
+                "tree aggregates")
+        changed("hist-phases", audit.phases, lambda r: r[0].update(state="different"), "tree profile")
+        changed("logistic-phases", audit.phases, lambda r: r[-1].update(probabilities="0" * 64),
+                "logistic profile")
+        changed("logistic-phases", audit.phases, lambda r: r[2]["trials"][1].update(calls=10),
+                "logistic profile")
+        changed("costs-text", audit.binding_costs, lambda r: r[1].update(wrappers="b" * 64), "mixed")
+        changed("costs-trees", audit.binding_costs, lambda r: r[2]["phases"].pop("copy_2"), "stages")
+        changed("costs-ridge", audit.binding_costs, lambda r: r[0].update(output_bytes=32), "output size")
+        changed("time-controls", audit.time_controls, lambda r: r[-1].update(embargo=0), "embargo")
+        changed("time-controls", audit.time_controls, lambda r: r[1]["model"].update(worst=1000), "online")
+
+    def test_control_identity_is_the_v9_candidate(self):
+        _, frozen = audit.report.load([audit.FROZEN])
+        old = next(r for r in frozen if r["name"] == "mnist" and r["tag"] == "pixels")
+        row = deepcopy(old)
+        row["quality"]["baseline"] = deepcopy(old["quality"]["rust"])
+        row["trials"][0]["baseline"] = deepcopy(old["trials"][0]["rust"])
+        audit.check_case(row, old)
+        for error, change in (
+            ("truth_sha256", lambda r: r.update(truth_sha256="f" * 64)),
+            ("control", lambda r: r["quality"]["baseline"].update(score=0)),
+            ("centers", lambda r: r["trials"][0]["baseline"].update(centers_sha256="f" * 64)),
+            ("split", lambda r: r["source"].update(split="another day")),
+            ("source metadata", lambda r: r["source"].update(shared_pca_ms=3.)),
+            ("options", lambda r: r["options"].update(n_init=True)),
+            ("warning", lambda r: r["trials"][0]["rust"].update(warnings=["overflow"])),
+        ):
+            bad = deepcopy(row)
+            change(bad)
+            with self.assertRaisesRegex(ValueError, error):
+                audit.check_case(bad, old)
+
+    def test_wheel_comparison_checks_builds_controls_and_restart_order(self):
+        header, frozen = audit.reference()
+        header.update(baseline_revision="control", candidate_revision="pilot", check_ridge=False,
+                      screen_sha256=audit.V9, runner_sha256=audit.recorder(), repeats=3, rounds=6)
+        rng, rows = Random(42), []
+        for ref in audit.controls("linear", frozen):
+            row = deepcopy(ref)
+            row["quality"]["baseline"] = row["quality"]["rust"]
+            runs, = row["trials"]
+            runs["baseline"] = dict(deepcopy(runs["rust"]), extension_sha256="a" * 64)
+            for run in runs.values():
+                for phase in ("fit", "predict"):
+                    for clock in ("", "cpu_"):
+                        run[phase][clock + "trials_ms"].append(run[phase][clock + "median_ms"])
+            row["trials"] = [{e: runs[e] for e in order} for order in audit.recorded_orders(6, rng)]
+            rows.append(row)
+
+        def complete(path):
+            return audit.wheel_comparison(path, "linear")
+
+        def resume(path):
+            return audit.comparison(path, "linear", partial=True)
+
+        builds = self.validate(complete, header, rows)
+        _, _, refs, resumed, observed = self.validate(resume, header, rows[:2])
+        self.assertEqual(builds, observed)
+        self.assertEqual(len(refs), 4)
+        for row in rows[2:]:
+            audit.validate_pairs(row["trials"], ("rust", "baseline", "sklearn"), resumed)
+        self.assertEqual(rng.getstate(), resumed.getstate())
+        self.validate(complete, header, rows[:-1], "complete linear")
+        self.validate(resume, header, rows, "partial linear")
+        self.validate(resume, header, rows[1:], "changed name")
+        self.validate(complete, dict(header, threads=2), rows, "threads")
+        self.validate(complete, dict(header, check_ridge=True), rows, "protocol")
+        self.validate(complete, dict(header, candidate_revision="control"), rows, "protocol")
+        for edit, reason in (
+                (lambda r: r["trials"].reverse(), "seeded engine order"),
+                (lambda r: r["quality"]["sklearn"].update(sha256="a" * 64), "sklearn control"),
+                (lambda r: r["trials"][0]["rust"].update(extension_sha256="e" * 64), "mixed rust"),
+                (lambda r: r["trials"][0]["rust"]["fit"].update(peak_mib=-1.), "RSS")):
+            bad = deepcopy(rows)
+            edit(bad[-1])
+            self.validate(complete, header, bad, reason)
+        for row in rows:
+            for trial in row["trials"]:
+                trial["baseline"]["wrapper_sha256"] = "e" * 64
+        self.validate(complete, header, rows, "different pilot wrappers")
+
+    def test_reversed_pairs_and_regressions(self):
+        def trial(cpu, wall):
+            return dict(call=dict(cpu_median_ms=cpu, median_ms=wall, peak_mib=10, extra_mib=1))
+
+        for slower, cpu, wall, expected in ((5, 1.06, 1.06, True), (4, 1.06, 1.06, False),
+                                             (6, 1.06, 1.02, False), (6, 1.02, 1.06, False)):
+            trials = []
+            for i in range(6):
+                row = dict(old=trial(1, 1), new=trial(cpu, wall) if i < slower else trial(.9, .9))
+                trials.append(dict(reversed(row.items())) if i % 2 else row)
+            audit.validate_pairs(trials, ("old", "new"))
+            self.assertEqual(audit.paired(trials, "call", "new", "old")[-1], expected)
+            with self.assertRaisesRegex(ValueError, "reversed"):
+                audit.validate_pairs(trials[:5] + [trials[0]], ("old", "new"))
+            with self.assertRaisesRegex(ValueError, "missing"):
+                audit.validate_pairs(trials[:4], ("old", "new"))
+
+
+if __name__ == "__main__":
+    unittest.main()
