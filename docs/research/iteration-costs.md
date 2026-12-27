@@ -68,6 +68,50 @@ and independent calculations of the objective, gradient and probabilities.
 The [native histogram profile](iteration-parity.md#where-histogram-training-spends-time)
 explains the choice of experiment.
 
+### Short logistic fits on Veterans
+
+Each of five stratified subject folds uses mirrored training pairs.
+The prediction call scores 27 or 28 held-out subjects. Each engine
+reproduced its own v9 probability hashes and took eight optimizer
+steps on every fold. The concordance index agreed across engines.
+We used three timed batches of eight public fits and three of 512
+public probability calls. A fresh worker per engine per round ran
+the five folds in order. The 30 fold-round comparisons share six
+engine orders and overlapping training subjects.
+
+The first two ratios compare the previous experimental Rust wheel
+with the serial-gradient pilot. The last two compare scikit-learn
+with the pilot. All are paired medians of **process CPU time**;
+brackets give the range across rounds.
+
+| Fold · comparable test pairs | C-index ↑ | Rust fit [range] | Rust prediction [range] | scikit-learn fit | scikit-learn prediction |
+|---|---:|---:|---:|---:|---:|
+| 1 · 356 | .676966 | 1.238 [1.106, 1.354] | .985 [.909, 1.430] | 1.486 | 33.010 |
+| 2 · 356 | .699438 | 1.278 [1.216, 1.364] | 1.085 [.649, 1.757] | 1.797 | 43.961 |
+| 3 · 342 | .722222 | 1.297 [1.125, 1.416] | 1.058 [.986, 1.421] | 1.564 | 30.857 |
+| 4 · 324 | .706790 | 1.196 [.841, 1.244] | .905 [.683, 1.108] | 1.653 | 36.077 |
+| 5 · 328 | .762195 | 1.241 [1.119, 1.514] | .869 [.758, 1.325] | 1.595 | 35.875 |
+
+The pilot used less training CPU in 29 of 30 pairs against previous
+Rust, including all 12 for folds 1 and 5. It won 28 elapsed pairs.
+Median fit CPU was 3.49–3.72 ms per call, including the public wrapper.
+Converting the training matrix alone took 28–36 µs. For prediction,
+converting the test matrix took .61–.69 µs, the native probability call
+on owned rows .75–.82 µs, and the ordinary query 2.68–2.87 µs. These
+are separate timings. Against scikit-learn, 29 of 30 prediction pairs
+cleared 10× on both clocks. This result concerns tiny repeated queries;
+large risk datasets exercise different memory and computation costs.
+
+Fold 4 crossed the prediction regression threshold against previous
+Rust: 10.47% more CPU and 14.41% more elapsed time at the paired
+medians, with five CPU pairs slower. The absolute CPU medians were
+2.66 and 2.87 µs. Fold 5 also had slower medians but only four slower
+pairs on each clock. All five median worker peaks were higher on the
+pilot (146.51–151.38 MiB) than on previous Rust (145.05–149.00 MiB).
+Workers loaded both Python libraries for the Rust runs and retained
+allocations between folds. Use the [recording](parity-veterans.jsonl)
+to compare like phases within this study.
+
 ## Histogram boosting: gathering derivatives once
 
 Only HAR, with 561 features, could use the new path. It packs the row
@@ -355,6 +399,7 @@ First, validate the aggregate recordings without the data:
 ```sh
 python3 -SB benchmarks/benchatlas_parity_report.py phases docs/research/parity-logistic-phases.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py hist docs/research/parity-hist.jsonl
+python3 -SB benchmarks/benchatlas_veterans.py docs/research/parity-veterans.jsonl
 python3 -SB benchmarks/benchatlas_cold_rss.py docs/research/parity-cold-rss.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py cluster docs/research/parity-lloyd.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py batches docs/research/parity-lloyd-batches.jsonl
@@ -407,6 +452,8 @@ done
 python -B benchmarks/benchatlas_lloyd_batches.py "$ATLAS" --baseline "$OLD" \
   --rust "$LLOYD" --output "$OUT/batches.jsonl"
 python -B benchmarks/benchatlas_pilot_checks.py --baseline "$LLOYD" --candidate "$PILOT"
+python -B benchmarks/benchatlas_veterans.py "$OUT/veterans.jsonl" \
+  --atlas "$ATLAS" --baseline "$LLOYD" --rust "$PILOT"
 ```
 
 For a three-engine paired study use these commands. The first comparison

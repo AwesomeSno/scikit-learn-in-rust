@@ -14,6 +14,7 @@ import benchatlas_movie_pairs as movies
 import benchatlas_parity_report as audit
 import benchatlas_prepared_batches as snapshots
 import benchatlas_sparse_queries as queries
+import benchatlas_veterans as veterans
 
 
 DATA = audit.FROZEN.parent.parent
@@ -401,6 +402,36 @@ class ParityTests(unittest.TestCase):
             for trial in row["trials"]:
                 trial["baseline"]["wrapper_sha256"] = "e" * 64
         self.validate(complete, header, rows, "different pilot wrappers")
+
+    def test_histogram_comparison_keeps_all_seven_controls(self):
+        path = DATA / "parity-hist.jsonl"
+        _, rows, refs, _, builds = audit.comparison(path, "hist")
+        self.assertEqual(len(rows), 7)
+        self.assertEqual([r["name"] for r in rows if r["shape"][1] >= 128], ["har"])
+        self.assertEqual([r["quality"]["rust"] for r in rows], [r["quality"]["rust"] for r in refs])
+        self.assertEqual(builds["baseline"][1], builds["rust"][1])
+        flags = [(r["name"], phase) for r in rows for phase in ("fit", "predict")
+                 if audit.paired(r["trials"], phase, "rust", "baseline")[-1]]
+        self.assertEqual(flags, [("fraud", "fit")])
+
+    def test_short_logistic_batches_cover_all_subject_folds(self):
+        head, *trials = audit.records((DATA / "parity-veterans.jsonl").read_bytes())
+        check = veterans.check
+        builds = self.validate(check, head, trials)
+        self.assertEqual(builds, audit.comparison(DATA / "parity-hist.jsonl", "hist")[-1])
+        self.validate(check, dict(head, counts=dict(head["counts"], fit=1)), trials, "batch protocol")
+        self.validate(check, head, trials[:-1], "paired round")
+        self.validate(check, head, trials[::-1], "seeded engine order")
+        for edit, reason in (
+                (lambda r: r["rust"].update(extension_sha256="a" * 64), "mixed rust"),
+                (lambda r: r["baseline"]["folds"].pop("fold3"), "reordered folds"),
+                (lambda r: r["rust"]["folds"]["fold1"].update(steps=7), "fold control"),
+                (lambda r: r["sklearn"]["folds"]["fold5"].update(prediction="0" * 64), "fold control"),
+                (lambda r: r["rust"]["folds"]["fold2"]["phases"].pop("owned"), "missing logistic phase"),
+                (lambda r: r["rust"]["folds"]["fold3"]["phases"]["fit"].update(peak_mib=0), "RSS")):
+            bad = deepcopy(trials)
+            edit(bad[-1])
+            self.validate(check, head, bad, reason)
 
     def test_reversed_pairs_and_regressions(self):
         def trial(cpu, wall):
