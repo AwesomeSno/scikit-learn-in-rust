@@ -86,12 +86,19 @@ def check_case(row, old):
     require(0 <= row["max_output_gap"] < float("inf"), f"{key}: invalid prediction gap")
     original = old["trials"][0]
     for engine, ref in (("baseline", "rust"), ("sklearn", "sklearn")):
-        require(row["quality"][engine] == old["quality"][ref], f"{key}: changed {engine} control")
+        require(same(row["quality"][engine], old["quality"][ref]), f"{key}: changed {engine} control")
+    unchanged = row["quality"]["rust"]["sha256"] == old["quality"]["rust"]["sha256"]
+    if unchanged:
+        require(row["max_output_gap"] == old["max_output_gap"], f"{key}: changed scikit-learn gap")
     for trial in row["trials"]:
         validate_diagnostics(row, trial, dict(original, baseline=original["rust"]))
     if old["ridge_errors"] is not None:
         require("max_rust_output_gap" in row and row["ridge_errors"]["baseline"] <= 1e-8,
                 "missing or inaccurate independent Ridge comparison")
+        if unchanged:
+            require(row["max_rust_output_gap"] == 0 and same(row["quality"]["rust"], row["quality"]["baseline"])
+                    and row["ridge_errors"]["rust"] == row["ridge_errors"]["baseline"],
+                    "inconsistent scores or errors for identical Ridge outputs")
 
 
 def axes(row, engine):
@@ -141,10 +148,22 @@ def gaps(row):
 
 def fast_cases(rows, phase, factor):
     """Require the same speed threshold on CPU and elapsed, with quality retained."""
+    def ticks(clock, row, engine):
+        # As in reuse_wins(), round medians to quarter nanoseconds before
+        # multiplying so an exact 10× boundary cannot fail by one float ULP.
+        return round(clock(row, engine, phase) * 4_000_000)
+
     return {(r["name"], r["model"], r["tag"]) for r in rows
             if r["model"] != "online" and axes(r, "sklearn")[0]
-            and all(clock(r, "sklearn", phase) >= factor * clock(r, "rust", phase)
+            and all(ticks(clock, r, "sklearn") >= factor * ticks(clock, r, "rust")
                     for clock in (report.cpu_time, report.timing))}
+
+
+def clock_ratios(frozen, rows):
+    """Use the same long scikit-learn fits in each screen to describe timing conditions."""
+    return [report.timing(r, "sklearn", "fit") / report.cpu_time(r, "sklearn", "fit")
+            for ref, r in zip(frozen, rows, strict=True)
+            if ref["model"] != "online" and report.cpu_time(ref, "sklearn", "fit") >= 50]
 
 
 def ledger(screens):
@@ -162,7 +181,7 @@ def ledger(screens):
         print("|", f"{number:02d}", report.title(group[0]), "|",
               " | ".join(", ".join(m) or "all pass" for m in missing), "|")
     print("\nAll four passed in every screen:", common)
-    print("Same single unmet requirement in every screen:", single)
+    print("\nSame single unmet requirement in every screen:", single)
     print("\n| vs scikit-learn | " + " | ".join(names) + " | In all |")
     print("|---|" + "---:|" * (len(names) + 1))
 
@@ -170,8 +189,13 @@ def ledger(screens):
         sets = list(map(set, groups))
         print("|", label, "|", " | ".join(str(len(s)) for s in sets), "|", len(set.intersection(*sets)), "|")
 
+    for axis, label in enumerate(("Quality at least as high", "Faster fit", "Faster prediction", "Lower peak")):
+        counts(label, ({i for i, r in enumerate(rows) if axes(r, "sklearn")[axis]} for rows in screens.values()))
     counts("All four", ({i for i, r in enumerate(rows) if not gaps(r)} for rows in screens.values()))
     for phase in ("fit", "predict"):
+        counts(f"{phase}: lower CPU", ({i for i, r in enumerate(rows) if r["model"] != "online"
+                                       and report.cpu_time(r, "rust", phase) < report.cpu_time(r, "sklearn", phase)}
+                                      for rows in screens.values()))
         counts(f"{phase}: slower on both clocks", (report.clock_gaps(rows, "sklearn", phase)
                                                    for rows in screens.values()))
         for factor in (10, 100):
@@ -185,6 +209,42 @@ def ledger(screens):
     return common, single
 
 
+def transitions(screens):
+    """Identify every case that entered or left the set passing all four criteria."""
+    wins = {name: {i for i, row in enumerate(rows, 1) if not gaps(row)} for name, rows in screens.items()}
+    print("\n## Changes in joint wins\n")
+    print("| Comparison | Retained | Gained (case numbers) | Lost (case numbers) |")
+    print("|---|---:|---|---|")
+
+    def cases(ids):
+        return ", ".join(f"{i:02d}" for i in sorted(ids)) or "None"
+
+    names = list(wins)
+    for i, name in enumerate(names):
+        for other in names[i + 1:]:
+            old, new = wins[name], wins[other]
+            print(f"| {name} → {other} | {len(old & new)} | {cases(new - old)} | {cases(old - new)} |")
+
+
+def repeated_costs(screens):
+    """Report comparable gaps without averaging time or RSS across screens."""
+    names = list(screens)
+    rows = list(screens.values())
+    numbers = {(r["name"], r["model"], r["tag"]): i for i, r in enumerate(rows[0], 1)}
+    print("\n## Persistently slower phases\n")
+    print("Excess elapsed / CPU milliseconds over scikit-learn on both clocks in every screen. "
+          "Sorted by the final screen's CPU difference within each phase.\n")
+    print("| Phase | Case | " + " | ".join(names) + " |")
+    print("|---|---|" + "---:|" * len(names))
+    for phase in ("fit", "predict"):
+        groups = [report.clock_gaps(rs, "sklearn", phase) for rs in rows]
+        keys = set.intersection(*map(set, groups))
+        for key in sorted(keys, key=lambda k: (-groups[-1][k][1], numbers[k])):
+            number = numbers[key]
+            values = " | ".join(f"{g[key][0]:.6g} / {g[key][1]:.6g}" for g in groups)
+            print(f"| {phase} | {number:02d} {report.title(rows[0][number - 1])} | {values} |")
+
+
 def replays(before, after):
     """Both comparisons must use the same rebuilt reference, including its extension."""
     first, rows, frozen, _, builds = comparison(before, "screen")
@@ -192,8 +252,25 @@ def replays(before, after):
     require(builds["baseline"] == current["baseline"], "changed Rust control between replays")
     require(builds["rust"] != current["rust"] and first["candidate_revision"] != second["candidate_revision"],
             "expected distinct replay candidates")
-    print("Unmet requirements vs scikit-learn. Fit and prediction compare elapsed time.\n")
-    return ledger({"v9": frozen, "Before": rows, "After": release})
+    print("# BenchAtlas: results by case\n")
+    print("[Protocol and limitations](iteration-replay.md) · [Frozen reference](benchatlas-v9/screen.jsonl)\n")
+    print("Each cell lists unmet requirements against scikit-learn. Quality uses the primary metric "
+          "rounded to six decimals. Fit and prediction use elapsed time. Peak is sampled worker RSS. "
+          "Each screen has one round; the three screens had different timing conditions.\n")
+    screens = {"v9": frozen, "Previous": rows, "Proposed": release}
+    result = ledger(screens)
+    print("\nThe first five rows and worker peak cover 71 cases. The others cover 69 batch cases. "
+          "The last column counts the same cases across all three screens. Projections use one fit.\n")
+    print("## Timing conditions\n")
+    print("Fixed set of scikit-learn fits that used at least 50 ms of CPU in v9.\n")
+    print("| Screen | Fits | Elapsed / CPU, median [range] | Above 2 |")
+    print("|---|---:|---:|---:|")
+    for name, cases in screens.items():
+        ratios = clock_ratios(frozen, cases)
+        print(f"| {name} | {len(ratios)} | {spread(ratios)} | {sum(r > 2 for r in ratios)} |")
+    transitions(screens)
+    repeated_costs(screens)
+    return result
 
 
 def check_screen(host, prior):

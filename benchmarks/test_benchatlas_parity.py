@@ -3,7 +3,7 @@ from copy import deepcopy
 from contextlib import redirect_stdout
 from io import StringIO
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from random import Random
 from tempfile import TemporaryDirectory
 import unittest
@@ -29,6 +29,22 @@ class ParityTests(unittest.TestCase):
                 return fn(path)
             with self.assertRaisesRegex(ValueError, reason):
                 fn(path)
+
+    def test_public_recordings_omit_local_paths(self):
+        def check(value):
+            if isinstance(value, dict):
+                for k, v in value.items():
+                    check(k)
+                    check(v)
+            elif isinstance(value, list):
+                for v in value:
+                    check(v)
+            elif isinstance(value, str):
+                self.assertFalse(value.startswith(("/", "~/", "file:")) or PureWindowsPath(value).is_absolute())
+
+        for path in DATA.glob("parity-*.json*"):
+            with self.subTest(recording=path.name):
+                check(audit.records(path.read_bytes()) if path.suffix == ".jsonl" else json.loads(path.read_bytes()))
 
     def test_long_batches_require_stable_distinct_builds_and_the_recorded_budget(self):
         h, *turns = map(json.loads, (DATA / "parity-lloyd-batches.jsonl").read_bytes().splitlines())
@@ -212,6 +228,12 @@ class ParityTests(unittest.TestCase):
                 t, = row["trials"]
                 t["rust"]["predict"]["median_ms"] = t["sklearn"]["predict"]["median_ms"]
             self.assertEqual(audit.ledger(dict(v9=rows, before=rows, after=after)), (30, 24))
+            changed = after.index(win) + 1
+            table = StringIO()
+            with redirect_stdout(table):
+                audit.transitions(dict(v9=rows, before=rows, after=after))
+            self.assertIn("| v9 → before | 31 | None | None |", table.getvalue())
+            self.assertIn(f"| before → after | 30 | None | {changed:02d} |", table.getvalue())
             after[-1]["truth_sha256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "unmatched screen"):
                 audit.ledger(dict(v9=rows, after=after))
@@ -223,14 +245,43 @@ class ParityTests(unittest.TestCase):
         row = next(r for r in rows if r["name"] == "taxi")
         pair, = row["trials"]
         for k in ("cpu_median_ms", "median_ms"):
-            pair["rust"]["fit"][k] = 1.
-            pair["sklearn"]["fit"][k] = 10.
+            pair["rust"]["fit"][k] = .07
+            pair["sklearn"]["fit"][k] = .7
         self.assertTrue(audit.fast_cases([row], "fit", 10))
-        pair["sklearn"]["fit"]["cpu_median_ms"] = 9.999
+        pair["sklearn"]["fit"]["cpu_median_ms"] = .699999
         self.assertFalse(audit.fast_cases([row], "fit", 10))
-        pair["sklearn"]["fit"]["cpu_median_ms"] = 10.
+        pair["sklearn"]["fit"]["cpu_median_ms"] = .7
         row["quality"]["rust"]["score"] += 1.
         self.assertFalse(audit.fast_cases([row], "fit", 10))
+
+    def test_load_diagnostic_keeps_the_same_long_reference_fits(self):
+        _, rows = audit.reference()
+        after = deepcopy(rows)
+        expected = []
+        for r, copy in zip(rows, after):
+            stats = copy["trials"][0]["sklearn"]["fit"]
+            if r["model"] != "online":
+                if stats["cpu_median_ms"] >= 50:
+                    expected.append(3.)
+                stats.update(cpu_median_ms=1., median_ms=3.)
+        self.assertTrue(expected)
+        self.assertEqual(audit.clock_ratios(rows, after), expected)
+
+    def test_identical_ridge_predictions_cannot_change_scores_or_errors(self):
+        _, rows = audit.reference()
+        ref = next(r for r in rows if r["name"] == "taxi")
+        row = deepcopy(ref)
+        row["quality"]["baseline"] = deepcopy(row["quality"]["rust"])
+        row["ridge_errors"]["baseline"] = row["ridge_errors"]["rust"]
+        row["max_rust_output_gap"] = 0.
+        audit.check_case(row, ref)
+        for change in (lambda r: r["quality"]["rust"].update(score=0.),
+                       lambda r: r["ridge_errors"].update(rust=0.),
+                       lambda r: r.update(max_rust_output_gap=1e-13)):
+            bad = deepcopy(row)
+            change(bad)
+            with self.assertRaisesRegex(ValueError, "identical Ridge"):
+                audit.check_case(bad, ref)
 
     def test_generated_indicator_queries_keep_the_two_widths_and_all_four_phases(self):
         head, *rows = audit.records((DATA / "parity-synthetic-queries.jsonl").read_bytes())
@@ -347,6 +398,7 @@ class ParityTests(unittest.TestCase):
             ("split", lambda r: r["source"].update(split="another day")),
             ("source metadata", lambda r: r["source"].update(shared_pca_ms=3.)),
             ("options", lambda r: r["options"].update(n_init=True)),
+            ("scikit-learn gap", lambda r: r.update(max_output_gap=1.)),
             ("warning", lambda r: r["trials"][0]["rust"].update(warnings=["overflow"])),
         ):
             bad = deepcopy(row)

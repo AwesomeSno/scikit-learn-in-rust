@@ -40,6 +40,14 @@ data. Timing differences can reflect contention. Use the six-round
 paired studies to evaluate specific optimizations. The two screens
 below were run separately and cannot be pooled into matched pairs.
 
+To gauge the size of the delays, we fixed a group of 23 scikit-learn
+fits that took at least 50 ms of CPU in v9. We keep that group in both
+replays, even when a later CPU time falls below the cutoff. The ratio
+of elapsed to process CPU time had a median of 1.014 in v9, with a
+range of 1.005–1.117. A larger ratio means that more time passed
+while the worker was off CPU. It cannot identify a cause. We use
+the recorded times without correcting them by this ratio.
+
 ### Counting speedups
 
 For the 69 batch workloads, we also check the proposed **10× and
