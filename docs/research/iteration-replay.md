@@ -12,6 +12,12 @@ datasets. Folds, representations and random seeds count separately.
 These observations share data and cannot be treated as 71 independent
 samples of estimator performance.
 
+We also count a dataset once if at least one of its cases passes, and
+separately if every one of its cases passes. For example, the five
+Energy folds count as five cases but only one dataset. For a result
+to persist across screens, we first require the same case to pass each
+time. A win on a different fold in each screen does not qualify.
+
 Each case compares Rust with scikit-learn 1.10.0 on four criteria:
 
 1. Equal or better primary quality in the metric's own direction,
@@ -155,7 +161,14 @@ screen() {
 screen "$OLD" d5d955f8f458515eabdf710c1f82b8cc32af4a29 before
 screen "$NEW" 7260e4da8bec958f2b3863d7f3135fd446e73636 after
 python3 -SB benchmarks/benchatlas_parity_report.py replays "$OUT/before.jsonl" "$OUT/after.jsonl"
+python3 -SB benchmarks/benchatlas_report.py "$OUT/after.jsonl" \
+  --csv "$OUT/after.csv" > "$OUT/after.md"
 ```
+
+The last command exports 213 worker summaries. The JSONL retains the
+individual calls. In the single-run report, “old Rust” is the rebuilt
+v9 control. In the cross-screen comparison, “Previous” refers to the
+candidate in the first replay.
 
 For a stopped run, use the same installations and a new output file.
 Only a closed prefix with complete, newline-terminated case records

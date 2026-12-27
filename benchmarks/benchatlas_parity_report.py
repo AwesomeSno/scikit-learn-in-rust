@@ -88,31 +88,42 @@ def check_case(row, old):
     require(row["source"].keys() == old["source"].keys(), f"{key}: changed source metadata")
     for field, value in row["source"].items():
         if field == "shared_pca_ms":
-            require(0 < value < float("inf"), f"{key}: invalid PCA timing")
+            require(type(value) in (int, float) and 0 < value < float("inf"), f"{key}: invalid PCA timing")
         else:
             require(same(value, old["source"][field]), f"{key}: changed {field}")
     for result in row["quality"].values():
         check_digest(result["sha256"])
         json.dumps(result, allow_nan=False)
-    require(0 <= row["max_output_gap"] < float("inf"), f"{key}: invalid prediction gap")
+    require(type(row["max_output_gap"]) is float and 0 <= row["max_output_gap"] < float("inf"),
+            f"{key}: invalid prediction gap")
     original = old["trials"][0]
     for engine, ref in (("baseline", "rust"), ("sklearn", "sklearn")):
         require(same(row["quality"][engine], old["quality"][ref]), f"{key}: changed {engine} control")
     unchanged = row["quality"]["rust"]["sha256"] == old["quality"]["rust"]["sha256"]
     if unchanged:
         require(row["max_output_gap"] == old["max_output_gap"], f"{key}: changed scikit-learn gap")
+    if old["estimator"] == "RidgeClassifier":
+        # Equal labels alone do not imply equal margins. When margins
+        # also match the rebuilt control, the reference gap must agree.
+        margins = row["margin_gap"]
+        require(all(type(v) is float and 0 <= v <= 1e-7 for v in margins.values())
+                and (margins["baseline"] != 0 or margins["sklearn"] == old["margin_gap"]["sklearn"]),
+                f"{key}: inconsistent RidgeClassifier margins")
     for trial in row["trials"]:
         validate_diagnostics(row, trial, dict(original, baseline=original["rust"]))
     if old["ridge_errors"] is not None:
         require("max_rust_output_gap" in row and row["ridge_errors"]["baseline"] <= 1e-8,
                 "missing or inaccurate independent Ridge comparison")
         for engine, ref in (("baseline", "rust"), ("sklearn", "sklearn")):
-            require(row["ridge_errors"][engine] == old["ridge_errors"][ref],
+            require(same(row["ridge_errors"][engine], old["ridge_errors"][ref]),
                     f"{key}: changed {engine} Ridge reference error")
         if unchanged:
-            require(row["max_rust_output_gap"] == 0 and same(row["quality"]["rust"], row["quality"]["baseline"])
-                    and row["ridge_errors"]["rust"] == row["ridge_errors"]["baseline"],
+            require(same(row["max_rust_output_gap"], 0.) and same(row["quality"]["rust"], row["quality"]["baseline"])
+                    and same(row["ridge_errors"]["rust"], row["ridge_errors"]["baseline"]),
                     "inconsistent scores or errors for identical Ridge outputs")
+    elif unchanged:
+        require(same(row["quality"]["rust"], row["quality"]["baseline"]),
+                f"{key}: inconsistent quality for identical predictions")
 
 
 def axes(row, engine, *, candidate="rust"):
@@ -247,6 +258,64 @@ def ledger(screens):
     return common, single
 
 
+def dataset_counts(screens):
+    """Collapse cases only after identifying which cases pass in every screen."""
+    groups = {}
+    for i, row in enumerate(next(iter(screens.values()))):
+        groups.setdefault(row["name"], set()).add(i)
+    passes = []
+    for rows in screens.values():
+        by_axis = [set() for _ in GOALS]
+        for i, row in enumerate(rows):
+            flags = axes(row, "sklearn")
+            for ids, passed in zip(by_axis, (*flags, all(flags)), strict=True):
+                if passed:
+                    ids.add(i)
+        passes.append(by_axis)
+
+    def summarize(ids):
+        return (sum(bool(cases & ids) for cases in groups.values()),
+                sum(cases <= ids for cases in groups.values()))
+
+    for name, sets in zip(GOALS, zip(*passes), strict=True):
+        yield name, [summarize(ids) for ids in (*sets, set.intersection(*sets))]
+
+
+def breakdown(screens):
+    first = next(iter(screens.values()))
+    datasets = len({r["name"] for r in first})
+    print("\n## Coverage by dataset\n")
+    print(f"Of {datasets} datasets, how many passed on **at least one / every** recorded case? "
+          "The last column requires the same case to pass in every screen before grouping. "
+          "Joint means all four criteria on one case. A dataset can include several "
+          "estimators, seeds, representations or folds.\n")
+    print("| Criterion | " + " | ".join(screens) + " | In all |")
+    print("|---|" + "---:|" * (len(screens) + 1))
+    for label, values in dataset_counts(screens):
+        print("|", label, "|", " | ".join(f"{any_case} / {every_case}" for any_case, every_case in values), "|")
+    print("\n## Persistent gaps by estimator\n")
+    print("Counts of cases with lower primary quality, slower on both clocks, or using more "
+          "memory than scikit-learn in every screen. Phase increases use each phase's own "
+          "starting RSS. Each GaussianNB stream shares one CPU interval and one RSS measurement "
+          "across updates and predictions.\n")
+    print("| Estimator | Cases | Quality | Slower fit / prediction | Higher peak | Higher fit / query increase |")
+    print("|---|---:|---:|---:|---:|---:|")
+    for name in sorted({r["estimator"] for r in first}):
+        group = [[r for r in rows if r["estimator"] == name] for rows in screens.values()]
+        worse = sum(all(not axes(r, "sklearn")[0] for r in case) for case in zip(*group, strict=True))
+
+        def recurring(fn, phase):
+            return len(set.intersection(*(set(fn(rows, "sklearn", phase)) for rows in group)))
+
+        def phases(fn):
+            if all(r["model"] == "online" for r in group[0]):
+                return "—"
+            return " / ".join(str(recurring(fn, p)) for p in ("fit", "predict"))
+
+        print(f"| {name} | {len(group[0])} | {worse} | {phases(report.clock_gaps)} | "
+              f"{recurring(report.memory_gaps, None)} | {phases(report.memory_gaps)} |")
+
+
 def transitions(screens):
     """Identify every case that entered or left the set passing all four criteria."""
     wins = {name: {i for i, row in enumerate(rows, 1) if not gaps(row)} for name, rows in screens.items()}
@@ -281,6 +350,24 @@ def control_changes(before, after):
     for i, label in enumerate(GOALS):
         a, b = ({j for j, values in enumerate(screen) if values[i]} for screen in flags)
         print(f"| {label} | {len(a & b)} | {len(a - b)} | {len(b - a)} | {len(before) - len(a | b)} |")
+
+
+def stream_costs(screens):
+    """Keep interleaved replay CPU separate from the elapsed call totals."""
+    print("\n## Electricity streams\n")
+    print("Rust / scikit-learn, median milliseconds. CPU covers the entire replay. "
+          "Elapsed totals cover only the initial fit, subsequent updates and predictions. "
+          "These two cases are excluded from the batch speedup counts.\n")
+    print("| Screen | Features | Accuracy | Replay CPU | Update elapsed | Prediction elapsed | Worker peak MiB |")
+    print("|---|---|---:|---:|---:|---:|---:|")
+    for label, rows in screens.items():
+        for row in rows:
+            if row["model"] != "online":
+                continue
+            values = [(f"{row['quality'][e]['score']:.6f}", f"{report.cpu_time(row, e, 'replay'):.2f}",
+                       f"{report.timing(row, e, 'fit'):.2f}", f"{report.timing(row, e, 'predict'):.2f}",
+                       f"{report.peak(row, e):.2f}") for e in ("rust", "sklearn")]
+            print("|", label, "|", row["tag"], "|", " | ".join(" / ".join(v) for v in zip(*values)), "|")
 
 
 def quality_counts(rows, digits):
@@ -368,18 +455,21 @@ def replays(before, after):
     for name, cases in screens.items():
         ratios = clock_ratios(frozen, cases)
         print(f"| {name} | {len(ratios)} | {spread(ratios)} | {sum(r > 2 for r in ratios)} |")
+    breakdown(screens)
     transitions(screens)
     control_changes(rows, release)
+    stream_costs(screens)
     repeated_speedups(screens)
     repeated_costs(screens)
     return result
 
 
 def check_screen(host, prior):
+    require(host.keys() == prior.keys(), "unexpected screen fields")
     require(host["screen_sha256"] == V9, "wrong reference")
     require(host["baseline_revision"] == PREVIOUS, "expected the post-v9 main branch control")
-    require(host["benchmark_version"] == 10 and host["candidate_revision"]
-            and not host.get("wrappers_only") and host["candidate_revision"] != PREVIOUS,
+    require(same(host["benchmark_version"], 10) and isinstance(host["candidate_revision"], str)
+            and host["candidate_revision"] and host["candidate_revision"] != PREVIOUS,
             "unexpected screen build")
     require(host["runner_sha256"] == recorder(), "changed screen recorder")
     for field in ("seed", "threads", "rounds", "repeats", "check_ridge", "check_bytecode",
@@ -481,7 +571,10 @@ def paired(trials, phase, new, old):
         require(all(isfinite(r) and r > 0 for r in pairs), "invalid paired time")
         result.append(f"{median(pairs):.3f} [{min(pairs):.3f}, {max(pairs):.3f}] "
                       f"{sum(r > 1 for r in pairs)}/6")
-        flag.append((median([1 / r for r in pairs]) > 1.05, sum(r < 1 for r in pairs) >= 5))
+        # With six rounds the median of the cost ratios need not equal
+        # the reciprocal of the median speedup. Use the original times.
+        costs = [t[new][phase][clock] / t[old][phase][clock] for t in trials]
+        flag.append((median(costs) > 1.05, sum(r > 1 for r in costs) >= 5))
     slower = all(r[0] for r in flag) and any(r[1] for r in flag)
     rss = [median(t[e][phase]["peak_mib"] for t in trials) for e in (old, new)]
     increase = [median(t[e][phase]["extra_mib"] for t in trials) for e in (old, new)]

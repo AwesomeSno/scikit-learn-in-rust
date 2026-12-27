@@ -265,12 +265,17 @@ class ParityTests(unittest.TestCase):
             self.assertEqual(list(row["trials"][0]), next(audit.recorded_orders(1, rng)))
         self.validate(partial, h, rows, "partial screen")
         self.validate(partial, dict(h, runner_sha256="a" * 64), rows[:1], "recorder")
+        self.validate(partial, dict(h, wrappers_only=False), rows[:1], "screen fields")
+        self.validate(partial, dict(h, candidate_revision=True), rows[:1], "screen build")
         self.validate(partial, dict(h, rounds=2), rows[:1], "rounds")
         self.validate(partial, dict(h, screen_sha256="a" * 64), rows[:1], "wrong reference")
         self.validate(partial, h, [rows[1]], "changed (name|model)")
         bad = deepcopy(rows[:1])
         bad[0]["trials"][0]["rust"]["fit"]["cpu_median_ms"] += 1e-12
         self.validate(partial, h, bad, "phase times")
+        pca = next(i for i, r in enumerate(rows) if r["tag"] == "PCA32")
+        rows[pca]["source"]["shared_pca_ms"] = True
+        self.validate(partial, h, rows[:pca + 1], "PCA timing")
 
     def test_replay_stability_separates_control_from_candidate_changes(self):
         _, rows, _, _, _ = audit.comparison(DATA / "parity-replay-previous.jsonl", "screen")
@@ -285,6 +290,21 @@ class ParityTests(unittest.TestCase):
         self.assertIn("| fit | 0 | 1 | 0 | 0 |", result.getvalue())
         self.assertIn("| prediction | 1 | 0 | 0 | 0 |", result.getvalue())
         self.assertIn("| joint | 0 | 1 | 0 | 0 |", result.getvalue())
+
+    def test_matching_predictions_do_not_hide_inconsistent_scores_or_margins(self):
+        _, rows, frozen, _, _ = audit.comparison(DATA / "parity-replay-previous.jsonl", "screen")
+        i = next(i for i, r in enumerate(rows) if r["estimator"] == "RidgeClassifier")
+        row = rows[i]
+        row["margin_gap"]["sklearn"] = 0.
+        with self.assertRaisesRegex(ValueError, "inconsistent RidgeClassifier"):
+            audit.check_case(row, frozen[i])
+        row["margin_gap"] = dict(baseline=False, sklearn=frozen[i]["margin_gap"]["sklearn"])
+        with self.assertRaisesRegex(ValueError, "inconsistent RidgeClassifier"):
+            audit.check_case(row, frozen[i])
+        row["margin_gap"]["baseline"] = 0.
+        row["quality"]["rust"]["score"] = 0.
+        with self.assertRaisesRegex(ValueError, "inconsistent quality"):
+            audit.check_case(row, frozen[i])
 
     def test_screen_ledger_counts_a_case_only_if_it_persists(self):
         _, rows = audit.reference()
@@ -307,6 +327,41 @@ class ParityTests(unittest.TestCase):
             after[-1]["truth_sha256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "unmatched screen"):
                 audit.ledger(dict(v9=rows, after=after))
+
+    def test_dataset_coverage_requires_the_same_case_across_screens(self):
+        _, rows = audit.reference()
+        self.assertEqual(dict(audit.dataset_counts({"v9": rows}))["joint"][0], (13, 7))
+        # The dataset has a win in each run, but on different folds.
+        folds = [r for r in rows if r["name"] == "energy"][:2]
+        for row in folds:
+            self.assertTrue(all(audit.axes(row, "sklearn")))
+        after = deepcopy(folds)
+        for row in (folds[0], after[1]):
+            trial, = row["trials"]
+            trial["rust"]["fit"]["median_ms"] = trial["sklearn"]["fit"]["median_ms"]
+        counts = dict(audit.dataset_counts(dict(before=folds, after=after)))
+        self.assertEqual(counts["joint"], [(1, 0), (1, 0), (0, 0)])
+        self.assertEqual(counts["quality"], [(1, 1)] * 3)
+        table = StringIO()
+        with redirect_stdout(table):
+            audit.breakdown({"v9": rows})
+        self.assertIn("| GaussianNB | 2 | 0 | — | 0 | — |", table.getvalue())
+        self.assertIn("| LogisticRegression | 16 | 5 |", table.getvalue())
+
+    def test_stream_cpu_covers_the_replay_and_is_excluded_from_phase_counts(self):
+        _, rows = audit.reference()
+        streams = [r for r in rows if r["model"] == "online"]
+        output = StringIO()
+        with redirect_stdout(output):
+            audit.stream_costs(dict(v9=rows))
+        lines = [line for line in output.getvalue().splitlines() if line.startswith("| v9 |")]
+        self.assertEqual(len(lines), 2)
+        for row, line in zip(streams, lines, strict=True):
+            trial, = row["trials"]
+            cpu = " / ".join(f"{trial[e]['replay']['cpu_median_ms']:.2f}" for e in ("rust", "sklearn"))
+            self.assertEqual(line.split("|")[4].strip(), cpu)
+        for phase in ("fit", "predict"):
+            self.assertFalse(audit.fast_cases(streams, phase, 10))
 
     def test_large_speedups_need_both_clocks_and_quality_on_the_same_batch(self):
         _, rows = audit.reference()
@@ -700,6 +755,7 @@ class ParityTests(unittest.TestCase):
             return dict(call=dict(cpu_median_ms=cpu, median_ms=wall, peak_mib=10, extra_mib=1))
 
         for slower, cpu, wall, expected in ((5, 1.06, 1.06, True), (4, 1.06, 1.06, False),
+                                             (6, 1.05, 1.06, False), (6, 1.06, 1.05, False),
                                              (6, 1.06, 1.02, False), (6, 1.02, 1.06, False)):
             trials = []
             for i in range(6):
@@ -711,6 +767,11 @@ class ParityTests(unittest.TestCase):
                 audit.validate_pairs(trials[:5] + [trials[0]], ("old", "new"))
             with self.assertRaisesRegex(ValueError, "missing"):
                 audit.validate_pairs(trials[:4], ("old", "new"))
+        # CPU costs have median 1.1, but the median CPU speedup exceeds
+        # one. Five slower elapsed calls suffice for the consistency test.
+        trials = [dict(old=trial(1, 1), new=trial(cpu, 1.2 if i else .9))
+                  for i, cpu in enumerate([.5] * 3 + [1.7] * 3)]
+        self.assertTrue(audit.paired(trials, "call", "new", "old")[-1])
 
 
 if __name__ == "__main__":
