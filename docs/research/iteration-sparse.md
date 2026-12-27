@@ -1,0 +1,120 @@
+# Ridge on MovieLens: counting pairs instead of rescanning rows
+
+[Fit and transfer costs](iteration-costs.md#ridge-regression) ·
+[Paired measurements](parity-movie-pairs.jsonl) ·
+[Experiment](https://github.com/dmoliveira/scikit-learn-in-rust/commit/0015fda30989d7e204af8c7a4bf3103b3359099d)
+
+On the official MovieLens 100K `u1` split, the experimental Rust fit
+delivered a **24.64× CPU speedup over the previous Rust fit** and
+**7.88× over default scikit-learn** at the paired medians. It
+finished first in all six rounds on both clocks. Its predictions
+agreed more closely with an independent solve. All four fits scored
+0.953641 RMSE to six decimals. The default scikit-learn fit had the
+lowest unrounded test error.
+
+The pilot remains on `research/sparse-pair-pilot`. Prediction took
+more CPU than default scikit-learn in all six rounds. The median Rust
+worker peak rose by 1.56 MiB. We ran on one M5 Pro under substantial
+load and swap pressure. The ratios describe this fit and environment.
+
+## Which designs take this path?
+
+Each of the 80,000 training rows has two unit indicators, one for a
+user and one for an item. Encoding the 20,000 test rows with the
+training vocabulary gives 39,968 stored values. The solver sees
+2,593 columns. A triangular table would need 3,363,121 counts, so the
+existing implementation falls back to repeated products with the
+original training matrix.
+
+The pilot stores one smaller column index per row, grouped by the
+larger index. Sorting each group and counting runs gives the off-diagonal
+entries of the lower triangle of `X.T @ X`. Per-column counts give
+the diagonal. The existing solver handles the intercept by centering
+with a rank-one correction. It checks the residual after convergence.
+
+This branch applies only when the usual triangular table exceeds the
+number of stored entries and every training row has exactly two unit
+entries. It limits the input to 1,048,576 rows and 4,096 columns. The
+original guards on the penalty, aspect ratio, target count and sample
+weights still apply. Failure to qualify or converge preserves the
+matrix-free fallback. Native tests compare coefficients and intercepts
+with LSQR for repeated pairs, constant features, unused columns and both
+intercept settings. A row with three entries followed by a singleton
+must fail the pair check even though the average is two.
+
+## Four matched fits
+
+Each worker receives the same packed CSR input. We time the public
+`Ridge(alpha=1).fit` and one `predict` on all test rows. The tighter
+scikit-learn control uses `solver="sparse_cg"`, `tol=1e-12` and
+`max_iter=2000`. Each round starts fresh processes in shuffled order;
+the following round reverses it. One thread per engine, one warm-up
+with RSS sampling, then three timed calls per phase. Times are medians
+of the six round medians, in milliseconds. Peak is the median of the
+larger phase peak per worker. Increases are relative to each phase's
+starting RSS.
+
+| MovieLens | Test RMSE ↓ | Max absolute error vs independent solve | Fit CPU / elapsed | Query CPU / elapsed | Peak MiB | Fit / query increase MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Previous Rust | .953640759220 | 1.26e−7 | 165.234 / 391.424 | .283 / .277 | 79.25 | 7.10 / .14 |
+| Pair pilot | .953640759167 | 1.39e−12 | 6.736 / 14.401 | .297 / .433 | 80.81 | 8.36 / .14 |
+| scikit-learn 1.10.0 | .953640703838 | .00195 | 51.587 / 109.196 | .226 / .265 | 131.62 | 7.53 / .04 |
+| Tighter scikit-learn | .953640759167 | 1.24e−10 | 160.007 / 404.288 | .258 / .272 | 130.23 | 7.52 / .03 |
+
+The [independent SciPy implementation](../../benchmarks/atlas/ridge.py)
+forms the sparse Gram matrix directly and runs preconditioned conjugate
+gradients at relative tolerance `1e-14`. It took 30 steps, with
+162,593 stored entries and maximum absolute residual `1.74e-12` or
+less. It shares the normal-equation formulation with the pilot.
+The tight scikit-learn solve and the LSQR tests provide other checks.
+The previous Rust and default scikit-learn predictions matched their
+v9 digests exactly. The pilot has a new prediction digest; we require
+both it and the tighter control to stay within `1e-8` of the independent
+predictions. Numerical agreement and held-out RMSE answer different
+questions.
+
+## What changes when pairs repeat?
+
+The repeated-pair design samples training and query rows from the same
+pool of 6,000 pairs, with unused columns. Pairs can recur on either
+side of the split. This stresses the tally and provides no evidence
+about generalization to new users. The eight-indicator design exercises
+the existing triangular table. Both Rust builds returned byte-identical
+predictions on that control.
+
+Ratios below are **control / pilot**, median [minimum, maximum] of six
+within-round ratios. A ratio above one favors the pilot. These medians
+can differ from ratios of the absolute times above.
+
+| Train × columns / query | Control | Fit CPU | Fit elapsed | Query CPU |
+|---|---|---:|---:|---:|
+| MovieLens · 80,000 × 2,593 / 20,000 | Previous Rust | 24.636 [23.969, 27.215] | 29.213 [9.253, 40.135] | .916 [.740, 1.308] |
+| | Default scikit-learn | 7.879 [6.773, 8.524] | 7.081 [3.746, 19.631] | .723 [.493, .993] |
+| | Tighter scikit-learn | 23.862 [21.458, 28.016] | 28.413 [11.163, 52.739] | .842 [.469, 1.071] |
+| Repeated · 24,000 × 1,200 / 2,000 | Previous Rust | 9.655 [8.805, 10.958] | 7.020 [3.861, 17.230] | 1.000 [.310, 2.103] |
+| | Default scikit-learn | 3.084 [2.545, 3.859] | 2.817 [1.293, 5.404] | 3.983 [2.444, 5.733] |
+| Eight · 12,000 × 248 / 563 | Previous Rust | .978 [.804, 1.184] | .766 [.504, 1.176] | 1.092 [.112, 1.345] |
+| | Default scikit-learn | 4.398 [3.891, 6.087] | 3.972 [1.812, 17.260] | 3.052 [.414, 12.042] |
+
+The pilot's maximum prediction errors were `4.13e-13` on repeated
+pairs and `1.63e-13` on the eight-indicator control. RMSE was .308125
+and .251569 respectively, versus .308123 and .251585 for default
+scikit-learn. The pilot's worker peaks were 66.33 and 69.56 MiB,
+versus 66.61 and 68.39 MiB for previous Rust.
+
+## Reproduction
+
+The [runner](../../benchmarks/benchatlas_movie_pairs.py) validates
+the archived data with the standard library. For a new run, follow
+the [v9 wheel instructions](benchatlas-v9/README.md#measure-the-wheels).
+Use clean release installs of `7260e4da` (`NEW`) and `0015fda3`
+(`PAIR`), with checked-hash bytecode. The recorded native digest
+prefixes are `a1e13cf8` and `4af704f3`. Both used the same wrapper
+digest, `82375cfb…`. Set `ATLAS`, `SCRATCH` and `OUT` as in the
+[parity study](iteration-parity.md#reproducing-the-diagnostics).
+
+```sh
+python3 -SB benchmarks/benchatlas_movie_pairs.py docs/research/parity-movie-pairs.jsonl
+TMPDIR="$SCRATCH" PYTHONPATH="$PAIR" python -B benchmarks/benchatlas_movie_pairs.py \
+  "$OUT/movie-pairs.jsonl" --atlas "$ATLAS" --baseline "$NEW"
+```

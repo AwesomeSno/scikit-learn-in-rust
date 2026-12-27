@@ -28,6 +28,10 @@ learning outcomes or higher accuracy from making more attempts.
 | Where does histogram training spend time? | [Native phase profiles and a rejected optimization](histogram-sample.md) |
 | How sensitive is agreement to stopping? | [HAR](har-stopping.md) · [Binary ranking, probability scores and CoverType](solver-stopping.md) |
 | Does changing the forest seed change which score is higher? | [Extra Trees on 20 seeds, including ECG class recall](forest-seeds.md) |
+| What changes when a forest sees constant columns? | [Root partitions, sampling controls and temporal baselines](iteration-parity.md#extra-trees-constant-columns-change-the-comparison) |
+| What accounts for the remaining time and memory gaps? | [Logistic evaluations, 18 component measurements and the short-row Lloyd experiment](iteration-costs.md) |
+| How much does a sparse pair count help Ridge? | [MovieLens, repeated pairs and an eight-indicator control](iteration-sparse.md) |
+| Which operations accept an owned feature matrix? | [Examples and measurement protocol](iteration-parity.md#reusing-a-feature-matrix) |
 | Which historical cases can we compare? | [v1](benchatlas-746357ff/README.md) · [v9](benchatlas-v9/README.md) · [Case checks](../../benchmarks/benchatlas_iteration_report.py) |
 
 For the historical check we require the same dataset, variant, model,

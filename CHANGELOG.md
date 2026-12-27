@@ -7,6 +7,15 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ## Unreleased
 
+### Added
+
+- Python `metrics` can count correct predictions and mistakes, build weighted
+  confusion matrices and compute one-vs-rest multiclass ROC AUC.
+  See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/iteration-parity.md#single-label-metrics).
+- `sklearn_rust.prepare_input` lets callers reuse an owned feature matrix
+  for repeated logistic, Ridge prediction and count-based naive Bayes calls
+  ([#749](https://github.com/dmoliveira/scikit-learn-in-rust/issues/749)).
+
 ### Changed
 
 - `RidgeCV` and `RidgeClassifierCV` reuse centered training products across
