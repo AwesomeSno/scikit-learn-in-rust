@@ -6,6 +6,87 @@ use sklearn_rust::{
 };
 
 #[test]
+fn reversed_targets_keep_their_units_across_updates_and_merges() -> Result<()> {
+    for k in [0, -500, -537, -540, -600, -1000] {
+        let s = 2f64.powi(k);
+        let y = array![-s, s, -s, s];
+        let mut left = RegressionStats::default();
+        left.partial_fit_one(-s, s)?;
+        let rest = array![s, -s, s];
+        let mut right = RegressionStats::from_vectors(&rest, &(-&rest))?;
+        let first = left.clone();
+        left.merge(&right)?;
+        right.merge(&first)?;
+        for stats in [RegressionStats::from_vectors(&y, &(-&y))?, left, right] {
+            assert_eq!(stats.score(Rmse)? / s, 2.);
+            assert_eq!(stats.score(Mse)?, 4. * s * s);
+            for m in [R2, ExplainedVariance] {
+                // Residuals are 2y, hence four times the centered sum of squares.
+                assert!((stats.score(m)? + 3.).abs() < 2e-14);
+                assert!((stats.raw_values(m, false)?[0] + 3.).abs() < 2e-14);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn normalization_precedes_rounding_weighted_squares() -> Result<()> {
+    let s = 2f64.powi(-400);
+    let y = array![[-s, -2. * s], [s, 2. * s], [1., 1.]];
+    let p = array![[s, -2. * s], [-s, 2. * s], [0., 0.]];
+    for w in [1., 2f64.powi(-300)] {
+        let stats = RegressionStats::from_weighted(&y, &p, &array![w, w, 0.])?;
+        assert_eq!(stats.raw_values(Mse, true)?[0], 2f64.powi(-798));
+        for m in [R2, ExplainedVariance] {
+            // Raw scores -3 and 1, variances in ratio 1:4.
+            assert!((stats.variance_weighted(m, false)? - 0.2).abs() < 2e-14);
+        }
+    }
+    let tiny = 2f64.powi(-600);
+    let r = RegressionStats::from_vectors(&array![1., 0.], &array![1., tiny])?;
+    assert!((r.score(Rmse)? / tiny - 0.5f64.sqrt()).abs() < 2e-14);
+    let constant = RegressionStats::from_vectors(&array![0., 0.], &array![-tiny, tiny])?;
+    assert_eq!(constant.score(R2)?, 0.);
+    assert_eq!(constant.raw_values(R2, false)?[0], f64::NEG_INFINITY);
+    Ok(())
+}
+
+#[test]
+fn centered_correction_can_be_smaller_than_the_smallest_weight() -> Result<()> {
+    let w = f64::from_bits(1);
+    let y = array![[-1.], [1.]];
+    let stats = RegressionStats::from_weighted(&y, &(-&y), &array![w, w])?;
+    assert_eq!(stats.score(R2)?, -3.);
+    assert_eq!(stats.score(ExplainedVariance)?, -3.);
+    assert_eq!(stats.score(Rmse)?, 2.);
+    // A small-to-large weight ratio can itself underflow. Its contribution
+    // to the centered sum is still nonzero and the constant fallback is wrong.
+    let y = array![[0.], [1.]];
+    let stats = RegressionStats::from_weighted(&y, &(-&y), &array![1e100, 1e-300])?;
+    assert!((stats.score(R2)? + 3.).abs() < 2e-14);
+    Ok(())
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn resume_tiny_squares_and_reject_bad_exponents() -> Result<()> {
+    let s = 2f64.powi(-900);
+    let mut state = RegressionStats::from_vectors(&array![-s, s], &array![s, -s])?;
+    let bytes = serde_json::to_vec(&state).unwrap();
+    assert!(state.partial_fit_one(1e200, 0.).is_err());
+    assert_eq!(serde_json::to_vec(&state).unwrap(), bytes);
+    let mut loaded: RegressionStats = serde_json::from_slice(&bytes).unwrap();
+    loaded.merge(&state)?;
+    assert_eq!(loaded.score(Rmse)?, 2. * s);
+    assert_eq!(loaded.score(R2)?, -3.);
+    let mut bad = serde_json::to_value(&state).unwrap();
+    bad["outputs"][0]["squared"]["shift"] = (-4000).into();
+    assert!(serde_json::from_value::<RegressionStats>(bad).is_err());
+    Ok(())
+}
+
+#[test]
 fn weighted_shards_match_repeated_rows_with_large_offsets() -> Result<()> {
     let y = Matrix::from_shape_fn((127, 3), |(i, j)| 1e14 + ((i * (j + 5)) % 29) as f64 / 16.);
     let pred = Matrix::from_shape_fn(y.dim(), |(i, j)| {
