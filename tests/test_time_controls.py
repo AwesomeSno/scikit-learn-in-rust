@@ -58,3 +58,29 @@ def test_taxi_thirty_trip_boundary_and_unseen_zone(controls):
     values, count = controls.predict("cell", a, y, b)
     assert count == 3
     assert_array_equal(values, [4., 4., 4., 9.])
+
+
+def test_taxi_prediction_gaps_group_by_training_counts_only(monkeypatch):
+    from scipy.sparse import csr_matrix
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "benchmarks"))
+    from benchatlas_sparse_defaults import taxi_gaps
+
+    def matrix(zones):
+        columns = np.column_stack([zones, np.full(len(zones), 5), np.full(len(zones), 12)])
+        return csr_matrix((np.ones(columns.size), columns.ravel(), np.arange(0, columns.size + 1, 3)),
+                          shape=(len(zones), 5 + 7 + 24))
+
+    train = matrix(np.repeat([0, 1, 2, 3], [99, 100, 999, 1000]))
+    gaps = np.array([1 / 60, 1., 1.01, .01, .02])
+    assert taxi_gaps(train, matrix([0, 1, 2, 3, 0]), gaps) == {
+        "1–99": dict(rows=2, over_second=1, over_minute=0, maximum=.02),
+        "100–999": dict(rows=2, over_second=2, over_minute=1, maximum=1.01),
+        "1000+": dict(rows=1, over_second=0, over_minute=0, maximum=.01),
+    }
+    with pytest.raises(ValueError, match="unseen"):
+        taxi_gaps(train, matrix([4]), np.zeros(1))
+    malformed = matrix([0])
+    malformed.indices[1] = 4
+    with pytest.raises(ValueError, match="category order"):
+        taxi_gaps(train, malformed, np.zeros(1))

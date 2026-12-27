@@ -211,7 +211,8 @@ control, the median within-round fit speedup was 820.41× on CPU and
 1,030.85× on elapsed time. The prediction alone cost 2.74× as much CPU
 and 3.27× as much elapsed time. Projecting one fit and 100 full batches
 from the same round medians reduces the speedups to 38.13× and 54.33×.
-These results cannot establish the speedup against a default Taxi fit.
+The [default solver comparison](#default-ridge-solvers) uses the same
+matrices and a separate set of paired timings.
 
 The table below gives **proposed / previous** time, median [range]
 of the six within-round ratios. A value above one means a slower call.
@@ -285,6 +286,112 @@ the initial conversion, [MovieLens and Rossmann](iteration-parity.md#when-does-r
 both improved on both clocks in all six pairs. For one prediction,
 use the original array.
 
+## Default Ridge solvers
+
+**Taxi still cleared 100× for fitting at the paired medians.** In the
+[default run](parity-sparse-defaults.jsonl), scikit-learn took 150.69×
+as much process CPU and 174.00× as much elapsed time as proposed Rust.
+All six CPU ratios and four of the six elapsed ratios exceeded 100.
+The direction reversed for prediction: Rust took more time on both
+clocks in every round. With one fit and 100 full predictions, the
+projected speedup fell below 10× on both clocks.
+
+[Issue #753](https://github.com/dmoliveira/scikit-learn-in-rust/issues/753)
+asks what happens when each library receives only `alpha=1`. We kept
+the three splits, wheel builds, recorder, worker order and timing
+budgets fixed. The recorder's `--check-ridge` option selects the
+historical high-precision scikit-learn settings as well as the
+independent reference. We omitted it for this run. The [offline
+comparison](../../benchmarks/benchatlas_sparse_defaults.py) requires
+both Rust wheels to reproduce the earlier predictions on every split.
+It checks the unchanged MovieLens control and scikit-learn's Rossmann
+output against the [original recording](benchatlas-746357ff/screen.jsonl).
+Scikit-learn 1.10.0 selected `sparse_cg` on all three matrices with
+`tol=1e-4` and `max_iter=None`.
+
+### Held-out error and numerical agreement
+
+Lower is better for each metric. The last two columns give maximum
+absolute differences from the [independent SciPy solve](../../benchmarks/atlas/ridge.py)
+in the [untimed refits](parity-sparse-default-refits.jsonl). Rossmann
+fits log sales but scores relative error after conversion back to
+sales. Taxi uses minutes; MovieLens uses rating points.
+
+| Case · metric | Rust | Default scikit-learn | Rust vs solve | Default vs solve |
+|---|---:|---:|---:|---:|
+| MovieLens · RMSE | .953640759220 | .953640703838 | 1.26e−7 | .001946 |
+| Rossmann · RMSPE | .187605613471 | .187602394228 | 1.99e−13 | .002684 |
+| Taxi · MAE | 7.808418774109 | 7.808429457074 | 5.25e−10 | 4.372238 |
+
+Both Rust builds reproduced the same outputs as before. On Rossmann,
+the default scikit-learn predictions matched the v1 digest and had
+slightly lower held-out error than the more accurate solve. On
+MovieLens the difference disappears at six decimals. Taxi's MAE fell
+by just .000011 minutes with Rust. Both Ridge fits still trailed
+the training-only pickup-zone median (7.640380) and the pickup-zone,
+hour and weekend median with fallback (7.413559).
+
+The small difference in Taxi MAE hides a **4.37-minute** maximum
+disagreement on an individual prediction. We grouped the 707,156
+queries by the number of training trips in their pickup zone. All
+15 differences over a minute occurred in the smallest group. These
+are differences **between predictions**, in absolute value. They
+do not say which prediction was closer to the observed trip time.
+We inspected these groups after seeing the maximum, without changing
+the model or selecting a tolerance on the holdout.
+
+| Training trips in zone | Queries | Difference > 1 s | Difference > 1 min | Max difference (min) |
+|---|---:|---:|---:|---:|
+| 1–99 | 954 | 821 | 15 | 4.372238 |
+| 100–999 | 9,995 | 7,449 | 0 | .098000 |
+| 1,000 or more | 696,207 | 0 | 0 | .006678 |
+
+### Public calls and projected reuse
+
+The 54 fresh workers used the same rows, one thread, six rounds with
+reversed order and three timed calls after warm-up. Times below are
+medians of round medians in milliseconds. Worker peak and phase
+increases use the [same sampling protocol](#three-engines-on-the-real-matrices).
+
+| Case | Engine | Fit CPU / elapsed | Prediction CPU / elapsed | Peak MiB | Fit / query increase MiB |
+|---|---|---:|---:|---:|---:|
+| MovieLens | Previous | 167.619 / 336.734 | .286 / .423 | 78.44 | 7.75 / .43 |
+| | Proposed | 163.983 / 228.182 | .284 / .363 | 79.74 | 7.48 / .29 |
+| | scikit-learn | 55.859 / 106.576 | .364 / .509 | 133.56 | 7.75 / .03 |
+| Rossmann | Previous | 96.863 / 166.260 | 1.503 / 2.252 | 295.78 | 135.70 / 8.75 |
+| | Proposed | 89.509 / 120.172 | 1.251 / 1.389 | 295.34 | 135.55 / 8.82 |
+| | scikit-learn | 602.223 / 1,329.558 | .675 / .713 | 307.60 | 102.50 / .22 |
+| Taxi | Previous | 40.347 / 51.395 | 8.625 / 9.203 | 342.53 | 138.74 / 10.97 |
+| | Proposed | 41.398 / 58.662 | 8.538 / 12.178 | 337.52 | 138.80 / 10.99 |
+| | scikit-learn | 6,271.766 / 9,523.094 | 2.998 / 4.636 | 405.43 | 156.20 / 13.48 |
+
+The ratios below are **default scikit-learn / proposed Rust**,
+median [minimum, maximum] of six within-round ratios. The last three
+rows project one fit plus a fixed number of full predictions using
+each round's medians. The threshold requires both median ratios and
+equal or better primary quality at six decimals. No other case
+reached 10× for a phase or projected total.
+
+| Case | Operation | CPU | Elapsed | Threshold |
+|---|---|---:|---:|---:|
+| MovieLens | Fit | .341 [.302, .473] | .440 [.323, 2.201] | — |
+| | Prediction | 1.132 [.624, 2.212] | .864 [.604, 11.410] | — |
+| Rossmann | Fit | 6.759 [5.929, 7.453] | 11.145 [4.876, 13.059] | — |
+| | Prediction | .500 [.439, .736] | .479 [.232, 1.678] | — |
+| Taxi | Fit | 150.692 [125.694, 167.370] | 174.001 [79.123, 543.003] | 100× |
+| | Prediction | .352 [.318, .439] | .364 [.171, .923] | — |
+| | Fit + 1 | 123.820 [106.647, 138.213] | 145.377 [69.117, 413.644] | 100× |
+| | Fit + 10 | 48.110 [45.235, 56.141] | 58.583 [32.379, 131.917] | 10× |
+| | Fit + 100 | 7.173 [6.796, 8.490] | 8.705 [5.260, 17.460] | — |
+
+Taxi conversion alone took 3.915 ms of CPU versus 2.998 ms for the
+entire scikit-learn prediction. On both Taxi and Rossmann, all six
+predictions used more CPU in Rust. No public phase crossed the
+paired regression threshold against the previous Rust wheel. The
+historical and default studies ran separately on a busy host. Use
+the range within each study; the change between studies cannot be
+attributed entirely to solver settings.
+
 ## Reproduction
 
 The [runner](../../benchmarks/benchatlas_movie_pairs.py) validates
@@ -321,4 +428,20 @@ TMPDIR="$SCRATCH" PYTHONPATH="$PAIR" python -B benchmarks/benchatlas_movie_pairs
 TMPDIR="$SCRATCH" python -B benchmarks/benchatlas_movie_batches.py \
   "$OUT/movie-pairs.jsonl" "$OUT/movie-batches.jsonl" \
   --atlas "$ATLAS" --baseline "$NEW" --rust "$PAIR"
+```
+
+For the default comparison, repeat the three-engine `benchatlas.py`
+command above with `--check-ridge` removed and a fresh output path
+`"$OUT/sparse-defaults.jsonl"`. Keep `--verify-screen` and
+`--profile-csr`. The first command below checks the recorded pairs
+and refits offline. The second regenerates the refits on private
+storage using the proposed release installation:
+
+```sh
+python3 -SB benchmarks/benchatlas_sparse_defaults.py \
+  docs/research/parity-sparse-queries.jsonl docs/research/parity-sparse-defaults.jsonl \
+  --refits docs/research/parity-sparse-default-refits.jsonl
+TMPDIR="$SCRATCH" PYTHONPATH="$NEW" python -B benchmarks/benchatlas_sparse_defaults.py \
+  "$OUT/sparse-queries.jsonl" "$OUT/sparse-defaults.jsonl" --atlas "$ATLAS" \
+  --refits "$OUT/sparse-default-refits.jsonl"
 ```

@@ -14,6 +14,7 @@ import benchatlas_movie_pairs as movies
 import benchatlas_parity_report as audit
 import benchatlas_prepared_batches as snapshots
 import benchatlas_sparse_batches as sparse_batches
+import benchatlas_sparse_defaults as sparse_defaults
 import benchatlas_sparse_queries as queries
 import benchatlas_veterans as veterans
 
@@ -505,6 +506,82 @@ class ParityTests(unittest.TestCase):
                 (lambda r: r["trials"][1]["baseline"]["predict"].update(extra_mib=99.), "RSS")):
             bad = deepcopy(rows)
             edit(bad[-1])
+            self.validate(check, head, bad, reason)
+
+    def test_sparse_speedups_charge_prediction_within_each_round(self):
+        _, rows = audit.recording(DATA / "parity-sparse-queries.jsonl")
+        _, rossmann, taxi = rows
+        ratios, threshold = sparse_defaults.ratios, sparse_defaults.threshold
+        self.assertEqual(threshold(taxi, ratios(taxi, "fit")), "100×")
+        self.assertEqual(threshold(taxi, ratios(taxi, "fit", 100)), "10×")
+        self.assertEqual(threshold(taxi, ratios(taxi, "predict")), "—")
+        self.assertEqual(threshold(rossmann, ratios(rossmann, "fit")), "—")
+        for clock, costs in zip(("cpu_", ""), ratios(taxi, "fit", 10), strict=True):
+            for t, ratio in zip(taxi["trials"], costs, strict=True):
+                def duration(engine):
+                    fit, query = (sorted(t[engine][phase][clock + "trials_ms"])[1]
+                                  for phase in ("fit", "predict"))
+                    return fit + 10 * query
+
+                self.assertEqual(ratio, duration("sklearn") / duration("rust"))
+        taxi["quality"]["rust"]["score"] += .00001
+        self.assertEqual(threshold(taxi, ratios(taxi, "fit")), "lower quality")
+
+    def test_sparse_default_reference_changes_only_the_sklearn_solver(self):
+        def check(path):
+            return sparse_defaults.check(DATA / "parity-sparse-queries.jsonl", path)
+
+        head, *rows = audit.records((DATA / "parity-sparse-defaults.jsonl").read_bytes())
+        controls, current = self.validate(check, head, rows)
+        self.assertEqual([r["sklearn_options"] for r in current], [{"alpha": 1.}] * 3)
+        self.assertEqual([r["quality"] == c["quality"] for r, c in zip(current, controls, strict=True)],
+                         [True, False, False])
+        for row, expected in zip(current, (["—"] * 5, ["lower quality"] * 5,
+                                           ["100×", "—", "100×", "10×", "—"]), strict=True):
+            phases = [("fit", 0), ("predict", 0), ("fit", 1), ("fit", 10), ("fit", 100)]
+            self.assertEqual([sparse_defaults.threshold(row, sparse_defaults.ratios(row, phase, n))
+                              for phase, n in phases], expected)
+        self.validate(check, dict(head, screen_sha256=audit.V9), rows, "settings")
+        self.validate(check, head, rows[1:], "incomplete default")
+        for i, edit, reason in (
+                (0, lambda r: r.update(max_output_gap=.1), "MovieLens control"),
+                (1, lambda r: r["quality"]["sklearn"].update(score=.2), "Rossmann control"),
+                (1, lambda r: r["sklearn_options"].update(tol=1e-10), "inputs or solver"),
+                (2, lambda r: r.update(max_output_gap=-1.), "invalid default"),
+                (2, lambda r: r["quality"]["sklearn"].update(score=1e6), "Taxi MAE"),
+                (2, lambda r: r["source"].update(excluded_embargo=0), "inputs or solver"),
+                (2, lambda r: r["trials"].reverse(), "engine order"),
+                (2, lambda r: r["trials"][3]["rust"].pop("csr_conversion"), "missing CSR"),
+                (2, lambda r: r["trials"][0]["sklearn"].update(warnings=["stopped"]), "warning")):
+            bad = deepcopy(rows)
+            edit(bad[i])
+            self.validate(check, head, bad, reason)
+        for row in rows:
+            for t in row["trials"]:
+                t["rust"]["extension_sha256"] = "a" * 64
+        self.validate(check, head, rows, "different default comparison wheels")
+
+    def test_sparse_refits_reproduce_holdout_scores_and_bound_prediction_differences(self):
+        refs, rows = sparse_defaults.check(DATA / "parity-sparse-queries.jsonl", DATA / "parity-sparse-defaults.jsonl")
+        head, *refits = audit.records((DATA / "parity-sparse-default-refits.jsonl").read_bytes())
+
+        def check(path):
+            sparse_defaults.check_refits(audit.records(path.read_bytes()), refs, rows)
+
+        self.validate(check, head, refits)
+        self.validate(check, dict(head, threads=True), refits, "environment")
+        self.validate(check, head, refits[:-1], "count")
+        for i, edit, reason in (
+                (0, lambda r: r.update(reference="f" * 64), "MovieLens reference"),
+                (1, lambda r: r.update(residual=.01), "independent solve"),
+                (1, lambda r: r.update(solver="lsqr"), "default solver"),
+                (1, lambda r: r["errors"].update(rust=.1), "independent Rust error"),
+                (2, lambda r: r["errors"].update(sklearn=.01), "distances"),
+                (2, lambda r: r["quality"]["sklearn"].update(sha256="f" * 64), "split or predictions"),
+                (2, lambda r: r["zone_support"]["1000+"].update(rows=0), "Taxi bands"),
+                (2, lambda r: r["zone_support"]["1–99"].update(over_minute=-1), "Taxi differences")):
+            bad = deepcopy(refits)
+            edit(bad[i])
             self.validate(check, head, bad, reason)
 
     def test_sparse_query_batches_match_the_previous_and_proposed_wheels(self):
