@@ -216,6 +216,47 @@ class ParityTests(unittest.TestCase):
                          [4, 4, 2, 8])
         self.assertEqual(sum(r["shape"][2] for r in audit.cost_cases("labels", rows)), 70603)
 
+    def test_first_replay_keeps_the_closed_prefix_and_all_frozen_predictions(self):
+        path = DATA / "parity-replay-previous.jsonl"
+        lines = path.read_bytes().splitlines(keepends=True)
+        self.assertEqual(audit.sha256(b"".join(lines[:53])).hexdigest(),
+                         "b810653a6bdcf200643ef6850699c84b1e76fc481a4371a55cebfde100035052")
+        h, rows, refs, _, builds = audit.comparison(path, "screen")
+        self.assertEqual(len(rows), 71)
+        self.assertEqual([r["quality"]["rust"] for r in rows], [r["quality"]["rust"] for r in refs])
+        self.assertEqual([x[0] for x in audit.joint(rows).values()], [58, 42, 45, 65, 28])
+        self.assertEqual(sum(r["shape"][2] for r in rows if r["margin_gap"]), 70603)
+        for row, ref in zip(rows, refs, strict=True):
+            if ref["margin_gap"]:
+                self.assertEqual(row["margin_gap"], dict(baseline=0., sklearn=ref["margin_gap"]["sklearn"]))
+
+        def partial(p):
+            return audit.comparison(p, "screen", partial=True)
+
+        _, _, _, rng, ids = self.validate(partial, h, rows[:52])
+        self.assertEqual(ids, builds)
+        for row in rows[52:]:
+            self.assertEqual(list(row["trials"][0]), next(audit.recorded_orders(1, rng)))
+        self.validate(partial, h, rows, "partial screen")
+        self.validate(partial, dict(h, runner_sha256="a" * 64), rows[:1], "recorder")
+        self.validate(partial, dict(h, rounds=2), rows[:1], "rounds")
+        self.validate(partial, dict(h, screen_sha256="a" * 64), rows[:1], "wrong reference")
+        self.validate(partial, h, [rows[1]], "changed (name|model)")
+
+    def test_replay_stability_separates_control_from_candidate_changes(self):
+        _, rows, _, _, _ = audit.comparison(DATA / "parity-replay-previous.jsonl", "screen")
+        old = next(r for r in rows if all(audit.axes(r, "sklearn", candidate="baseline")))
+        new = deepcopy(old)
+        t, = new["trials"]
+        t["baseline"]["fit"]["median_ms"] = t["sklearn"]["fit"]["median_ms"]
+        t["rust"]["predict"]["median_ms"] = t["sklearn"]["predict"]["median_ms"] * 2
+        result = StringIO()
+        with redirect_stdout(result):
+            audit.control_changes([old], [new])
+        self.assertIn("| fit | 0 | 1 | 0 | 0 |", result.getvalue())
+        self.assertIn("| prediction | 1 | 0 | 0 | 0 |", result.getvalue())
+        self.assertIn("| joint | 0 | 1 | 0 | 0 |", result.getvalue())
+
     def test_screen_ledger_counts_a_case_only_if_it_persists(self):
         _, rows = audit.reference()
         after = deepcopy(rows)
@@ -262,6 +303,17 @@ class ParityTests(unittest.TestCase):
         row["quality"]["rust"]["score"] += 1.
         self.assertFalse(audit.fast_cases([row], "fit", 10))
 
+    def test_repeated_speedups_distinguish_rounded_quality_and_longer_workflows(self):
+        _, rows, refs, _, _ = audit.comparison(DATA / "parity-replay-previous.jsonl", "screen")
+        output = StringIO()
+        with redirect_stdout(output):
+            audit.repeated_speedups({"v9": refs, "Previous": rows})
+        lines = output.getvalue().splitlines()
+        self.assertTrue(any(s.startswith("| fit | 04 concrete") and s.endswith("| No |") for s in lines))
+        self.assertTrue(any(s.startswith("| fit + 100 | 71 taxi") and s.endswith("| Yes |") for s in lines))
+        self.assertFalse(any(s.startswith("| fit + 100 | 68 rossmann") for s in lines))
+        self.assertFalse(any(s.startswith("| predict | 44 veterans") for s in lines))
+
     def test_load_diagnostic_keeps_the_same_long_reference_fits(self):
         _, rows = audit.reference()
         after = deepcopy(rows)
@@ -290,6 +342,9 @@ class ParityTests(unittest.TestCase):
             change(bad)
             with self.assertRaisesRegex(ValueError, "identical Ridge"):
                 audit.check_case(bad, ref)
+        row["ridge_errors"].update(rust=0., baseline=0.)
+        with self.assertRaisesRegex(ValueError, "Ridge reference error"):
+            audit.check_case(row, ref)
 
     def test_generated_indicator_queries_keep_the_two_widths_and_all_four_phases(self):
         head, *rows = audit.records((DATA / "parity-synthetic-queries.jsonl").read_bytes())

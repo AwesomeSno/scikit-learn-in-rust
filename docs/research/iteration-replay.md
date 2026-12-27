@@ -111,6 +111,14 @@ transform may vary in the source metadata. The prior v9 candidate
 provides the expected results for the new Rust control. The six dense
 and two sparse independent Ridge checks still apply.
 
+The [previous-build recording](parity-replay-previous.jsonl) stopped
+after case 52, MNIST pixels. We recovered those complete cases byte
+for byte and restarted with case 53, MNIST PCA32. The SHA-256 of the
+header and first 52 rows, including their line endings, is
+`b810653a6bdcf200643ef6850699c84b1e76fc481a4371a55cebfde100035052`.
+The [offline tests](../../benchmarks/test_benchatlas_parity.py)
+check the prefix and the next 19 engine orders.
+
 ## Reproduction
 
 Follow the [v9 environment and release build instructions](benchatlas-v9/README.md#measure-the-wheels).

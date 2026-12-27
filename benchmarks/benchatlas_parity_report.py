@@ -95,17 +95,20 @@ def check_case(row, old):
     if old["ridge_errors"] is not None:
         require("max_rust_output_gap" in row and row["ridge_errors"]["baseline"] <= 1e-8,
                 "missing or inaccurate independent Ridge comparison")
+        for engine, ref in (("baseline", "rust"), ("sklearn", "sklearn")):
+            require(row["ridge_errors"][engine] == old["ridge_errors"][ref],
+                    f"{key}: changed {engine} Ridge reference error")
         if unchanged:
             require(row["max_rust_output_gap"] == 0 and same(row["quality"]["rust"], row["quality"]["baseline"])
                     and row["ridge_errors"]["rust"] == row["ridge_errors"]["baseline"],
                     "inconsistent scores or errors for identical Ridge outputs")
 
 
-def axes(row, engine):
-    return (report.quality_cost(row, "rust") <= report.quality_cost(row, engine),
-            report.timing(row, "rust", "fit") < report.timing(row, engine, "fit"),
-            report.timing(row, "rust", "predict") < report.timing(row, engine, "predict"),
-            report.peak(row, "rust") < report.peak(row, engine))
+def axes(row, engine, *, candidate="rust"):
+    return (report.quality_cost(row, candidate) <= report.quality_cost(row, engine),
+            report.timing(row, candidate, "fit") < report.timing(row, engine, "fit"),
+            report.timing(row, candidate, "predict") < report.timing(row, engine, "predict"),
+            report.peak(row, candidate) < report.peak(row, engine))
 
 
 def recorder():
@@ -146,23 +149,26 @@ def gaps(row):
     return tuple(name for name, ok in zip(GOALS, axes(row, "sklearn")) if not ok)
 
 
-def fast_cases(rows, phase, factor, *, batches=0):
-    """Count a fast phase or a projected fit plus a fixed number of predictions."""
-    require(phase in ("fit", "predict") and (not batches or phase == "fit" and batches > 0),
-            "expected one phase or a fit followed by predictions")
-
-    def ticks(clock, row, engine):
-        # As in reuse_wins(), round medians to quarter nanoseconds before
-        # multiplying so an exact 10× boundary cannot fail by one float ULP.
+def phase_costs(row, phase, batches):
+    """Return (scikit-learn, Rust) costs in quarter nanoseconds for each clock."""
+    def ticks(clock, engine):
+        # As in reuse_wins(), use integer costs before multiplying so an
+        # exact 10× boundary cannot fail by one float ULP.
         cost = round(clock(row, engine, phase) * 4_000_000)
         if batches:
             cost += batches * round(clock(row, engine, "predict") * 4_000_000)
         return cost
 
+    return [(ticks(clock, "sklearn"), ticks(clock, "rust")) for clock in (report.cpu_time, report.timing)]
+
+
+def fast_cases(rows, phase, factor, *, batches=0):
+    """Count a fast phase or a projected fit plus a fixed number of predictions."""
+    require(phase in ("fit", "predict") and (not batches or phase == "fit" and batches > 0),
+            "expected one phase or a fit followed by predictions")
     return {(r["name"], r["model"], r["tag"]) for r in rows
-            if r["model"] != "online" and axes(r, "sklearn")[0]
-            and all(ticks(clock, r, "sklearn") >= factor * ticks(clock, r, "rust")
-                    for clock in (report.cpu_time, report.timing))}
+             if r["model"] != "online" and axes(r, "sklearn")[0]
+             and all(old >= factor * new for old, new in phase_costs(r, phase, batches))}
 
 
 def clock_ratios(frozen, rows):
@@ -235,6 +241,24 @@ def transitions(screens):
             print(f"| {name} → {other} | {len(old & new)} | {cases(new - old)} | {cases(old - new)} |")
 
 
+def control_changes(before, after):
+    """How often did the identical baseline change rank against scikit-learn?"""
+    print("\n## Repeating the unchanged Rust control\n")
+    print("Both replays used the same control build and scikit-learn version. "
+          "Counts compare those two engines only. Each row covers 71 cases.\n")
+    print("| Criterion | Passed both | First only | Second only | Neither |")
+    print("|---|---:|---:|---:|---:|")
+    def passes(rows):
+        for r in rows:
+            criteria = axes(r, "sklearn", candidate="baseline")
+            yield (*criteria, all(criteria))
+
+    flags = [list(passes(rows)) for rows in (before, after)]
+    for i, label in enumerate(GOALS):
+        a, b = ({j for j, values in enumerate(screen) if values[i]} for screen in flags)
+        print(f"| {label} | {len(a & b)} | {len(a - b)} | {len(b - a)} | {len(before) - len(a | b)} |")
+
+
 def quality_counts(rows, digits):
     """Better, tied, worse in the metric's own direction before or after rounding."""
     def cost(row, engine):
@@ -245,6 +269,26 @@ def quality_counts(rows, digits):
 
     deltas = [cost(r, "rust") - cost(r, "sklearn") for r in rows]
     return sum(d < 0 for d in deltas), deltas.count(0), sum(d > 0 for d in deltas)
+
+
+def repeated_speedups(screens):
+    """Show which individual workloads cleared the threshold every time."""
+    print("\n## Cases reaching 10× in every screen\n")
+    print("Scikit-learn / Rust, CPU and elapsed ratios. Selection uses both clocks and "
+          "six-decimal primary quality. The last column checks whether quality also held "
+          "before rounding in every screen. Fit + N uses projected full batches. "
+          "Rossmann and Taxi use high-precision scikit-learn solvers.\n")
+    print("| Phase | Case | " + " | ".join(screens) + " | Unrounded quality held |")
+    print("|---|---|" + "---:|" * len(screens) + "---|")
+    for phase, batches in (("fit", 0), ("predict", 0), ("fit", 1), ("fit", 10), ("fit", 100)):
+        label = f"fit + {batches}" if batches else phase
+        keys = set.intersection(*(fast_cases(rs, phase, 10, batches=batches) for rs in screens.values()))
+        for i, group in enumerate(zip(*screens.values(), strict=True), 1):
+            row = group[0]
+            if (row["name"], row["model"], row["tag"]) in keys:
+                ratios = [" / ".join(f"{a / b:.2f}" for a, b in phase_costs(r, phase, batches)) for r in group]
+                raw = "No" if quality_counts(group, None)[2] else "Yes"
+                print(f"| {label} | {i:02d} {report.title(row)} | " + " | ".join(ratios) + f" | {raw} |")
 
 
 def repeated_costs(screens):
@@ -298,6 +342,8 @@ def replays(before, after):
         ratios = clock_ratios(frozen, cases)
         print(f"| {name} | {len(ratios)} | {spread(ratios)} | {sum(r > 2 for r in ratios)} |")
     transitions(screens)
+    control_changes(rows, release)
+    repeated_speedups(screens)
     repeated_costs(screens)
     return result
 
