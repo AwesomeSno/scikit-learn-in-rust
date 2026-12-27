@@ -1,25 +1,53 @@
-//! Nonnegative sums that may fall outside the range of `f64`.
+//! Centered means and quadratic sums that may fall outside the range of `f64`.
 //! Keep the existing multiply/add order and overflow checks in the normal
 //! range. Only split exponents when an intermediate would lose precision.
 use libm::{frexp, scalbn};
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct Squares {
+pub(crate) struct Scaled {
     // value * 2^shift. A nonzero shift implies a normalized fraction.
     value: f64,
     shift: i32,
 }
 
-impl Squares {
+pub(crate) type Squares = Scaled;
+
+impl Scaled {
+    pub const TINY_BITS: i32 = 600;
     // With unit weights and a total below 2^-900, this scale leaves room
     // for every term. Even (2^-1074 * 2^600)^2 is normal.
-    pub const TINY_SCALE: f64 = f64::from_bits((1023 + 600) << 52);
+    pub const TINY_SCALE: f64 = f64::from_bits((1023 + Self::TINY_BITS as u64) << 52);
 
     pub fn tiny_sum(sum: f64) -> Self {
-        if sum == 0. {
-            return Self::default();
+        Self::from_parts(sum, -2 * Self::TINY_BITS)
+    }
+
+    // A fractional mean of subnormal observations may itself need more
+    // precision than a scalar offset, even if every observation is exact.
+    pub fn offset(value: f64, bits: i32) -> Self {
+        if bits == 0 {
+            Self::plain(value)
+        } else {
+            Self::from_parts(value, -bits)
         }
-        Self::from_parts(sum, -1200)
+    }
+
+    pub fn in_units(self, bits: i32) -> f64 {
+        if self.shift + bits == 0 {
+            self.value
+        } else {
+            scalbn(self.value, self.shift + bits)
+        }
+    }
+
+    pub fn valid_offset(self) -> bool {
+        if self.shift == 0 {
+            self.value.is_finite()
+        } else {
+            // The smallest nonzero offset in scaled units is 2^-1074.
+            (-1073 - Self::TINY_BITS..=-1022).contains(&self.shift)
+                && (0.5..1.).contains(&self.value.abs())
+        }
     }
 
     pub fn plain(value: f64) -> Self {
@@ -32,7 +60,7 @@ impl Squares {
 
     pub fn small(self) -> bool {
         // There can be at most usize::MAX nonnegative subnormal terms.
-        self.shift != 0 || self.value < f64::from_bits((1023 - 900) << 52)
+        self.shift != 0 || self.value.abs() < f64::from_bits((1023 - 900) << 52)
     }
 
     #[inline]
@@ -69,6 +97,9 @@ impl Squares {
     }
 
     fn from_parts(m: f64, e: i32) -> Self {
+        if m == 0. {
+            return Self::default();
+        }
         let (value, adjust) = frexp(m);
         let shift = e + adjust;
         if (-1021..=1024).contains(&shift) {
@@ -91,9 +122,9 @@ impl Squares {
 
     // a*b/(a+b) may be less than the smallest representable weight.
     // Keep the factor in [1/2, 1] separate in that case.
-    pub fn correction(a: f64, b: f64, fraction: f64, delta: f64) -> Self {
+    pub fn correction(a: f64, b: f64, fraction: f64, delta: f64, bits: i32) -> Self {
         let w = a * fraction;
-        if fraction >= f64::MIN_POSITIVE && w >= f64::MIN_POSITIVE {
+        if bits == 0 && fraction >= f64::MIN_POSITIVE && w >= f64::MIN_POSITIVE {
             return Self::weighted(w, delta);
         }
         if delta == 0. {
@@ -101,7 +132,7 @@ impl Squares {
         }
         let (m, i) = frexp(a.min(b));
         let (d, j) = frexp(delta);
-        Self::from_parts(m * (a.max(b) / (a + b)) * d * d, i + j * 2)
+        Self::from_parts(m * (a.max(b) / (a + b)) * d * d, i + (j - bits) * 2)
     }
 
     #[cold]
@@ -176,22 +207,22 @@ impl Squares {
 // positional formats: skipping a field can consume the next column on load.
 #[cfg(feature = "serde")]
 mod checkpoint {
-    use super::Squares;
+    use super::Scaled;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Scaled {
+    struct Record {
         value: f64,
         shift: i32,
     }
 
-    impl Serialize for Squares {
+    impl Serialize for Scaled {
         fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
             if s.is_human_readable() && self.shift == 0 {
                 return s.serialize_f64(self.value);
             }
-            Scaled {
+            Record {
                 value: self.value,
                 shift: self.shift,
             }
@@ -199,21 +230,21 @@ mod checkpoint {
         }
     }
 
-    impl<'de> Deserialize<'de> for Squares {
+    impl<'de> Deserialize<'de> for Scaled {
         fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             #[derive(Deserialize)]
             #[serde(untagged)]
             enum Number {
                 Plain(f64),
-                Tiny(Scaled),
+                Extended(Record),
             }
             let scaled = if d.is_human_readable() {
                 match Number::deserialize(d)? {
                     Number::Plain(v) => return Ok(Self::plain(v)),
-                    Number::Tiny(s) => s,
+                    Number::Extended(s) => s,
                 }
             } else {
-                Scaled::deserialize(d)?
+                Record::deserialize(d)?
             };
             Ok(Self {
                 value: scaled.value,
