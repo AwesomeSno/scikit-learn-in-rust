@@ -8,7 +8,7 @@ from numpy.typing import ArrayLike, NDArray
 
 from . import _native
 from ._base import (_array, _class_factors, _Classifier, _Estimator, _features, _integer,
-                    _label_array, _parallel_limit, _real_array, _Regressor, _responses, _seed,
+                    _label_array, _parallel_limit, _prepared_input, _real_array, _Regressor, _responses, _seed,
                     _weight_vector)
 from ._row_types import _Rows
 from ._stochastic import Perceptron, SGDClassifier, SGDOneClassSVM, SGDRegressor
@@ -30,7 +30,9 @@ class _Linear(_Regressor, _Estimator):
         return self._store(model, x)
 
     def predict(self, X):
-        return self._fitted().predict(_features(X))
+        model = self._fitted()
+        x = _prepared_input(X, self.n_features_in_) if isinstance(X, _native.Input) else _features(X)
+        return model.predict(x)
 
 
 class LinearRegression(_Linear):
@@ -344,6 +346,8 @@ class _LinearClassifier(_Classifier):
         return max(1, _QUERY_VALUES // x.shape[1]), 1
 
     def _query(self, X, respond, *args):
+        if isinstance(X, _native.Input):
+            return respond(_prepared_input(X, self.n_features_in_), *args)
         x = self._checked_matrix(X, self.n_features_in_)
         if hasattr(x, "tocsr") or x.size <= _QUERY_VALUES:
             return respond(_features(x), *args)
@@ -995,7 +999,7 @@ class LogisticRegression(_LinearClassifier):
             raise ValueError("Use solver='auto' for an L1 penalty or 'lbfgs' for L2 only")
         if not isinstance(self.warm_start, (bool, np.bool_)):
             raise ValueError("warm_start must be a boolean")
-        x = _features(self._checked_matrix(X))
+        x = _prepared_input(X) if isinstance(X, _native.Input) else _features(self._checked_matrix(X))
         classes, codes = _linear_labels(y)
         settings = (alpha, self.fit_intercept, _integer(self.max_iter, "max_iter", 1),
                     self.tol, self.class_weight == "balanced")

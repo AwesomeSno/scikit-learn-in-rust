@@ -1,0 +1,74 @@
+"""A prepared input owns its values, including when a writable alias survives."""
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+from numpy.testing import assert_array_equal
+from scipy import sparse
+from sklearn.base import clone
+
+import sklearn_rust as rust
+
+
+@pytest.mark.parametrize("storage", [np.asarray, np.asfortranarray, sparse.csr_matrix, sparse.csc_array])
+def test_repeated_inputs_preserve_weighted_fits_and_predictions(storage):
+    rng = np.random.default_rng(749)
+    x = storage(rng.integers(0, 8, (113, 11)).astype(float))
+    y = np.arange(113) % 3
+    w = np.arange(113) % 5
+    prepared = rust.prepare_input(x)
+    assert prepared.shape == x.shape
+    with pytest.raises(AttributeError):
+        prepared.shape = (1, 1)
+    for base in (rust.LogisticRegression(max_iter=500), rust.MultinomialNB(),
+                 rust.BernoulliNB(), rust.ComplementNB()):
+        direct = clone(base).fit(x, y, sample_weight=w)
+        reused = clone(base).fit(prepared, y, sample_weight=w)
+        for method in ("predict", "predict_proba", "predict_log_proba"):
+            assert_array_equal(getattr(reused, method)(prepared), getattr(direct, method)(x))
+        if isinstance(base, rust.LogisticRegression):
+            for attr in ("coef_", "intercept_", "n_iter_", "gradient_norm_", "loss_"):
+                assert_array_equal(getattr(reused, attr), getattr(direct, attr))
+        else:
+            assert_array_equal(reused.feature_count_, direct.feature_count_)
+        with pytest.raises(ValueError, match="features"):
+            reused.predict(rust.prepare_input(np.ones((2, 3))))
+    ridge = rust.Ridge().fit(x, y)
+    assert_array_equal(ridge.predict(prepared), ridge.predict(x))
+
+
+def test_prepared_duplicate_coordinates_are_private_and_stay_sparse():
+    x = sparse.csr_matrix((np.array([100, 100, 3, 4], dtype=np.int8),
+                           [2, 2, 0, 1], [0, 3, 3, 4]), shape=(3, 4))
+    original = x.copy()
+    prepared = rust.prepare_input(x)
+    for field in ("data", "indices", "indptr"):
+        assert_array_equal(getattr(x, field), getattr(original, field))
+    x.data[:] = 0
+    x.indices[:] = 0
+    model = rust.MultinomialNB().fit(prepared, [0, 0, 1])
+    assert_array_equal(model.feature_count_, [[3, 0, 200, 0], [0, 4, 0, 0]])
+    assert rust.prepare_input(sparse.csr_matrix((2, 2**32))).shape == (2, 2**32)
+
+
+def test_large_strided_prepared_queries_can_be_shared_after_mutation():
+    rng = np.random.default_rng(749)
+    raw = rng.normal(size=(8197, 130))
+    x = raw[::-1, ::2]
+    x.flags.writeable = False
+    model = rust.LogisticRegression().fit(x[:200], np.arange(200) % 2)
+    expected = model.predict_proba(x)
+    prepared = rust.prepare_input(x)
+    raw.fill(np.nan)
+    with ThreadPoolExecutor(2) as pool:
+        for actual in pool.map(model.predict_proba, [prepared] * 4):
+            assert_array_equal(expected, actual)
+    with pytest.raises(ValueError):
+        rust.prepare_input(x)
+
+
+@pytest.mark.parametrize("x", [[], [1], [[]], [[1j]], [[np.nan]], [[np.inf]],
+                               sparse.csr_matrix([[np.inf]]), sparse.csc_matrix([[1j]])])
+def test_prepared_inputs_reject_invalid_matrices(x):
+    with pytest.raises(ValueError):
+        rust.prepare_input(x)

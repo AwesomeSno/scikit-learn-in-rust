@@ -317,6 +317,34 @@ def _features(x: Any, *, allow_nan: bool = False) -> Any:
     return storage.csr(csr.shape, offsets, indices, csr.data)
 
 
+def prepare_input(X: Any) -> Any:
+    """Copy a finite dense or sparse matrix once into immutable Rust storage.
+
+    Reuse the result for LogisticRegression fitting and prediction, Ridge
+    prediction, and MultinomialNB, BernoulliNB or ComplementNB calls. The
+    result exposes ``shape`` but does not support indexing or transformation.
+    It retains a full float64 copy until released. Rebuild it after edits to X.
+    """
+    if hasattr(X, "tocsr"):
+        _check_real(X)
+        x = X
+    else:
+        x = _real_array(X)
+        if not np.isfinite(x).all():
+            raise ValueError("Expected finite features")
+    if x.ndim != 2 or not all(x.shape):
+        raise ValueError("Expected a nonempty feature matrix")
+    return _features(x)
+
+
+def _prepared_input(X: Any, width: int | None = None) -> Any:
+    if not all(X.shape):
+        raise ValueError("Expected a nonempty feature matrix")
+    if width is not None and X.shape[1] != width:
+        raise ValueError(f"X has {X.shape[1]} features, expected {width}")
+    return X
+
+
 def _estimator_type_of(estimator: Any) -> str | None:
     """Estimator type of a wrapped estimator from this package or scikit-learn."""
     if isinstance(estimator, _Estimator) or not hasattr(estimator, "__sklearn_tags__"):
