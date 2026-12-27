@@ -7,6 +7,17 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ## Unreleased
 
+- Rust histogram classifiers can select a fitted prefix by validation ROC
+  AUC on an explicit split. The default loss monitor is unchanged (#754).
+- Rust model selection adds seeded stratified group folds with coverage
+  diagnostics and validation-size weighting for threshold searches
+  (#755, #758).
+- Rust metrics add MSLE and RMSLE with mergeable log-error summaries,
+  within-group binary AUC and leave-one-group-out AUC comparisons
+  (#757, #759, #760).
+- Rust preprocessing adds group-aware time decay in batch and streaming
+  form, including a strict lag for unavailable current readings (#763).
+  See [validation examples](docs/model_selection.md).
 - `RegressionStats` keeps tiny squared errors and variances through weighted
   updates, merges and checkpoints. RMSE and R² can remain meaningful even
   when MSE rounds to zero (#756).
