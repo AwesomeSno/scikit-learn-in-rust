@@ -116,6 +116,33 @@ original full dataset. For custom data types implement `SelectRows` with owned
 row selection; its implementation is responsible for validating its own shape.
 With feature `full`, the upstream backend remains at `model_selection::backend`.
 
+### Can every held-out group contribute to an AUC?
+
+Suppose five of twenty sites have one positive each. A plain grouped split
+can put two of those sites in the same fold, leaving another fold without
+a positive. In Rust, `stratified_group_k_fold(&y, &groups, 5, seed)` keeps
+sites intact and tries to spread rare labels first. To see the actual
+counts, use `stratified_group_k_fold_with_coverage` with the same arguments.
+Its `splits` work with the existing search API. `coverage` lists training
+and validation counts, including absent labels, for every fold.
+
+For binary ranking, first check that `groups_per_class.len() == 2`, then
+call `require_all_classes()`. `InsufficientGroups` gives the label, number
+of sites carrying it and requested folds. `MissingClass` identifies a gap
+in the greedy assignment; another assignment may succeed.
+[The five-site example](../tests/stratified_groups.rs) also tests a
+multiclass case where the carrier counts alone cannot settle feasibility.
+
+For a panel, build features separately in each fold. Rust's
+`preprocessing::group_time_decay` sorts by entity and observation time,
+then returns values in the original row positions. A gap of two half-lives
+retains a quarter of the previous estimate. `ReadingTime::Current` includes
+the new reading. `Previous` returns the last smoothed reading, with NaN
+on a cold start. Start a new `GroupTimeDecay` stream for each fold and
+feed permitted history explicitly for returning entities. Repeated or late
+times within an entity and nonfinite values leave state unchanged.
+[Interleaved panel example](../tests/time_decay.rs).
+
 ## How many indices does a fold need?
 
 Split 11 rows three ways, without shuffling. The first two tests get
@@ -152,6 +179,16 @@ Which grows with the number of folds: bytes held by the plan, bytes
 generated in one traversal, or both?
 
 ## When does the metric change the winner?
+
+In Rust, compare `root_mean_squared_error` and
+`root_mean_squared_log_error` on a four-row regression. Missing zero by
+one gives a raw RMSE of 0.5. Missing 9,999 by 50 gives 25. After `ln_1p`
+the errors are `ln(2)/2` and `ln(1.005)/2`, reversing the ranking.
+Both `mean_squared_log_error` and its root accept finite values strictly
+above −1, including negative predictions in (−1, 0). `LogErrorStats`
+supports sample weights, per-output values, weighted averages and merging.
+RMSLE takes a root per output before averaging. Even zero-weight rows
+must satisfy the domain. [Worked log-error checks](../tests/log_error.rs).
 
 Each fold below contains the same three targets: zero, zero and ten.
 The mean minimizes squared error. The median minimizes absolute error.
@@ -438,6 +475,35 @@ pass a callable that selects that class's probability column. `roc_auc`
 uses the higher label. On the [weighted 72-row example](../tests/test_search_scoring.py),
 the same four folds select Ridge `alpha=0.01` for AP and `alpha=100`
 for AUC.
+
+### Which pairs decide the ranking?
+
+`metrics::within_group_roc_auc` compares the larger label against the
+smaller one only within a group. In [the nine-row example](../tests/group_auc.rs)
+one group loses its only pair. Another wins eight and ties one. Giving
+the two groups equal weight yields `17/36`; giving all ten pairs equal
+weight yields `17/20`. Single-class groups stay visible with `auc: None`.
+Both averages are undefined when no group contains a pair.
+
+`leave_one_group_out_roc_auc` instead compares two **pooled** AUCs. Each
+omission removes one group and retains cross-group pairs among the
+remaining rows. The difference is first minus second. An omission that
+leaves only one class has `remaining: None`. The overlapping results show
+sensitivity to individual groups and cannot serve as independent replicates.
+
+For a binary histogram classifier, pass the chosen `Split` to
+`fit_with_auc_validation(&x, &y, weights, &split)`. Only training rows
+set bins and the initial score. AUC uses the larger label's probability,
+half credit on ties, and positive class mass on both sides of the split.
+Index zero in both histories is the baseline. Patience requires a strict
+improvement over the score just before the window plus `tol`.
+`best_stage` is the earliest highest AUC among fitted stages, while
+`stopping_stage` counts all fitted iterations. Use `selection.predict_proba`
+for the chosen prefix, `selection.model.predict_proba_at` for any prefix
+including zero, or `selection.model.predict_proba` for the final model.
+On [one synthetic holdout](../tests/histogram_auc.rs), validation loss
+selects stage 51 and AUC selects 77. Reserve separate test rows for
+estimating generalization.
 
 ### Which cutoff keeps false alarms under budget?
 
@@ -900,6 +966,16 @@ Multiclass members keep all their probabilities, in fitted class order.
 See [how each member gets its training rows](bounded-folds.md#python-job-limits).
 
 ## Can reversing a threshold list change the winner?
+
+The Rust tuner's `fit` gives each fold equal weight. Pass
+`ThresholdAveraging::ValidationSize` as the final argument to
+`fit_with_averaging` to weight by validation appearances. On
+[folds of size 2 and 10](../tests/threshold_weighting.rs), the cutoff
+changes from 0.5 to 0.7, with 11 correct predictions in 12 appearances.
+Repeated rows count each time; omitted rows contribute nothing.
+`validation_counts` and `selection_scores` explain the selection.
+The candidates retain their fold scores and unweighted means. For F1,
+size-weighted fold scores can differ from F1 on pooled predictions.
 
 Suppose the validation probabilities are 0.2 and 0.8, and only the
 second row is positive. Cutoffs `[0.99, 0.5, 0.01]` give accuracies

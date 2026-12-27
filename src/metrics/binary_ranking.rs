@@ -32,10 +32,7 @@ pub(super) fn average_precision_from_counts(descending: impl Iterator<Item = [us
     weighted_precision / hits.max(1) as f64
 }
 
-pub(super) fn roc_auc_from_counts(
-    rows: usize,
-    ascending: impl Iterator<Item = [usize; 2]>,
-) -> Result<f64> {
+pub(super) fn concordance(ascending: impl Iterator<Item = [usize; 2]>) -> (u128, usize) {
     // Twice the number of positive-negative pairs fits in u128 even when
     // the two class counts sum to usize::MAX on a 64-bit target.
     let (mut twice_wins, mut negatives) = (0_u128, 0_u128);
@@ -43,6 +40,15 @@ pub(super) fn roc_auc_from_counts(
         twice_wins += positives as u128 * (2 * negatives + ties as u128);
         negatives += ties as u128;
     }
+    (twice_wins, negatives as usize)
+}
+
+pub(super) fn roc_auc_from_counts(
+    rows: usize,
+    ascending: impl Iterator<Item = [usize; 2]>,
+) -> Result<f64> {
+    let (twice_wins, negatives) = concordance(ascending);
+    let negatives = negatives as u128;
     let positives = rows as u128 - negatives;
     if positives == 0 || negatives == 0 {
         return Err("binary ROC AUC requires exactly two labels");
