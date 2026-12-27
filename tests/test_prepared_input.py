@@ -51,6 +51,39 @@ def test_prepared_duplicate_coordinates_are_private_and_stay_sparse():
     assert rust.prepare_input(sparse.csr_matrix((2, 2**32))).shape == (2, 2**32)
 
 
+@pytest.mark.parametrize("cls", [rust.MultinomialNB, rust.BernoulliNB, rust.ComplementNB])
+@pytest.mark.parametrize("n_classes", [2, 20])
+def test_sparse_reuse_for_incremental_counts_with_empty_rows(cls, n_classes):
+    x = sparse.csr_matrix(([2., 3., 5., 7.], [2, 2, 1, 0], [0, 2, 2, 4] + [4] * (n_classes - 2)),
+                          shape=(n_classes + 1, 4))
+    y = np.arange(len(x.indptr) - 1) % n_classes
+    rows = rust.prepare_input(x)
+    direct, retained = cls(), cls()
+    for _ in range(2):
+        direct.partial_fit(x, y, classes=np.arange(n_classes))
+        retained.partial_fit(rows, y, classes=np.arange(n_classes))
+        for name in ("classes_", "class_count_", "feature_count_"):
+            assert_array_equal(getattr(retained, name), getattr(direct, name))
+        assert_array_equal(retained.predict_proba(rows), direct.predict_proba(x))
+    with pytest.raises(ValueError, match="features"):
+        retained.partial_fit(rust.prepare_input(np.ones((1, 3))), [0])
+
+
+@pytest.mark.parametrize("n_classes", [2, 10, 40])
+def test_prepared_ridge_margins_and_first_maximum(n_classes):
+    classes = np.arange(n_classes)[::-1]
+    model = rust.RidgeClassifier().fit(np.zeros((n_classes, 6)), classes)
+    source = np.arange(492., dtype=float).reshape(-1, 12)
+    view = source[::-1, ::2]
+    snapshot = rust.prepare_input(view)
+    expected = model.decision_function(view)
+    source.fill(np.nan)
+    assert_array_equal(model.decision_function(snapshot), expected)
+    assert_array_equal(model.predict(snapshot), np.zeros(len(view), dtype=int))
+    with pytest.raises(ValueError, match="features"):
+        model.decision_function(rust.prepare_input(np.ones((3, 7))))
+
+
 def test_large_strided_prepared_queries_can_be_shared_after_mutation():
     rng = np.random.default_rng(749)
     raw = rng.normal(size=(8197, 130))
