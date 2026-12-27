@@ -69,6 +69,7 @@ pub mod random_projection;
 mod reduction;
 mod sample_weight;
 pub mod semi_supervised;
+mod sum_squares;
 pub mod svm;
 pub mod tree;
 pub mod workflow;

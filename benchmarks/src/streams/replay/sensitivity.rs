@@ -23,14 +23,10 @@ impl Total {
     }
 
     fn means(self) -> Scores {
-        let mean = |sum| match self.targets {
-            0 => None,
-            n => Some(sum / n as f64),
-        };
         Scores {
             targets: self.targets,
-            online: mean(self.online),
-            frozen: mean(self.frozen),
+            online: super::mean_if_scored(self.online, self.targets),
+            frozen: super::mean_if_scored(self.frozen, self.targets),
         }
     }
 }

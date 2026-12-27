@@ -7,11 +7,43 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ## Unreleased
 
+### Added
+
+- Rust histogram classifiers can select a fitted prefix by validation ROC
+  AUC on an explicit split. The default loss monitor is unchanged (#754).
+- Rust model selection adds seeded stratified group folds with coverage
+  diagnostics and validation-size weighting for threshold searches
+  (#755, #758).
+- Rust metrics add MSLE and RMSLE with mergeable log-error summaries,
+  within-group binary AUC and leave-one-group-out AUC comparisons
+  (#757, #759, #760).
+- Rust preprocessing adds group-aware time decay in batch and streaming
+  form, including a strict lag for unavailable current readings (#763).
+  See [validation examples](docs/model_selection.md).
+
 ### Changed
 
 - Python `KMeans.predict` uses a bounded copy for wide contiguous `float64`
   inputs while preserving label ties and whole-query inertia checks
   ([#688](https://github.com/dmoliveira/scikit-learn-in-rust/issues/688)).
+
+### Fixed
+
+- `RegressionStats` keeps tiny squared errors and variances through weighted
+  updates, merges and checkpoints. RMSE and R² can remain meaningful even
+  when MSE rounds to zero (#756).
+- Continuous `TargetEncoder` keeps empirical Bayes smoothing finite for
+  small responses, using only each training complement for its scale (#761).
+- Dense positive-penalty Ridge and `RidgeStats` retain fractional feature and
+  response means through centering, later merges and reloads (#762).
+
+**Checkpoint migration:** Older JSON summaries load directly. For binary
+`RegressionStats` and positional binary `RidgeStats` saved with 0.14.0,
+use the corresponding `deserialize_legacy` adapter on the old field, then
+save in the new format. Keep the writer version with positional records;
+their layout cannot be detected reliably from the bytes. Refit if an old
+summary has already lost precision. At very large offsets the fitted
+intercept and predictions are still limited by `f64` precision.
 
 ## 0.14.0 — 2026-12-21
 
