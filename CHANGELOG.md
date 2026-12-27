@@ -13,7 +13,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   confusion matrices and compute one-vs-rest multiclass ROC AUC.
   See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/iteration-parity.md#single-label-metrics).
 - `sklearn_rust.prepare_input` lets callers reuse an owned feature matrix
-  for repeated logistic, Ridge prediction and count-based naive Bayes calls
+  for logistic regression, Ridge and RidgeClassifier predictions, and
+  count-based naive Bayes. Rebuild after editing the source. For one
+  prediction, [prefer the original array](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/iteration-parity.md#when-does-reuse-help)
   ([#749](https://github.com/dmoliveira/scikit-learn-in-rust/issues/749)).
 
 ### Changed

@@ -242,12 +242,20 @@ class ParityTests(unittest.TestCase):
         _, rows = audit.reference()
         self.assertEqual(audit.fast_cases(rows, "fit", 100), {("taxi", "ridge", "")})
         self.assertEqual(len(audit.fast_cases(rows, "predict", 10)), 3)
+        self.assertEqual(audit.quality_counts(rows, 6), (14, 44, 13))
+        self.assertEqual(audit.quality_counts(rows, None), (21, 29, 21))
+        self.assertEqual(audit.fast_cases(rows, "fit", 100, batches=10), {("taxi", "ridge", "")})
+        self.assertFalse(audit.fast_cases(rows, "fit", 100, batches=100))
         row = next(r for r in rows if r["name"] == "taxi")
         pair, = row["trials"]
         for k in ("cpu_median_ms", "median_ms"):
             pair["rust"]["fit"][k] = .07
             pair["sklearn"]["fit"][k] = .7
         self.assertTrue(audit.fast_cases([row], "fit", 10))
+        for k in ("cpu_median_ms", "median_ms"):
+            pair["rust"]["predict"][k] = .1
+            pair["sklearn"]["predict"][k] = .1
+        self.assertFalse(audit.fast_cases([row], "fit", 10, batches=1))
         pair["sklearn"]["fit"]["cpu_median_ms"] = .699999
         self.assertFalse(audit.fast_cases([row], "fit", 10))
         pair["sklearn"]["fit"]["cpu_median_ms"] = .7

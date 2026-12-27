@@ -146,12 +146,18 @@ def gaps(row):
     return tuple(name for name, ok in zip(GOALS, axes(row, "sklearn")) if not ok)
 
 
-def fast_cases(rows, phase, factor):
-    """Require the same speed threshold on CPU and elapsed, with quality retained."""
+def fast_cases(rows, phase, factor, *, batches=0):
+    """Count a fast phase or a projected fit plus a fixed number of predictions."""
+    require(phase in ("fit", "predict") and (not batches or phase == "fit" and batches > 0),
+            "expected one phase or a fit followed by predictions")
+
     def ticks(clock, row, engine):
         # As in reuse_wins(), round medians to quarter nanoseconds before
         # multiplying so an exact 10× boundary cannot fail by one float ULP.
-        return round(clock(row, engine, phase) * 4_000_000)
+        cost = round(clock(row, engine, phase) * 4_000_000)
+        if batches:
+            cost += batches * round(clock(row, engine, "predict") * 4_000_000)
+        return cost
 
     return {(r["name"], r["model"], r["tag"]) for r in rows
             if r["model"] != "online" and axes(r, "sklearn")[0]
@@ -206,6 +212,9 @@ def ledger(screens):
     for n in (1, 10, 100):
         counts(f"Projected: quality and faster fit + {n} × prediction on both clocks",
                (report.reuse_wins(rows, "sklearn", n) for rows in screens.values()))
+        for factor in (10, 100):
+            counts(f"Projected: quality and ≥{factor}× for fit + {n} × prediction on both clocks",
+                   (fast_cases(rows, "fit", factor, batches=n) for rows in screens.values()))
     return common, single
 
 
@@ -224,6 +233,18 @@ def transitions(screens):
         for other in names[i + 1:]:
             old, new = wins[name], wins[other]
             print(f"| {name} → {other} | {len(old & new)} | {cases(new - old)} | {cases(old - new)} |")
+
+
+def quality_counts(rows, digits):
+    """Better, tied, worse in the metric's own direction before or after rounding."""
+    def cost(row, engine):
+        score = row["quality"][engine]["score"]
+        if digits is not None:
+            score = round(score, digits)
+        return score if row["metric"] in report.LOWER else -score
+
+    deltas = [cost(r, "rust") - cost(r, "sklearn") for r in rows]
+    return sum(d < 0 for d in deltas), deltas.count(0), sum(d > 0 for d in deltas)
 
 
 def repeated_costs(screens):
@@ -261,6 +282,14 @@ def replays(before, after):
     result = ledger(screens)
     print("\nThe first five rows and worker peak cover 71 cases. The others cover 69 batch cases. "
           "The last column counts the same cases across all three screens. Projections use one fit.\n")
+    print("## Primary score sensitivity\n")
+    print("Rust better / tied / worse than scikit-learn. The six-decimal comparison determines joint wins.\n")
+    print("| Screen | Six decimals | Eight decimals | Unrounded |")
+    print("|---|---:|---:|---:|")
+    for name, cases in screens.items():
+        counts = [" / ".join(map(str, quality_counts(cases, digits))) for digits in (6, 8, None)]
+        print(f"| {name} | " + " | ".join(counts) + " |")
+    print()
     print("## Timing conditions\n")
     print("Fixed set of scikit-learn fits that used at least 50 ms of CPU in v9.\n")
     print("| Screen | Fits | Elapsed / CPU, median [range] | Above 2 |")

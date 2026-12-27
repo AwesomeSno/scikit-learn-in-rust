@@ -24,6 +24,15 @@ Costs use unrounded values. A joint win requires all four on the same
 case. Provisional targets of 95%, 90%, 90%, 95% and 80% respectively
 require 68, 64, 64, 68 and 57 cases. They are research goals.
 
+**A tie depends on precision.** On v9, Rust scored higher on 14
+cases, tied on 44 and scored lower on 13 after accounting for metric
+direction and rounding to six decimals. At eight decimals those
+counts were 15 / 42 / 14. With the stored scores at full precision
+they were 21 / 29 / 21. All eight additional losses were Ridge errors
+that differed by less than `6e-8` in their respective units. MovieLens
+had the largest of those differences. No rounding rule can tell us
+whether a difference matters to someone using the model.
+
 The order of the three workers is fixed per case by the v9 seed.
 Each fresh worker uses one thread. It samples RSS in a warm-up and
 runs two timed calls per phase. The timing includes public input
@@ -59,7 +68,8 @@ across runs. A fast fit can come with a slow prediction.
 
 As a separate projection, take one fit plus 1, 10 or 100 times the
 median full-batch prediction time. Count cases that retain primary
-quality and have a lower projected total on both clocks. This uses
+quality and have a lower projected total on both clocks. Apply the
+10× and 100× thresholds to those same totals as well. This uses
 ordinary arrays and assumes fixed costs. It excludes shared data
 preparation and interleaved updates and places no restriction on
 memory. The [measured reuse workflows](iteration-parity.md#when-does-reuse-help)
