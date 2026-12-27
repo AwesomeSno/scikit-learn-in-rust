@@ -13,6 +13,7 @@ import benchatlas_movie_batches as batches
 import benchatlas_movie_pairs as movies
 import benchatlas_parity_report as audit
 import benchatlas_prepared_batches as snapshots
+import benchatlas_sparse_batches as sparse_batches
 import benchatlas_sparse_queries as queries
 import benchatlas_veterans as veterans
 
@@ -411,6 +412,38 @@ class ParityTests(unittest.TestCase):
         self.validate(queries.check, head, rows[::-1], "query sizes")
         rows[0]["samples"][-1]["phases"].pop("native")
         self.validate(queries.check, head, rows, "query batch")
+
+    def test_sparse_query_batches_match_the_previous_and_proposed_wheels(self):
+        path = DATA / "parity-sparse-batches.jsonl"
+        head, *rows = audit.records(path.read_bytes())
+        check = sparse_batches.check
+        builds = self.validate(check, head, rows)
+        previous = audit.comparison(DATA / "parity-replay-previous.jsonl", "screen")[-1]
+        with redirect_stdout(StringIO()):
+            proposed = queries.check(DATA / "parity-synthetic-queries.jsonl")
+        self.assertEqual(builds, dict(baseline=previous["rust"], rust=proposed["rust"]))
+        self.assertEqual(head["counts"], dict(movies=128, rossmann=32, taxi=8))
+        self.assertEqual([r["shape"][2] for r in rows], [20_000, 46_830, 707_156])
+        for row in rows:
+            for phase in ("fit", "predict", "conversion", "native"):
+                self.assertFalse(audit.paired(row["trials"], phase, "rust", "baseline")[-1])
+        self.validate(check, head, rows[:-1], "changed CSR batches")
+        self.validate(check, dict(head, counts=dict(head["counts"], taxi=1)), rows, "changed CSR batches")
+        self.validate(check, dict(head, worker="0" * 64), rows, "changed CSR batches")
+        for edit, reason in (
+                (lambda r: r.update(truth_sha256="0" * 64), "batch inputs"),
+                (lambda r: r["options"].update(alpha=True), "batch inputs"),
+                (lambda r: r["nnz"].reverse(), "batch inputs"),
+                (lambda r: r["trials"].pop(), "missing paired round"),
+                (lambda r: r["trials"].reverse(), "seeded engine order"),
+                (lambda r: r["trials"][0]["rust"].update(prediction="e" * 64), "batch prediction"),
+                (lambda r: r["trials"][1]["baseline"].update(extension_sha256="a" * 64), "mixed baseline"),
+                (lambda r: r["trials"][2]["rust"].pop("native"), "missing sparse phase"),
+                (lambda r: r["trials"][3]["rust"]["conversion"].update(extra_mib=-1), "phase RSS"),
+                (lambda r: r["trials"][4]["baseline"]["predict"].update(cpu_median_ms=0), "phase times")):
+            changed = deepcopy(rows)
+            edit(changed[-1])
+            self.validate(check, head, changed, reason)
 
     def test_component_controls(self):
         _, rows = audit.report.load([audit.FROZEN])

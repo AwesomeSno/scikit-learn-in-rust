@@ -35,6 +35,7 @@ learning outcomes or higher accuracy from making more attempts.
 | Can a lower memory peak hide a larger increase during a call? | [MolHIV and Amazon in fresh processes](iteration-costs.md#fresh-workers-at-three-sizes) |
 | How much does a sparse pair count help Ridge? | [MovieLens, repeated pairs and an eight-indicator control](iteration-sparse.md) |
 | How expensive is sparse input conversion? | [One, 512 and full-size queries](iteration-sparse.md#what-does-a-sparse-prediction-cost) |
+| Do the synthetic costs hold on real inputs? | [MovieLens, Rossmann and Taxi on two Rust wheels](iteration-sparse.md#repeated-queries-on-the-real-matrices) |
 | Which operations accept an owned feature matrix? | [Examples](iteration-parity.md#reusing-a-feature-matrix) and [one versus ten calls, including conversion](iteration-parity.md#when-does-reuse-help) |
 | Which gaps persist across BenchAtlas screens? | [Matched cases and replay protocol](iteration-replay.md) |
 | Which historical cases can we compare? | [v1](benchatlas-746357ff/README.md) · [v9](benchatlas-v9/README.md) · [Case checks](../../benchmarks/benchatlas_iteration_report.py) |

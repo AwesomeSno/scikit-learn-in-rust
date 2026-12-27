@@ -163,15 +163,73 @@ on reuse, see the [paired workflows including conversion](iteration-parity.md#wh
 [Synthetic measurements](parity-synthetic-queries.jsonl) ·
 [Sparse boundary tests](../../tests/test_prepared_input.py)
 
+## Repeated queries on the real matrices
+
+For [#700](https://github.com/dmoliveira/scikit-learn-in-rust/issues/700)
+we compared `d5d955f8` with the proposed `7260e4da`. Both use the
+original Ridge solver. We passed the same SciPy CSR matrices to both
+wheels. No snapshot was supplied to the public `predict` calls. The
+[input checks](../../benchmarks/benchatlas_sparse_queries.py) match the
+v7 and v9 sources, hashes, dimensions and solver settings.
+
+The [longer batches](parity-sparse-batches.jsonl) used two wheels,
+six fresh-worker rounds, reversed engine order in each pair, and three
+timed batches per phase after warm-up. A fit batch contains one fit.
+The other three phases use the call counts below. Each timed public
+prediction includes conversion. The separate conversion and native
+measurements time `_features(q)` and prediction on already-owned
+features directly. The final public and native outputs in each worker
+matched the frozen Rust prediction hash.
+
+Each entry is **previous / proposed** median CPU milliseconds per
+call. We divide each round's median by its call count, then take the
+median across rounds.
+
+| Query · rows | Calls | Fit | Public prediction | Conversion | Native |
+|---|---:|---:|---:|---:|---:|
+| MovieLens · 20,000 | 128 | 168.0585 / 167.9325 | .229 / .232 | .109 / .105 | .120 / .121 |
+| Rossmann · 46,830 | 32 | 107.5130 / 100.1210 | 1.294 / 1.245 | .707 / .709 | .546 / .526 |
+| Taxi · 707,156 | 8 | 44.7505 / 43.7485 | 8.891 / 9.078 | 4.385 / 4.452 | 4.697 / 4.746 |
+
+The real and synthetic costs are similar at full size. Conversion
+alone on Taxi took 4.45 ms of CPU in the proposed wheel, compared with
+4.15 ms in the synthetic test. On Rossmann it took .709 vs .725 ms.
+The two separately timed stages can overlap with allocation and
+cleanup in the public call; their medians need not sum to its median.
+
+These are changes in the same six paired rounds, calculated as
+`100 × (proposed / previous − 1)` **within each round**. The table
+reports the median change on each clock. The last column shows the
+median of each worker's larger public fit or prediction peak in MiB.
+This runner imports more modules than the three-engine recorder.
+Compare memory within each experiment.
+
+| Case | Fit CPU / elapsed | Prediction CPU / elapsed | Prediction slower, CPU / elapsed | Peak, previous / proposed |
+|---|---:|---:|---:|---:|
+| MovieLens | −.41% / +2.91% | −.18% / −6.13% | 3 / 3 | 158.09 / 157.48 |
+| Rossmann | −7.34% / +5.60% | −4.22% / +22.82% | 2 / 3 | 363.67 / 350.16 |
+| Taxi | −1.92% / +62.01% | +1.62% / −11.69% | 4 / 3 | 326.04 / 340.84 |
+
+No phase met the regression rule in these longer batches. Elapsed
+time was especially variable: the six proposed / previous Rossmann
+prediction ratios ran from .164 to 4.412. The CPU ratios ranged from
+.697 to 1.081. The wide spread limits what we can conclude about
+single-call latency. We kept the ordinary conversion path and tested
+explicit reuse separately. When ten calls share one snapshot, including
+the initial conversion, [MovieLens and Rossmann](iteration-parity.md#when-does-reuse-help)
+both improved on both clocks in all six pairs. For one prediction,
+use the original array.
+
 ## Reproduction
 
 The [runner](../../benchmarks/benchatlas_movie_pairs.py) validates
 the archived data with the standard library. For a new run, follow
 the [v9 wheel instructions](benchatlas-v9/README.md#measure-the-wheels).
-Use clean release installs of `7260e4da` (`NEW`) and `0015fda3`
-(`PAIR`), with checked-hash bytecode. The recorded native digest
-prefixes are `a1e13cf8` and `4af704f3`. Both used the same wrapper
-digest, `82375cfb…`. Set `ATLAS`, `SCRATCH` and `OUT` as in the
+Use clean release installs of `d5d955f8` (`OLD`), `7260e4da` (`NEW`)
+and `0015fda3` (`PAIR`), with checked-hash bytecode. The recorded
+native digest prefixes are `00b65293`, `a1e13cf8` and `4af704f3`.
+The last two used the same wrapper digest, `82375cfb…`. Set `ATLAS`,
+`SCRATCH` and `OUT` as in the
 [parity study](iteration-parity.md#reproducing-the-diagnostics).
 
 ```sh
@@ -179,8 +237,11 @@ python3 -SB benchmarks/benchatlas_movie_pairs.py docs/research/parity-movie-pair
 python3 -SB benchmarks/benchatlas_movie_batches.py \
   docs/research/parity-movie-pairs.jsonl docs/research/parity-movie-batches.jsonl
 python3 -SB benchmarks/benchatlas_sparse_queries.py docs/research/parity-synthetic-queries.jsonl
+python3 -SB benchmarks/benchatlas_sparse_batches.py docs/research/parity-sparse-batches.jsonl
 TMPDIR="$SCRATCH" PYTHONPATH="$NEW" python -B benchmarks/benchatlas_sparse_queries.py \
   "$OUT/synthetic-queries.jsonl" --record
+TMPDIR="$SCRATCH" python -B benchmarks/benchatlas_sparse_batches.py \
+  "$OUT/sparse-batches.jsonl" --atlas "$ATLAS" --baseline "$OLD" --rust "$NEW"
 TMPDIR="$SCRATCH" PYTHONPATH="$PAIR" python -B benchmarks/benchatlas_movie_pairs.py \
   "$OUT/movie-pairs.jsonl" --atlas "$ATLAS" --baseline "$NEW"
 TMPDIR="$SCRATCH" python -B benchmarks/benchatlas_movie_batches.py \
