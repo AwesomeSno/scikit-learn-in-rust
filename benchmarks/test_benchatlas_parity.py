@@ -177,6 +177,22 @@ class ParityTests(unittest.TestCase):
                          [4, 4, 2, 8])
         self.assertEqual(sum(r["shape"][2] for r in audit.cost_cases("labels", rows)), 70603)
 
+    def test_screen_ledger_counts_a_case_only_if_it_persists(self):
+        _, rows = audit.reference()
+        after = deepcopy(rows)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(audit.ledger(dict(v9=rows, before=rows, after=after)), (31, 25))
+            win = next(r for r in after if not audit.gaps(r))
+            fit_gap = next(r for r in after if audit.gaps(r) == ("fit",))
+            # A tie on elapsed time removes a win, even with lower CPU.
+            for row in (win, fit_gap):
+                t, = row["trials"]
+                t["rust"]["predict"]["median_ms"] = t["sklearn"]["predict"]["median_ms"]
+            self.assertEqual(audit.ledger(dict(v9=rows, before=rows, after=after)), (30, 24))
+            after[-1]["truth_sha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "unmatched screen"):
+                audit.ledger(dict(v9=rows, after=after))
+
     def test_component_controls(self):
         _, rows = audit.report.load([audit.FROZEN])
         sparse = audit.cost_cases("ridge", rows)[-1]

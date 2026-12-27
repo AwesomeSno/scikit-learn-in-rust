@@ -276,6 +276,30 @@ used identical wrappers. The workers score via the pinned scikit-learn
 package. Rebuild both paired wheels with the same wrappers. Binary
 hashes can differ across rebuilds; never mix builds within a study.
 
+The first 16 hexadecimal characters of each SHA-256 identify the
+artifacts used here. The wrapper digest covers sorted relative paths
+and file contents as in the [worker check](../../benchmarks/atlas/builds.py).
+The control and proposed release rows refer to estimator sources;
+benchmark drivers and reports are run from this branch.
+
+| Role | Estimator revision | Wheel | Native extension | Wrappers |
+|---|---|---|---|---|
+| Screen control | `19ceb163` | `af3a7ef34f88fc01` | `d7006e62545c846a` | `383fdb1f31a09268` |
+| Previous Rust | `d5d955f8` | `619687a7a6d13e2f` | `00b65293c7e13100` | `8ac07c3169ca50cc` |
+| Proposed release | `7260e4da` | `5aab926bfc150ff8` | `a1e13cf855582bba` | `82375cfbcc335770` |
+| Forest, time, snapshot and Lloyd studies | `e43bf6aa`¹ | `1be7596f76d892b2` | `18589e90e80d437d` | `944094e7ce7714ae` |
+| Component studies | `e43bf6aa` | `c305ed0e2f0a790b` | `7c018d338834b1c0` | `82375cfbcc335770` |
+| Gradient and histogram pilot | `128b7ec4`¹ | `2fb92bb9399017ea` | `e72af67e0ea6242c` | `944094e7ce7714ae` |
+| Sparse Ridge pilot | `0015fda3` | `9ac849a5b22b9d1d` | `4af704f35682af06` | `82375cfbcc335770` |
+
+¹ In the measured wrappers, `_classification_mass` rejected zero total
+weight only for normalized results, and `confusion_matrix` called
+`_mass(w)` without checking for a zero return. The committed wrappers
+reject both cases. The release profile instrumentation is compiled
+only into the library test binary. The original profile binary digest
+starts `718e6d0cadbcdd43`; rebuilding the release produced a different
+test binary. Use the recorded identity when auditing existing timings.
+
 ```sh
 export TMPDIR="$SCRATCH"
 for study in ridge labels trees text; do

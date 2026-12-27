@@ -134,6 +134,44 @@ def compare_screens(rows, frozen):
             print(*key, "CPU excess (ms), previous / current", old[key][1], new[key][1])
 
 
+def gaps(row):
+    """The four requirements use a single reference on a single case."""
+    return tuple(name for name, ok in zip(GOALS, axes(row, "sklearn")) if not ok)
+
+
+def ledger(screens):
+    """List the same case across screens; never pool timings or count it twice."""
+    names = list(screens)
+    print("| Case | " + " | ".join(names) + " |")
+    print("|---|" + "---|" * len(names))
+    common = single = 0
+    for number, group in enumerate(zip(*screens.values(), strict=True), 1):
+        keys = {(r["name"], r["model"], r["tag"], r["sha256"], r["truth_sha256"]) for r in group}
+        require(len(keys) == 1, "unmatched screen cases")
+        missing = [gaps(r) for r in group]
+        common += not any(missing)
+        single += len(missing[0]) == 1 and all(m == missing[0] for m in missing)
+        print("|", f"{number:02d}", report.title(group[0]), "|",
+              " | ".join(", ".join(m) or "all pass" for m in missing), "|")
+    print("\nAll four passed in every screen:", common)
+    print("Same single unmet requirement in every screen:", single)
+    for phase in ("fit", "predict"):
+        sets = [set(report.clock_gaps(rows, "sklearn", phase)) for rows in screens.values()]
+        print(phase, "slower on both clocks in every screen:", len(set.intersection(*sets)))
+    return common, single
+
+
+def replays(before, after):
+    """Both comparisons must use the same rebuilt reference, including its extension."""
+    first, rows, frozen, _, builds = comparison(before, "screen")
+    second, release, _, _, current = comparison(after, "screen")
+    require(builds["baseline"] == current["baseline"], "changed Rust control between replays")
+    require(builds["rust"] != current["rust"] and first["candidate_revision"] != second["candidate_revision"],
+            "expected distinct replay candidates")
+    print("Unmet requirements vs scikit-learn. Fit and prediction compare elapsed time.\n")
+    return ledger({"v9": frozen, "Before": rows, "After": release})
+
+
 def check_screen(host, prior):
     require(host["screen_sha256"] == V9, "wrong reference")
     require(host["baseline_revision"] == PREVIOUS, "expected the post-v9 main branch control")
@@ -600,7 +638,13 @@ if __name__ == "__main__":
                    phases=phases, roots=roots, time=time_controls, costs=binding_costs,
                    hist=lambda path: wheel_comparison(path, "hist"),
                    linear=lambda path: wheel_comparison(path, "linear"))
-    parser.add_argument("study", choices=studies)
+    parser.add_argument("study", choices=(*studies, "replays"))
     parser.add_argument("path", type=Path)
+    parser.add_argument("after", type=Path, nargs="?", help="second complete recording for replays")
     args = parser.parse_args()
-    studies[args.study](args.path)
+    if (args.study == "replays") != bool(args.after):
+        parser.error("only replays takes two recordings, before and after")
+    if args.after:
+        replays(args.path, args.after)
+    else:
+        studies[args.study](args.path)

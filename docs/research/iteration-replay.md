@@ -1,0 +1,105 @@
+# Replaying the 71 BenchAtlas cases
+
+[Frozen v9 comparison](benchatlas-v9/README.md) ·
+[Estimator changes](iteration-parity.md) ·
+[Paired studies](iteration-costs.md) ·
+[Tracking issue](https://github.com/dmoliveira/scikit-learn-in-rust/issues/751)
+
+## How to read a screen
+
+The unit is one dataset, estimator and variant. The 71 cases cover 36
+datasets. Folds, representations and random seeds count separately.
+These observations share data and cannot be treated as 71 independent
+samples of estimator performance.
+
+Each case compares Rust with scikit-learn 1.10.0 on four criteria:
+
+1. Equal or better primary quality in the metric's own direction,
+   rounded to six decimals.
+2. Lower elapsed time for a public fit.
+3. Lower elapsed time for the full test batch.
+4. Lower sampled worker peak RSS, taking the larger phase peak.
+
+Costs use unrounded values. A joint win requires all four on the same
+case. Provisional targets of 95%, 90%, 90%, 95% and 80% respectively
+require 68, 64, 64, 68 and 57 cases. They are research goals.
+
+The order of the three workers is fixed per case by the v9 seed.
+Each fresh worker uses one thread. It samples RSS in a warm-up and
+runs two timed calls per phase. The timing includes public input
+conversion. Imports, shared preprocessing and scoring are outside it.
+Process CPU time provides a second clock. The two interleaved
+Electricity cases have one CPU interval per stream and separate
+elapsed times for predictions and updates. Phase CPU and RSS
+increase counts therefore cover 69 cases. The starting RSS of each
+phase includes retained allocations from earlier work.
+
+One round is enough to catch a changed split or prediction. The host
+experienced heavy load, swap pressure and intermittent pauses reading
+data. Timing differences can reflect contention. Use the six-round
+paired studies to evaluate specific optimizations. The two screens
+below were run separately and cannot be pooled into matched pairs.
+
+## Which source revisions were compared?
+
+Both replays use the same rebuilt Rust control, `19ceb163`. Its
+estimator, Python, binding and build sources match the v9 candidate
+`c0b779a6`. It has the same Python wrapper digest, but a different
+native binary digest. The original v9 baseline `fdfa4413` was an
+earlier implementation. Comparisons across screens use scikit-learn
+as the fixed reference.
+
+The first replay uses the estimators in `d5d955f8`, recorded as
+`34461f27` plus a patch with SHA-256
+`0ad2373220ea1806ce17f7b216966f21fc8c3485c1673b9c30ec334e765aa62a`.
+The second uses `7260e4da`, with the opt-in metrics and owned inputs.
+Both replays use the ordinary array interface. They exclude the
+experimental Lloyd, gradient, histogram and sparse-pair changes.
+See the [build identities](iteration-costs.md#reproduction).
+
+The original recorder and scorer remain available. Relative to the
+frozen v9 runner sources, only the full replay's version selection
+changed. The new recordings carry format version 10. The
+[validator](../../benchmarks/benchatlas_parity_report.py) pins the v9
+file digest and checks the inputs, held-out targets, source metadata,
+settings, worker identities, warnings, model diagnostics, execution
+order, clock readings and RSS. Only the duration of the shared PCA
+transform may vary in the source metadata. The prior v9 candidate
+provides the expected results for the new Rust control. The six dense
+and two sparse independent Ridge checks still apply.
+
+## Reproduction
+
+Follow the [v9 environment and release build instructions](benchatlas-v9/README.md#measure-the-wheels).
+Use three separate installations, all with checked-hash bytecode:
+`CONTROL` for `19ceb163`, `OLD` for `d5d955f8` and `NEW` for
+`7260e4da`. Use the benchmark scripts from this branch. Set `ATLAS`
+to the verified dataset checkout, and `OUT` and `SCRATCH` to fresh
+directories on private research storage.
+
+```sh
+export TMPDIR="$SCRATCH"
+screen() {
+  PYTHONPATH="$1" python -B benchmarks/benchatlas.py "$ATLAS" --suite local \
+    --tol 1e-4 --three-way --baseline "$CONTROL" --check-bytecode --check-ridge \
+    --rounds 1 --repeats 2 --old-revision 19ceb1634f6d590695d2fc98608a6b8229e14ae7 \
+    --new-revision "$2" --verify-screen docs/research/benchatlas-v9/screen.jsonl \
+    --output "$OUT/$3.jsonl"
+  python3 -SB benchmarks/benchatlas_parity_report.py screen "$OUT/$3.jsonl"
+}
+screen "$OLD" d5d955f8f458515eabdf710c1f82b8cc32af4a29 before
+screen "$NEW" 7260e4da8bec958f2b3863d7f3135fd446e73636 after
+python3 -SB benchmarks/benchatlas_parity_report.py replays "$OUT/before.jsonl" "$OUT/after.jsonl"
+```
+
+For a stopped run, use the same installations and a new output file.
+Only a closed prefix with complete, newline-terminated case records
+is eligible. The [recovery script](../../benchmarks/benchatlas_parity_resume.py)
+checks the environment and replays the seed before restarting the
+first unfinished case. For example:
+
+```sh
+PYTHONPATH="$OLD" python -B benchmarks/benchatlas_parity_resume.py \
+  "$ATLAS" screen "$OUT/before.jsonl" --baseline "$CONTROL" \
+  --output "$OUT/before-resumed.jsonl"
+```
