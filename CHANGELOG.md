@@ -7,6 +7,22 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ## Unreleased
 
+- `RegressionStats` keeps tiny squared errors and variances through weighted
+  updates, merges and checkpoints. RMSE and R² can remain meaningful even
+  when MSE rounds to zero (#756).
+- Continuous `TargetEncoder` keeps empirical Bayes smoothing finite for
+  small responses, using only each training complement for its scale (#761).
+- Dense positive-penalty Ridge and `RidgeStats` retain fractional feature and
+  response means through centering, later merges and reloads (#762).
+
+**Checkpoint migration:** Older JSON summaries load directly. For binary
+`RegressionStats` and positional binary `RidgeStats` saved with 0.14.0,
+use the corresponding `deserialize_legacy` adapter on the old field, then
+save in the new format. Keep the writer version with positional records;
+their layout cannot be detected reliably from the bytes. Refit if an old
+summary has already lost precision. At very large offsets the fitted
+intercept and predictions are still limited by `f64` precision.
+
 ## 0.14.0 — 2026-12-21
 
 **Rust migration:** exhaustive matches on `DistanceMetric` need a
