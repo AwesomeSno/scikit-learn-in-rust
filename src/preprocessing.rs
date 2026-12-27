@@ -26,6 +26,8 @@ pub use categorical::{
 };
 mod target;
 pub use target::{TargetEncoder, TargetMap, TargetType};
+mod time_decay;
+pub use time_decay::{GroupTimeDecay, ReadingTime, group_time_decay};
 mod polynomial;
 pub use polynomial::{PolynomialFeatures, PolynomialMap};
 mod function;

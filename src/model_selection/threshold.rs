@@ -1,4 +1,4 @@
-use super::{CandidateResult, Direction, Split, best_candidate, cross_fit};
+use super::{CandidateResult, Direction, Split, best_candidate, cross_fit, weighted_fold_mean};
 use crate::{Labels, Matrix, Result, Vector, check, classes};
 
 /// Binary classification with an inclusive cutoff. Defaults to 0.5 and the
@@ -108,14 +108,30 @@ pub struct TunedThresholdClassifierCV {
     pub splits: Vec<Split>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThresholdAveraging {
+    #[default]
+    EqualFolds,
+    /// Weight each fold's score by the number of validation appearances.
+    ValidationSize,
+}
+
 /// Fold scores in supplied threshold order, and the all-row refit.
 pub struct TunedThresholdResult<F, R> {
+    /// The `mean_score` in each candidate always remains the unweighted mean.
     pub candidates: Vec<CandidateResult>,
+    pub validation_counts: Vec<usize>,
+    pub averaging: ThresholdAveraging,
+    pub selection_scores: Vec<f64>,
     pub best_index: usize,
     pub best_estimator: FittedThresholdClassifier<F, R>,
 }
 
 impl<F, R: Fn(&F, &Matrix) -> Result<Vector>> TunedThresholdResult<F, R> {
+    pub fn best_score(&self) -> f64 {
+        self.selection_scores[self.best_index]
+    }
+
     pub fn best_threshold(&self) -> f64 {
         self.best_estimator.threshold()
     }
@@ -149,6 +165,25 @@ impl TunedThresholdClassifierCV {
     where
         R: Fn(&F, &Matrix) -> Result<Vector>,
     {
+        self.fit_with_averaging(x, y, fit, response, score, ThresholdAveraging::EqualFolds)
+    }
+
+    /// Reuse each fold's responses across all thresholds. Validation-size
+    /// weighting gives pooled accuracy over row appearances: repeated rows
+    /// count each time, omitted rows never count. For nonlinear metrics
+    /// such as F1 this is a weighted mean, which can differ from pooled F1.
+    pub fn fit_with_averaging<F, R>(
+        &self,
+        x: &Matrix,
+        y: &Labels,
+        fit: impl Fn(&Matrix, &Labels) -> Result<F>,
+        response: R,
+        score: impl Fn(&Labels, &Labels) -> Result<f64>,
+        averaging: ThresholdAveraging,
+    ) -> Result<TunedThresholdResult<F, R>>
+    where
+        R: Fn(&F, &Matrix) -> Result<Vector>,
+    {
         let labels = binary_labels(x, y, self.pos_label)?;
         if self.thresholds.is_empty() || self.thresholds.iter().any(|t| !t.is_finite()) {
             return Err("expected a nonempty finite threshold grid");
@@ -167,9 +202,33 @@ impl TunedThresholdClassifierCV {
             }
             Ok(())
         })?;
-        let best_index = best_candidate(&mut candidates, self.direction)?;
+        let mut best_index = best_candidate(&mut candidates, self.direction)?;
+        let validation_counts: Vec<_> = self.splits.iter().map(|s| s.test.len()).collect();
+        let mut selection_scores: Vec<_> = candidates.iter().map(|c| c.mean_score).collect();
+        if averaging == ThresholdAveraging::ValidationSize
+            && !validation_counts.windows(2).all(|w| w[0] == w[1])
+        {
+            best_index = 0;
+            for (i, candidate) in candidates.iter().enumerate() {
+                let value = weighted_fold_mean(&candidate.fold_scores, Some(&validation_counts));
+                if !value.is_finite() {
+                    return Err("size-weighted score must be finite");
+                }
+                selection_scores[i] = value;
+                let best = selection_scores[best_index];
+                if match self.direction {
+                    Direction::Minimize => value < best,
+                    Direction::Maximize => value > best,
+                } {
+                    best_index = i;
+                }
+            }
+        }
         Ok(TunedThresholdResult {
             candidates,
+            averaging,
+            selection_scores,
+            validation_counts,
             best_index,
             best_estimator: FittedThresholdClassifier {
                 estimator: fit(x, y)?,
