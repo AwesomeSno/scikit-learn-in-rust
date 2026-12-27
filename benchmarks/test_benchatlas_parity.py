@@ -8,6 +8,7 @@ from random import Random
 from tempfile import TemporaryDirectory
 import unittest
 
+import benchatlas_movie_batches as batches
 import benchatlas_movie_pairs as movies
 import benchatlas_parity_report as audit
 
@@ -80,6 +81,32 @@ class ParityTests(unittest.TestCase):
                 path = Path(d) / "screen.jsonl"
                 path.write_bytes(data)
                 audit.comparison(path, "screen", partial=True)
+
+    def test_sparse_batches_require_original_outputs_and_builds(self):
+        def check(path):
+            return batches.check(path, DATA / "parity-movie-pairs.jsonl")
+
+        head, *rows = map(json.loads, (DATA / "parity-movie-batches.jsonl").read_bytes().splitlines())
+        self.validate(check, head, rows)
+        self.validate(check, dict(head, pairs_sha256="0" * 64), rows, "protocol")
+        self.validate(check, dict(head, counts={}), rows, "protocol")
+        self.validate(check, head, rows[1:], "missing batch")
+        for field, reason in (("prediction", "output"), ("extension_sha256", "mixed rust")):
+            bad = deepcopy(rows)
+            for row in bad:
+                for trial in row["trials"]:
+                    trial["rust"][field] = "0" * 64
+            self.validate(check, head, bad, reason)
+
+    def test_measured_snapshot_recovery_keeps_complete_original_prefix(self):
+        path = DATA / "parity-prepared.jsonl"
+        lines = path.read_bytes().splitlines(keepends=True)
+        self.assertEqual(audit.sha256(b"".join(lines[:6])).hexdigest(),
+                         "467332010692a21bafe25313b98058137e5008072989cacc91bc7f7fe56fba12")
+        with redirect_stdout(StringIO()):
+            _, build = audit.prepared(path)
+        self.assertEqual(build["extension"],
+                         "18589e90e80d437d4826a87eeebdea048733e9a78cc13747bd8c4370b2542cf6")
 
     def test_snapshot_workflows_include_conversion_and_reject_partial_suites(self):
         host, refs = audit.report.load([audit.FROZEN])

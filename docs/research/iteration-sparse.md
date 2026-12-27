@@ -102,6 +102,30 @@ and .251569 respectively, versus .308123 and .251585 for default
 scikit-learn. The pilot's worker peaks were 66.33 and 69.56 MiB,
 versus 66.61 and 68.39 MiB for previous Rust.
 
+## Longer batches
+
+We repeated the two Rust builds with fresh workers and the same splits.
+The [batch validator](../../benchmarks/benchatlas_movie_batches.py) checks
+the original recording, both native and wrapper digests and the output
+of each timed phase's final model. There were six reversed-order rounds
+with three timed batches per phase.
+
+| Case | Calls per fit / query batch | Fit CPU ratio [range] | Query CPU ratio [range] | Query elapsed ratio [range] | Query CPU wins |
+|---|---:|---:|---:|---:|---:|
+| MovieLens | 1 / 128 | 24.653 [21.144, 30.327] | .977 [.729, 1.044] | .705 [.625, 1.306] | 1/6 |
+| Repeated | 8 / 512 | 10.463 [9.077, 10.969] | .998 [.939, 1.113] | .927 [.471, 2.770] | 3/6 |
+| Eight | 16 / 512 | 1.014 [.960, 1.057] | .995 [.905, 1.157] | .939 [.692, 1.931] | 3/6 |
+
+MovieLens again showed a large improvement in fit CPU. Prediction took
+2.36% more CPU and 42.09% more elapsed time at the paired medians of
+pilot / previous Rust. This misses the 5% regression threshold on CPU,
+but five of six CPU pairs favored the original. The eight-indicator
+fit changed little. The MovieLens worker peaks were 154.09 / 155.76
+MiB (previous / pilot). The [batch runner](parity-movie-batches.jsonl)
+loads additional Python modules, so compare peaks only within the same
+study. The prediction and memory results warrant a quieter replication
+before adopting the solver.
+
 ## Reproduction
 
 The [runner](../../benchmarks/benchatlas_movie_pairs.py) validates
@@ -115,6 +139,11 @@ digest, `82375cfb…`. Set `ATLAS`, `SCRATCH` and `OUT` as in the
 
 ```sh
 python3 -SB benchmarks/benchatlas_movie_pairs.py docs/research/parity-movie-pairs.jsonl
+python3 -SB benchmarks/benchatlas_movie_batches.py \
+  docs/research/parity-movie-pairs.jsonl docs/research/parity-movie-batches.jsonl
 TMPDIR="$SCRATCH" PYTHONPATH="$PAIR" python -B benchmarks/benchatlas_movie_pairs.py \
   "$OUT/movie-pairs.jsonl" --atlas "$ATLAS" --baseline "$NEW"
+TMPDIR="$SCRATCH" python -B benchmarks/benchatlas_movie_batches.py \
+  "$OUT/movie-pairs.jsonl" "$OUT/movie-batches.jsonl" \
+  --atlas "$ATLAS" --baseline "$NEW" --rust "$PAIR"
 ```

@@ -248,6 +248,74 @@ and fitting and prediction for `MultinomialNB`,
 cross-validation and operations that slice rows. The snapshot has no
 automatic invalidation or implicit cache.
 
+### What does a second use buy?
+
+Across nine v9 workloads, preparing the input once for **ten** calls
+used less CPU in 52 of 54 paired rounds. The corresponding elapsed
+time was lower in 44 of 54. All nine outputs matched the v9 digests
+in both modes. These are repeated timings of nine splits. The cases
+cover 1,024,536 query rows in total. The model was fit once in each
+worker, outside both intervals.
+
+Each ratio is ordinary time divided by prepared time, paired by round.
+The prepared mode includes one conversion in **each** one-call or
+ten-call workflow. Ratios above one favor preparation. Brackets give
+the range of six paired ratios.
+
+| Workload · query rows | One, CPU | Ten, CPU [min, max] | Ten, elapsed [min, max] | Ten, CPU wins |
+|---|---:|---:|---:|---:|
+| Fraud logistic · 56,962 | .976 | 1.834 [1.650, 2.047] | 2.228 [1.173, 14.013] | 6/6 |
+| HAR logistic · 2,947 | .855 | 1.344 [.946, 1.671] | 2.839 [.131, 11.822] | 5/6 |
+| Santander logistic · 40,000 | 1.285 | 2.385 [2.005, 2.979] | 5.074 [2.689, 7.798] | 6/6 |
+| IEEE-CIS logistic · 118,109 | 1.079 | 1.941 [1.880, 2.693] | 6.289 [3.824, 13.976] | 6/6 |
+| Newsgroups NB · 7,532 | 1.049 | 1.059 [.941, 1.143] | .755 [.492, 5.909] | 5/6 |
+| IMDb NB · 25,000 | 1.014 | 1.610 [1.349, 1.781] | 1.586 [.789, 2.512] | 6/6 |
+| MovieLens Ridge · 20,000 | .902 | 1.669 [1.606, 1.794] | 1.723 [1.555, 1.976] | 6/6 |
+| Rossmann Ridge · 46,830 | .882 | 1.937 [1.704, 2.069] | 1.178 [.297, 3.622] | 6/6 |
+| Taxi Ridge · 707,156 | 1.005 | 1.755 [1.722, 1.860] | 2.342 [1.015, 8.674] | 6/6 |
+
+For a single Rossmann call, the prepared path used 13.4% more CPU and
+11.0% more elapsed time at the paired medians. It used more CPU in five
+of six rounds, crossing the regression threshold below. Newsgroups
+showed little CPU benefit even at ten calls. Its scoring cost dominates
+[input preparation](iteration-costs.md#sparse-text). The large elapsed
+ranges reflect substantial contention on this host. A user making one
+prediction can continue to pass the original array.
+
+### Memory retained between calls
+
+Conversion and a single query on an already prepared input were timed
+separately. CPU times are milliseconds. The last two columns give
+ordinary / prepared RSS in MiB. Worker peak is the median of the larger
+one- and ten-call peak in each round. The one-call increase is relative
+to the start of that phase.
+
+| Workload | Conversion / retained query CPU | Owned payload MiB | One-call increase | Worker peak |
+|---|---:|---:|---:|---:|
+| Fraud | .9865 / .9905 | 13.038 | 4.64 / 13.73 | 258.48 / 257.73 |
+| HAR | 1.105 / 2.2895 | 12.613 | 7.65 / 14.62 | 190.79 / 214.39 |
+| Santander | 5.125 / 3.0005 | 61.035 | 5.66 / 62.14 | 646.46 / 727.75 |
+| IEEE-CIS | 2.7955 / 2.127 | 31.539 | 6.11 / 37.58 | 446.21 / 478.77 |
+| Newsgroups | 1.3515 / 23.1665 | 9.991 | 6.08 / 6.47 | 186.93 / 172.78 |
+| IMDb | 5.179 / 7.9155 | 50.864 | .26 / .28 | 260.98 / 261.04 |
+| MovieLens | .1265 / .129 | .762 | .52 / .29 | 139.06 / 138.62 |
+| Rossmann | .7725 / .515 | 6.074 | 8.88 / 8.95 | 334.26 / 342.98 |
+| Taxi | 4.1785 / 4.603 | 37.766 | 27.53 / 27.19 | 379.66 / 407.17 |
+
+The largest CPU ratio, on Santander, came with an 81.29 MiB higher
+worker peak. A user who keeps the original array also retains a
+61.035 MiB snapshot. Payload size follows from the array dimensions;
+allocator reuse and sampling affect RSS. A small sampled increase can
+coexist with a large live allocation, as on IMDb.
+
+The [recording](parity-prepared.jsonl) uses the same measured build
+(`18589e90…`) as the [Digits study](iteration-costs.md#reproduction).
+The run stopped after the first five complete cases. The restart
+preserved those bytes, verified the build and random order and repeated
+IMDb from the start. No partial rounds entered the table. The measured
+wheel includes the experimental Lloyd change; none of these workloads
+uses K-means. Keep this study separate from the public-array screen.
+
 ## Reproducing the diagnostics
 
 Validate the archived controls with the standard library:
@@ -260,6 +328,7 @@ python3 -SB benchmarks/benchatlas_parity_report.py roots docs/research/parity-ro
 python3 -SB benchmarks/benchatlas_parity_report.py time docs/research/parity-time-controls.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py phases docs/research/parity-hist-phases.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py phases docs/research/parity-logistic-phases.jsonl
+python3 -SB benchmarks/benchatlas_parity_report.py prepared docs/research/parity-prepared.jsonl
 ```
 
 Use the [v9 dependencies](benchatlas-v9/README.md#measure-the-wheels).
