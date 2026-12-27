@@ -163,7 +163,7 @@ on reuse, see the [paired workflows including conversion](iteration-parity.md#wh
 [Synthetic measurements](parity-synthetic-queries.jsonl) ·
 [Sparse boundary tests](../../tests/test_prepared_input.py)
 
-## Repeated queries on the real matrices
+## Three engines on the real matrices
 
 For [#700](https://github.com/dmoliveira/scikit-learn-in-rust/issues/700)
 we compared `d5d955f8` with the proposed `7260e4da`. Both use the
@@ -171,6 +171,70 @@ original Ridge solver. We passed the same SciPy CSR matrices to both
 wheels. No snapshot was supplied to the public `predict` calls. The
 [input checks](../../benchmarks/benchatlas_sparse_queries.py) match the
 v7 and v9 sources, hashes, dimensions and solver settings.
+
+The [three-engine run](parity-sparse-queries.jsonl) reproduced all six
+v7 and v9 Rust and scikit-learn prediction hashes. The two Rust wheels
+agreed exactly. **Taxi and Rossmann predictions used more CPU than
+scikit-learn in all six rounds.** The fit comparisons depend strongly
+on the solver settings. Only MovieLens uses scikit-learn defaults.
+
+Each engine ran in a fresh process on one thread. We reversed the order
+of each shuffled round for the next round. Times are in milliseconds:
+the median of six round medians, with three calls per phase after a
+separate warm-up. Peak is the median of each worker's larger fit or
+prediction peak. Increases subtract each phase's own starting RSS.
+Memory is sampled during warm-up and can miss short-lived allocations.
+
+| Data · training / query rows | Engine | Fit CPU / elapsed | Prediction CPU / elapsed | Peak MiB | Fit / query increase MiB |
+|---|---|---:|---:|---:|---:|
+| MovieLens · 80,000 / 20,000 | Previous | 180.593 / 470.916 | .254 / .253 | 78.75 | 7.20 / .12 |
+| | Proposed | 180.989 / 451.290 | .278 / .298 | 78.66 | 7.67 / .23 |
+| | scikit-learn | 53.535 / 186.174 | .216 / .246 | 129.38 | 6.61 / .03 |
+| Rossmann · 804,056 / 46,830 | Previous | 94.578 / 265.320 | 1.249 / 1.613 | 291.96 | 143.98 / 8.76 |
+| | Proposed | 112.962 / 675.771 | 1.716 / 4.235 | 288.22 | 155.09 / 8.80 |
+| | scikit-learn | 1,313.383 / 3,118.493 | .802 / 1.522 | 306.69 | 160.48 / 4.05 |
+| Taxi · 2,255,891 / 707,156 | Previous | 43.734 / 101.123 | 8.803 / 12.424 | 339.80 | 138.87 / 10.98 |
+| | Proposed | 43.203 / 121.904 | 8.932 / 24.515 | 311.93 | 239.53 / 15.45 |
+| | scikit-learn | 34,647.557 / 115,334.321 | 3.167 / 6.629 | 394.68 | 220.09 / 30.06 |
+
+All three engines scored **.953641 RMSE** on MovieLens, **.187606
+RMSPE** on Rossmann and **7.808419 MAE** on Taxi at six decimals.
+The independent [sparse solve](../../benchmarks/atlas/ridge.py) gave
+maximum absolute prediction errors of `1.99e-13` for both Rust wheels
+and `2.00e-8` for scikit-learn on Rossmann, and `5.25e-10` and
+`3.75e-8` respectively on Taxi. The MovieLens independent check is in
+the [four-engine study](#four-matched-fits).
+
+For Rossmann, scikit-learn used LSQR with `tol=1e-10`. For Taxi it used
+`sparse_cg` with `tol=1e-12` and `max_iter=2000`. Against that Taxi
+control, the median within-round fit speedup was 820.41× on CPU and
+1,030.85× on elapsed time. The prediction alone cost 2.74× as much CPU
+and 3.27× as much elapsed time. Projecting one fit and 100 full batches
+from the same round medians reduces the speedups to 38.13× and 54.33×.
+These results cannot establish the speedup against a default Taxi fit.
+
+The table below gives **proposed / previous** time, median [range]
+of the six within-round ratios. A value above one means a slower call.
+The last column counts rounds where the proposed wheel took longer.
+
+| Case | Phase | CPU | Elapsed | Slower, CPU / elapsed |
+|---|---|---:|---:|---:|
+| MovieLens | Fit | .972 [.763, 1.074] | .929 [.589, 1.653] | 2 / 2 |
+| | Prediction | 1.008 [.751, 1.369] | 1.045 [.508, 2.170] | 3 / 3 |
+| Rossmann | Fit | 1.144 [.992, 1.816] | 2.550 [1.379, 7.094] | 5 / 6 |
+| | Prediction | 1.387 [.996, 1.623] | 2.961 [.477, 7.746] | 5 / 4 |
+| Taxi | Fit | 1.001 [.936, 1.071] | .994 [.388, 2.658] | 3 / 3 |
+| | Prediction | 1.017 [.449, 1.053] | 1.135 [.136, 3.066] | 4 / 3 |
+
+Both Rossmann phases crossed the regression threshold: median cost
+rose by more than 5% on both clocks, with at least five of six rounds
+slower on either clock. Isolated Rossmann query conversion took .682
+and .811 ms of CPU (previous and proposed). On Taxi it took 4.114 and
+3.924 ms, more than scikit-learn's entire 3.167 ms prediction. We
+repeated the Rust comparison with longer prediction batches to see
+which differences persisted.
+
+## Repeated queries on the real matrices
 
 The [longer batches](parity-sparse-batches.jsonl) used two wheels,
 six fresh-worker rounds, reversed engine order in each pair, and three
@@ -210,7 +274,8 @@ Compare memory within each experiment.
 | Rossmann | −7.34% / +5.60% | −4.22% / +22.82% | 2 / 3 | 363.67 / 350.16 |
 | Taxi | −1.92% / +62.01% | +1.62% / −11.69% | 4 / 3 | 326.04 / 340.84 |
 
-No phase met the regression rule in these longer batches. Elapsed
+Neither Rossmann slowdown repeated under the same rule. No other
+phase crossed the threshold in the longer batches. Elapsed
 time was especially variable: the six proposed / previous Rossmann
 prediction ratios ran from .164 to 4.412. The CPU ratios ranged from
 .697 to 1.081. The wide spread limits what we can conclude about
@@ -236,12 +301,21 @@ The last two used the same wrapper digest, `82375cfb…`. Set `ATLAS`,
 python3 -SB benchmarks/benchatlas_movie_pairs.py docs/research/parity-movie-pairs.jsonl
 python3 -SB benchmarks/benchatlas_movie_batches.py \
   docs/research/parity-movie-pairs.jsonl docs/research/parity-movie-batches.jsonl
-python3 -SB benchmarks/benchatlas_sparse_queries.py docs/research/parity-synthetic-queries.jsonl
-python3 -SB benchmarks/benchatlas_sparse_batches.py docs/research/parity-sparse-batches.jsonl
+python3 -SB benchmarks/benchatlas_sparse_queries.py docs/research/parity-synthetic-queries.jsonl \
+  --public docs/research/parity-sparse-queries.jsonl
+python3 -SB benchmarks/benchatlas_sparse_batches.py docs/research/parity-sparse-batches.jsonl \
+  --public docs/research/parity-sparse-queries.jsonl
+TMPDIR="$SCRATCH" PYTHONPATH="$NEW" python -B benchmarks/benchatlas.py "$ATLAS" \
+  --datasets movies rossmann taxi --tol 1e-4 --profile-csr --check-ridge --check-bytecode \
+  --rounds 6 --repeats 3 --three-way --baseline "$OLD" \
+  --old-revision d5d955f8f458515eabdf710c1f82b8cc32af4a29 \
+  --new-revision 7260e4da8bec958f2b3863d7f3135fd446e73636 \
+  --verify-screen docs/research/benchatlas-v7/screen.jsonl --output "$OUT/sparse-queries.jsonl"
 TMPDIR="$SCRATCH" PYTHONPATH="$NEW" python -B benchmarks/benchatlas_sparse_queries.py \
-  "$OUT/synthetic-queries.jsonl" --record
+  "$OUT/synthetic-queries.jsonl" --record --public "$OUT/sparse-queries.jsonl"
 TMPDIR="$SCRATCH" python -B benchmarks/benchatlas_sparse_batches.py \
-  "$OUT/sparse-batches.jsonl" --atlas "$ATLAS" --baseline "$OLD" --rust "$NEW"
+  "$OUT/sparse-batches.jsonl" --atlas "$ATLAS" --baseline "$OLD" --rust "$NEW" \
+  --public "$OUT/sparse-queries.jsonl"
 TMPDIR="$SCRATCH" PYTHONPATH="$PAIR" python -B benchmarks/benchatlas_movie_pairs.py \
   "$OUT/movie-pairs.jsonl" --atlas "$ATLAS" --baseline "$NEW"
 TMPDIR="$SCRATCH" python -B benchmarks/benchatlas_movie_batches.py \

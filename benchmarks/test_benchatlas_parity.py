@@ -413,6 +413,45 @@ class ParityTests(unittest.TestCase):
         rows[0]["samples"][-1]["phases"].pop("native")
         self.validate(queries.check, head, rows, "query batch")
 
+    def test_public_sparse_calls_keep_v7_precision_and_match_the_longer_batches(self):
+        path = DATA / "parity-sparse-queries.jsonl"
+        head, *rows = audit.records(path.read_bytes())
+        check = queries.check_public
+        builds = self.validate(check, head, rows)
+        with redirect_stdout(StringIO()):
+            self.assertEqual(builds, sparse_batches.check(DATA / "parity-sparse-batches.jsonl"))
+            self.assertEqual(builds["rust"], queries.check(DATA / "parity-synthetic-queries.jsonl")["rust"])
+        self.assertEqual(head["baseline_revision"], "d5d955f8f458515eabdf710c1f82b8cc32af4a29")
+        self.assertEqual(head["candidate_revision"], "7260e4da8bec958f2b3863d7f3135fd446e73636")
+        _, original = audit.recording(DATA / "benchatlas-v7/screen.jsonl")
+        frozen = {r["name"]: r for r in original if r["model"] == "ridge"}
+        for r in rows:
+            for engine in ("rust", "sklearn"):
+                self.assertTrue(audit.same(r["quality"][engine], frozen[r["name"]]["quality"][engine]))
+        self.assertEqual([(r["name"], p) for r in rows for p in ("fit", "predict")
+                          if audit.paired(r["trials"], p, "rust", "baseline")[-1]],
+                         [("rossmann", "fit"), ("rossmann", "predict")])
+        self.validate(check, head, rows[:-1], "incomplete CSR")
+        for field, value in (("profile_csr", False), ("threads", True), ("check_bytecode", False),
+                             ("screen_sha256", audit.V9), ("candidate_revision", head["baseline_revision"])):
+            self.validate(check, dict(head, **{field: value}), rows, "CSR protocol")
+        for edit, reason in (
+                (lambda r: r["sklearn_options"].update(tol=1e-4), "changed sklearn_options"),
+                (lambda r: r.update(truth_sha256="a" * 64), "changed truth"),
+                (lambda r: r["quality"]["rust"].update(sha256="0" * 64), "changed CSR predictions"),
+                (lambda r: r["ridge_errors"].update(rust=0.), "identical Ridge"),
+                (lambda r: r["trials"].pop(), "missing rounds"),
+                (lambda r: r["trials"].insert(0, r["trials"].pop(1)), "seeded engine order"),
+                (lambda r: r["trials"][2]["rust"].update(extension_sha256="c" * 64), "mixed rust"),
+                (lambda r: r["trials"][5]["baseline"].pop("csr_conversion"), "missing CSR"),
+                (lambda r: r["trials"][4]["rust"]["csr_conversion"].pop("query"), "conversion phases"),
+                (lambda r: r["trials"][1]["rust"]["csr_conversion"]["query"].update(cpu_median_ms=0.),
+                 "CPU timing"),
+                (lambda r: r["trials"][1]["baseline"]["predict"].update(extra_mib=99.), "RSS")):
+            bad = deepcopy(rows)
+            edit(bad[-1])
+            self.validate(check, head, bad, reason)
+
     def test_sparse_query_batches_match_the_previous_and_proposed_wheels(self):
         path = DATA / "parity-sparse-batches.jsonl"
         head, *rows = audit.records(path.read_bytes())

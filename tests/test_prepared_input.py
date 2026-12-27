@@ -76,6 +76,27 @@ def test_sparse_ridge_prediction_preserves_rows_and_rejects_bad_indices(dtype):
                 call(bad)
 
 
+def test_sparse_ridge_sums_in_column_order_before_adding_the_intercept():
+    x = np.vstack([np.eye(3), -np.eye(3)])
+    model = rust.Ridge(alpha=2.).fit(x, [9.] * 3 + [5.] * 3)
+    assert_array_equal(model.coef_, np.ones(3))
+    assert model.intercept_ == 7.
+    # Column order determines whether the unit survives cancellation.
+    # Adding the intercept first would lose it in both nonempty rows.
+    large = 2.**56
+    q = sparse.csr_matrix([[large, 1., -large], [large, -large, 1.], [0., 0., 0.]])
+    for buf in (q.indices, q.indptr, q.data):
+        buf.flags.writeable = False
+    expected = q @ model.coef_ + model.intercept_
+    assert_array_equal(expected, [7., 8., 7.])
+    assert_array_equal(model.predict(q), expected)
+    owned = rust.prepare_input(q)
+    del q
+    with ThreadPoolExecutor(2) as pool:
+        for result in pool.map(model.predict, [owned] * 4):
+            assert_array_equal(result, expected)
+
+
 @pytest.mark.parametrize("cls", [rust.MultinomialNB, rust.BernoulliNB, rust.ComplementNB])
 @pytest.mark.parametrize("n_classes", [2, 20])
 def test_sparse_reuse_for_incremental_counts_with_empty_rows(cls, n_classes):
