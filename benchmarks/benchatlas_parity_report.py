@@ -184,12 +184,12 @@ def phase_costs(row, phase, batches):
     return [(ticks(clock, "sklearn"), ticks(clock, "rust")) for clock in (report.cpu_time, report.timing)]
 
 
-def fast_cases(rows, phase, factor, *, batches=0):
+def fast_cases(rows, phase, factor, *, batches=0, unrounded=False):
     """Count a fast phase or a projected fit plus a fixed number of predictions."""
     require(phase in ("fit", "predict") and (not batches or phase == "fit" and batches > 0),
             "expected one phase or a fit followed by predictions")
     return {(r["name"], r["model"], r["tag"]) for r in rows
-             if r["model"] != "online" and axes(r, "sklearn")[0]
+             if r["model"] != "online" and quality_counts([r], None if unrounded else 6)[2] == 0
              and all(old >= factor * new for old, new in phase_costs(r, phase, batches))}
 
 
@@ -212,6 +212,7 @@ def joint_on_both_clocks(rows, *, unrounded=False):
 def ledger(screens):
     """List the same case across screens; never pool timings or count it twice."""
     names = list(screens)
+    print("## Requirements missed by case\n")
     print("| Case | " + " | ".join(names) + " |")
     print("|---|" + "---|" * len(names))
     common = single = 0
@@ -225,7 +226,8 @@ def ledger(screens):
               " | ".join(", ".join(m) or "all pass" for m in missing), "|")
     print("\nAll four passed in every screen:", common)
     print("\nSame single unmet requirement in every screen:", single)
-    print("\n| vs scikit-learn | " + " | ".join(names) + " | In all |")
+    print("\n## Counts by criterion\n")
+    print("| vs scikit-learn | " + " | ".join(names) + " | In all |")
     print("|---|" + "---:|" * (len(names) + 1))
 
     def counts(label, groups):
@@ -382,6 +384,26 @@ def quality_counts(rows, digits):
     return sum(d < 0 for d in deltas), deltas.count(0), sum(d > 0 for d in deltas)
 
 
+def quality_gaps(screens):
+    print("\n## Persistent quality gaps\n")
+    print("Cases below scikit-learn at six decimals in every screen. Shortfalls use the "
+          "unrounded scores in each metric's own units. Identical Rust scores appear once; "
+          "otherwise values follow screen order: " + " / ".join(screens) + ".\n")
+    print("| Case | Metric | scikit-learn | Rust | Shortfall |")
+    print("|---|---|---:|---:|---:|")
+    for i, group in enumerate(zip(*screens.values(), strict=True), 1):
+        if not all("quality" in gaps(row) for row in group):
+            continue
+        ref = group[0]
+        target = ref["quality"]["sklearn"]["score"]
+        scores = [r["quality"]["rust"]["score"] for r in group]
+        if len(set(scores)) == 1:
+            scores = scores[:1]
+        values = " / ".join(f"{v:.9f}" for v in scores)
+        losses = " / ".join(f"{abs(v - target):.6g}" for v in scores)
+        print(f"| {i:02d} {report.title(ref)} | {report.metric(ref)} | {target:.9f} | {values} | {losses} |")
+
+
 def repeated_speedups(screens):
     """Show which individual workloads cleared the threshold every time."""
     print("\n## Cases reaching 10× in every screen\n")
@@ -400,6 +422,28 @@ def repeated_speedups(screens):
                 ratios = [" / ".join(f"{a / b:.2f}" for a, b in phase_costs(r, phase, batches)) for r in group]
                 raw = "No" if quality_counts(group, None)[2] else "Yes"
                 print(f"| {label} | {i:02d} {report.title(row)} | " + " | ".join(ratios) + f" | {raw} |")
+
+
+def matched_speedups(screens):
+    """Sensitivity to the two high-precision scikit-learn solver settings."""
+    def selections(rows):
+        return [r for r in rows if r["model"] != "online" and same(r["options"], r["sklearn_options"])]
+
+    matched = [selections(rows) for rows in screens.values()]
+    print("\n## Speedups with matching explicit options\n")
+    print(f"Restrict the batch cases to the {len(matched[0])} with the same recorded options for both engines. "
+          "This excludes the high-precision Rossmann and Taxi fits and their predictions. "
+          "Internal algorithms and library defaults can still differ. Entries count cases that "
+          "reached the threshold on both clocks with **six-decimal / unrounded** quality retained.\n")
+    print("| Phase | Factor | " + " | ".join(screens) + " | In all |")
+    print("|---|---:|" + "---:|" * (len(screens) + 1))
+    for phase in ("fit", "predict"):
+        for factor in (10, 100):
+            rounded = [fast_cases(rows, phase, factor) for rows in matched]
+            raw = [fast_cases(rows, phase, factor, unrounded=True) for rows in matched]
+            cells = [f"{len(a)} / {len(b)}" for a, b in zip(rounded, raw, strict=True)]
+            cells.append(f"{len(set.intersection(*rounded))} / {len(set.intersection(*raw))}")
+            print(f"| {phase} | {factor}× | " + " | ".join(cells) + " |")
 
 
 def repeated_costs(screens):
@@ -421,6 +465,37 @@ def repeated_costs(screens):
             print(f"| {phase} | {number:02d} {report.title(rows[0][number - 1])} | {values} |")
 
 
+def repeated_memory(screens):
+    """Distinguish recurring worker peaks from increases above each phase's starting RSS."""
+    cases = list(zip(*screens.values(), strict=True))
+
+    def delta(row, phase):
+        def usage(engine):
+            if phase is None:
+                return report.peak(row, engine)
+            return report.typical_rss(row, engine, phase, "extra_mib")
+
+        return usage("rust") - usage("sklearn")
+
+    print("\n## Persistent memory gaps\n")
+    print("Cases with higher sampled worker peak RSS in every screen. Values are Rust minus "
+          "scikit-learn in MiB: **worker peak / fit increase / prediction increase**. "
+          "Each phase has its own starting RSS. Positive differences mean Rust used more.\n")
+    print("| Case | " + " | ".join(screens) + " |")
+    print("|---|" + "---:|" * len(screens))
+    for i, group in enumerate(cases, 1):
+        if all(delta(row, None) > 0 for row in group):
+            phases = (None,) if group[0]["model"] == "online" else (None, "fit", "predict")
+            cells = [" / ".join(f"{delta(row, phase):+.2f}" for phase in phases) for row in group]
+            print(f"| {i:02d} {report.title(group[0])} | " + " | ".join(cells) + " |")
+    print("\nNumber of batch cases with a lower worker peak and a larger "
+          "increase in the named phase in every screen:\n")
+    for phase in ("fit", "predict"):
+        count = sum(group[0]["model"] != "online" and all(delta(r, None) < 0 < delta(r, phase) for r in group)
+                    for group in cases)
+        print(f"- {phase}: {count}")
+
+
 def replays(before, after):
     """Both comparisons must use the same rebuilt reference, including its extension."""
     first, rows, frozen, _, builds = comparison(before, "screen")
@@ -429,7 +504,11 @@ def replays(before, after):
     require(builds["rust"] != current["rust"] and first["candidate_revision"] != second["candidate_revision"],
             "expected distinct replay candidates")
     print("# BenchAtlas: results by case\n")
-    print("[Protocol and limitations](iteration-replay.md) · [Frozen reference](benchatlas-v9/screen.jsonl)\n")
+    print("[Protocol and limitations](iteration-replay.md) · [Counts](#counts-by-criterion) · "
+          "[Joint wins](#changes-in-joint-wins) · [Timing conditions](#timing-conditions) · "
+          "[Matched options](#speedups-with-matching-explicit-options)\n")
+    print("Archived recordings: [v9](benchatlas-v9/screen.jsonl) · "
+          "[Previous](parity-replay-previous.jsonl) · [Proposed](parity-replay-proposed.jsonl)\n")
     print("Each cell lists unmet requirements against scikit-learn. Quality uses the primary metric "
           "rounded to six decimals. Fit and prediction use elapsed time. Peak is sampled worker RSS. "
           "Each screen has one round; the three screens had different timing conditions.\n")
@@ -447,6 +526,7 @@ def replays(before, after):
     for name, cases in screens.items():
         counts = [" / ".join(map(str, quality_counts(cases, digits))) for digits in (6, 8, None)]
         print(f"| {name} | " + " | ".join(counts) + " |")
+    quality_gaps(screens)
     print()
     print("## Timing conditions\n")
     print("Fixed set of scikit-learn fits that used at least 50 ms of CPU in v9.\n")
@@ -459,8 +539,10 @@ def replays(before, after):
     transitions(screens)
     control_changes(rows, release)
     stream_costs(screens)
+    matched_speedups(screens)
     repeated_speedups(screens)
     repeated_costs(screens)
+    repeated_memory(screens)
     return result
 
 

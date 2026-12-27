@@ -1,9 +1,101 @@
 # Replaying the 71 BenchAtlas cases
 
 [Frozen v9 comparison](benchatlas-v9/README.md) ·
+[Results by case](parity-replay.md) ·
 [Estimator changes](iteration-parity.md) ·
 [Paired studies](iteration-costs.md) ·
 [Tracking issue](https://github.com/dmoliveira/scikit-learn-in-rust/issues/751)
+
+## What repeated?
+
+**17 of 71 cases** matched or beat scikit-learn's primary score, fit
+faster, predicted faster and used less peak memory in all three
+screens. The [proposed build](parity-replay-proposed.jsonl) passed all
+four on 22 cases in its own run. It fell short of every provisional
+target. Timing varied substantially even for the unchanged control.
+
+| Criterion vs scikit-learn | v9 | Previous | Proposed | Same cases in all three | Target per screen |
+|---|---:|---:|---:|---:|---:|
+| Equal or better primary score | 58 | 58 | 58 | 58 | 68 |
+| Lower fit elapsed time | 47 | 42 | 41 | 30 | 64 |
+| Lower prediction elapsed time | 51 | 45 | 45 | 36 | 64 |
+| Lower worker peak RSS | 64 | 65 | 63 | 62 | 68 |
+| All four on one case | 31 | 28 | 22 | 17 | 57 |
+
+The 17 recurring wins covered [nine datasets](parity-replay.md#coverage-by-dataset).
+All recorded cases passed each time on four of them: Amazon, Breast
+Cancer, Electricity and MolHIV. The two Electricity streams share CPU
+time between updates and predictions. Of the remaining 15 recurring
+wins, all used less CPU in both phases across all three screens, and
+12 also retained primary quality before rounding.
+
+Both replays used ordinary arrays. The previous and proposed Rust
+implementations reproduced the v9 candidate's prediction hashes and
+quality records on all 71 cases. The [13 primary score gaps](parity-replay.md#persistent-quality-gaps)
+stayed the same: five for logistic regression, five for Extra Trees
+and three for Isolation Forest. Two of those three were different
+AnnThyroid splits and the third was on Shuttle. The screen kept the
+original TF-IDF recipe for SciFact.
+
+### How stable were the timings?
+
+Compared with v9, the proposed build [gained three joint wins and
+lost twelve](parity-replay.md#changes-in-joint-wins). Compared with
+the previous build it gained three and lost nine. Every transition
+involved elapsed time. Even the [unchanged Rust control](parity-replay.md#repeating-the-unchanged-rust-control)
+switched rank against scikit-learn on 11 fits and 12 predictions
+between replays. It gained three joint wins and lost three. A single
+round cannot isolate the effect of a code change.
+
+Of the 69 batch cases, the proposed Rust build used less process CPU
+on 51 fits and 53 predictions. [Eleven fits and eleven predictions](parity-replay.md#persistently-slower-phases)
+were slower on both clocks in all three screens. The largest recurring
+fit gaps by CPU in the proposed run were HAR and Fraud histogram
+boosting and IEEE-CIS logistic regression. For prediction they were
+Taxi Ridge, Santander logistic regression and MNIST pixel K-means.
+
+Five fits and two predictions [reached 10× in every screen](parity-replay.md#speedups-with-matching-explicit-options)
+on both clocks while retaining six-decimal quality. Removing the two
+high-precision Ridge comparisons left three fits (Isolation Forest on
+AnnThyroid split 44 and Shuttle splits 43 and 44) and two predictions
+(Breast Cancer Extra Trees and Energy Ridge fold 1). All five also
+retained unrounded quality. No phase with matching explicit options
+reached 100× in every screen. The [default Taxi study](iteration-sparse.md#default-ridge-solvers)
+tests this threshold separately.
+
+### Numerical checks
+
+Across the five Energy folds and M5, the largest absolute Rust
+prediction difference from augmented least squares was `3.02e-10`.
+On Rossmann and Taxi the largest difference from the independent
+sparse solve was `5.25e-10` to three significant figures. The two Rust
+builds in each replay agreed exactly on all eight solves.
+
+RidgeClassifier predictions matched on all **70,603 queries**.
+We checked the decision values separately. Across the eight
+[multiclass cases](iteration-costs.md#ridge-classification), there were
+2,244,120 values per engine: ten per CIFAR and Fashion-MNIST query,
+50 per ESC query and 40 per Arxiv query. The maximum difference
+from the rebuilt Rust control was zero in both replays.
+
+### Memory
+
+Five logistic regression cases and the IMDb MultinomialNB case had a
+[higher worker peak in every screen](parity-replay.md#persistent-memory-gaps).
+For Santander, Rust's worker peak exceeded scikit-learn's by
+187.94 / 186.78 / 187.56 MiB in v9, previous and proposed. In the
+proposed run the increase during training was 252.59 MiB in Rust and
+10.78 MiB in scikit-learn. A dense float64 copy of the 160,000 × 200
+matrix takes 244.14 MiB. Across all three screens, 31 batch cases had
+a lower worker peak yet added more RSS during fit, and 50 showed that
+pattern during prediction.
+
+CoverType shows why we keep both measurements. The proposed Rust
+worker peaked 130.36 MiB higher even though the increase from its
+own starting RSS during training was 20.56 MiB smaller. Sampling
+can miss short-lived peaks. The [training-copy pilots](logistic-snapshot.md)
+and [fresh-process experiments](iteration-costs.md#fresh-workers-at-three-sizes)
+examine allocation costs separately.
 
 ## How to read a screen
 
@@ -65,7 +157,9 @@ To gauge the size of the delays, we fixed a group of 23 scikit-learn
 fits that took at least 50 ms of CPU in v9. We keep that group in both
 replays, even when a later CPU time falls below the cutoff. The ratio
 of elapsed to process CPU time had a median of 1.014 in v9, with a
-range of 1.005–1.117. A larger ratio means that more time passed
+range of 1.005–1.117. The medians were 2.754 and 2.629 in the previous
+and proposed runs. The ratio exceeded two on 0, 17 and 14 of those 23
+fits respectively. A larger ratio means that more time passed
 while the worker was off CPU. It cannot identify a cause. We use
 the recorded times without correcting them by this ratio.
 
@@ -92,8 +186,15 @@ The sparse controls retain the historical tolerances: scikit-learn
 uses LSQR at `1e-10` for Rossmann and `sparse_cg` at `1e-12` with up
 to 2,000 iterations for Taxi. These high-precision comparisons were
 designed to check solution accuracy. They cannot establish speedups
-against default solver settings. The [MovieLens experiment](iteration-sparse.md)
-includes both default and tighter scikit-learn settings.
+against default solver settings. These are the only two cases with
+different explicit estimator options between engines. We therefore
+repeat the phase counts on the other 67 batch cases, with and without
+rounding the primary score. Matching options still allow differences
+in internal algorithms and library defaults. A [separate paired study](iteration-sparse.md#default-ridge-solvers)
+uses scikit-learn defaults on MovieLens, Rossmann and Taxi. The
+default Taxi fit cleared 100× on both median clocks. Projecting one
+fit plus 100 full predictions reduced that advantage to 7.17× CPU
+and 8.70× elapsed.
 
 ## Which source revisions were compared?
 
@@ -139,7 +240,40 @@ header and first 52 rows, including their line endings, is
 The [offline tests](../../benchmarks/test_benchatlas_parity.py)
 check the prefix and the next 19 engine orders.
 
+## Which changes did the paired trials support?
+
+For a promotion decision, we used six rounds and three timed calls
+per phase. Each shuffled order was reversed in the following round.
+We flagged a regression when `100 × (new / old − 1)` had a median
+above 5% on both clocks and at least five of the six pairs were
+slower on either clock. We calculated changes within rounds. Taking
+the reciprocal of a median speedup can give a different result.
+
+| Change | Decision and evidence |
+|---|---|
+| [Owned inputs](iteration-parity.md#retesting-short-queries-on-the-proposed-release) | Keep reuse explicit. Preparing for just one Rossmann prediction cost 8.38% more CPU in longer batches. Preparing once for ten predictions saved CPU in all six MovieLens and Rossmann pairs. |
+| [Ordinary CSR inputs](iteration-sparse.md#repeated-queries-on-the-real-matrices) | Keep the existing conversion. The initial Rossmann fit and prediction slowdowns did not repeat in longer batches. |
+| [Two-indicator Ridge](iteration-sparse.md#longer-batches) | Keep the pilot separate. MovieLens fit CPU improved 24.65× over prior Rust, but prediction took 2.36% more CPU and 42.09% more elapsed time. |
+| [Short-row Lloyd products](iteration-costs.md#longer-digits-calls) | Keep the previous implementation. Predictions regressed on Digits seeds 43 and 44 in longer batches. |
+| [Serial gradient reuse](iteration-costs.md#short-logistic-fits-on-veterans) | Keep the previous implementation. Veterans fold 4 predictions regressed. The four risk datasets retained their ranking gaps. |
+| [Histogram derivative gathers](iteration-costs.md#histogram-boosting-gathering-derivatives-once) | Keep the previous implementation. Fraud crossed the fit regression threshold even though it could not use the new loop. |
+
+These experiments inform specific decisions. They do not assign
+causes to changes in the single-round screens.
+
 ## Reproduction
+
+Check the archived recordings and rebuild the [case ledger](parity-replay.md)
+using only the standard library. The last command checks the report
+against the committed Markdown and tests rejection of changed builds,
+settings, clock readings and partial runs.
+
+```sh
+python3 -SB benchmarks/benchatlas_parity_report.py screen docs/research/parity-replay-proposed.jsonl
+python3 -SB benchmarks/benchatlas_parity_report.py replays \
+  docs/research/parity-replay-previous.jsonl docs/research/parity-replay-proposed.jsonl
+python3 -SB -m unittest discover -s benchmarks -p 'test_benchatlas*.py'
+```
 
 Follow the [v9 environment and release build instructions](benchatlas-v9/README.md#measure-the-wheels).
 Use three separate installations, all with checked-hash bytecode:

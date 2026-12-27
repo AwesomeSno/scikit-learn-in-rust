@@ -278,6 +278,54 @@ class ParityTests(unittest.TestCase):
         rows[pca]["source"]["shared_pca_ms"] = True
         self.validate(partial, h, rows[:pca + 1], "PCA timing")
 
+    def test_replay_ledger_matches_both_recordings_and_the_paired_wheels(self):
+        before, after = (DATA / f"parity-replay-{name}.jsonl" for name in ("previous", "proposed"))
+        old, first, _, _, prior = audit.comparison(before, "screen")
+        new, second, frozen, _, current = audit.comparison(after, "screen")
+        sparse = DATA / "parity-sparse-queries.jsonl"
+        output = StringIO()
+        with redirect_stdout(StringIO()):
+            paired = queries.check_public(sparse)
+        self.assertEqual(prior["baseline"], current["baseline"])
+        self.assertEqual((prior["rust"], current["rust"]), (paired["baseline"], paired["rust"]))
+        self.assertEqual(new["candidate_revision"], audit.recording(sparse)[0]["candidate_revision"])
+        self.assertNotEqual(old["candidate_revision"], new["candidate_revision"])
+        for cases in (first, second):
+            self.assertEqual(len({r["name"] for r in cases}), 36)
+            self.assertEqual(sum(bool(r["margin_gap"]) for r in cases), 8)
+            self.assertEqual(sum(r["shape"][2] for r in cases if r["margin_gap"]), 70603)
+            self.assertEqual(sum(bool(r["ridge_errors"]) for r in cases), 8)
+            for row, ref in zip(cases, frozen, strict=True):
+                self.assertTrue(audit.same(row["quality"]["rust"], ref["quality"]["rust"]))
+                if row["margin_gap"]:
+                    self.assertEqual(row["margin_gap"]["baseline"], 0.)
+                for k in ("warnings", "iterations", "inertia", "centers_sha256"):
+                    self.assertEqual(row["trials"][0]["rust"].get(k), ref["trials"][0]["rust"].get(k))
+        with redirect_stdout(output):
+            audit.replays(before, after)
+        self.assertEqual(output.getvalue(), (DATA / "parity-replay.md").read_text())
+
+    def test_replays_reject_a_changed_control_repeated_candidate_or_incomplete_run(self):
+        before = DATA / "parity-replay-previous.jsonl"
+        after = DATA / "parity-replay-proposed.jsonl"
+        h, *rows = audit.records(after.read_bytes())
+
+        def compare(path):
+            return audit.replays(before, path)
+
+        with self.assertRaisesRegex(ValueError, "distinct replay candidates"):
+            compare(before)
+        self.validate(compare, h, rows[:-1], "complete screen")
+        previous, _, _, _, builds = audit.comparison(before, "screen")
+        self.validate(compare, dict(h, candidate_revision=previous["candidate_revision"]), rows, "distinct replay")
+        bad = deepcopy(rows)
+        for row in bad:
+            row["trials"][0]["rust"].update(extension_sha256=builds["rust"][0], wrapper_sha256=builds["rust"][1])
+        self.validate(compare, h, bad, "distinct replay")
+        for row in rows:
+            row["trials"][0]["baseline"]["extension_sha256"] = "c" * 64
+        self.validate(compare, h, rows, "changed Rust control")
+
     def test_replay_stability_separates_control_from_candidate_changes(self):
         _, rows, _, _, _ = audit.comparison(DATA / "parity-replay-previous.jsonl", "screen")
         old = next(r for r in rows if all(audit.axes(r, "sklearn", candidate="baseline")))
@@ -364,6 +412,23 @@ class ParityTests(unittest.TestCase):
         for phase in ("fit", "predict"):
             self.assertFalse(audit.fast_cases(streams, phase, 10))
 
+    def test_recurring_phase_increases_can_coexist_with_lower_worker_peaks(self):
+        _, rows = audit.reference()
+        row = rows[0]
+        for phase in ("fit", "predict"):
+            trial = row["trials"][0]
+            trial["rust"][phase].update(baseline_mib=80., peak_mib=100., extra_mib=20.)
+            trial["sklearn"][phase].update(baseline_mib=120., peak_mib=130., extra_mib=10.)
+        after = deepcopy(row)
+        after["trials"][0]["rust"]["predict"].update(baseline_mib=90., extra_mib=10.)
+        stream = next(r for r in rows if r["model"] == "online")
+        result = StringIO()
+        with redirect_stdout(result):
+            audit.repeated_memory(dict(first=[row, stream], second=[after, stream]))
+        self.assertIn("- fit: 1", result.getvalue().splitlines())
+        self.assertIn("- predict: 0", result.getvalue().splitlines())
+        self.assertNotIn("01 cancer", result.getvalue())
+
     def test_large_speedups_need_both_clocks_and_quality_on_the_same_batch(self):
         _, rows = audit.reference()
         self.assertEqual(audit.fast_cases(rows, "fit", 100), {("taxi", "ridge", "")})
@@ -422,6 +487,33 @@ class ParityTests(unittest.TestCase):
         self.assertTrue(any(s.startswith("| fit + 100 | 71 taxi") and s.endswith("| Yes |") for s in lines))
         self.assertFalse(any(s.startswith("| fit + 100 | 68 rossmann") for s in lines))
         self.assertFalse(any(s.startswith("| predict | 44 veterans") for s in lines))
+
+    def test_matching_options_remove_the_high_precision_solver_comparisons(self):
+        _, rows = audit.reference()
+        different = [r["name"] for r in rows if not audit.same(r["options"], r["sklearn_options"])]
+        self.assertEqual(different, ["rossmann", "taxi"])
+        output = StringIO()
+        with redirect_stdout(output):
+            audit.matched_speedups(dict(v9=rows))
+        self.assertIn("67 with the same recorded options", output.getvalue())
+        self.assertIn("| fit | 100× | 0 / 0 | 0 / 0 |", output.getvalue())
+        self.assertIn("| fit | 10× | 5 / 3 | 5 / 3 |", output.getvalue())
+
+    def test_repeated_quality_gaps_respect_direction_and_keep_seeds(self):
+        _, rows = audit.reference()
+        after = deepcopy(rows)
+        # Recover Bank logistic and improve Housing RMSE by one unit.
+        after[13]["quality"]["rust"]["score"] = after[13]["quality"]["sklearn"]["score"]
+        after[11]["quality"]["rust"]["score"] -= 1.
+        out = StringIO()
+        with redirect_stdout(out):
+            audit.quality_gaps(dict(before=rows, after=after))
+        cases = [s for s in out.getvalue().splitlines() if s.startswith("| ") and " · " in s]
+        self.assertEqual(len(cases), 12)
+        self.assertIn("RMSE ↓", cases[0])
+        self.assertIn("1379.17 / 1378.17", cases[0])
+        self.assertFalse(any(s.startswith("| 14 ") for s in cases))
+        self.assertEqual(sum("thyroid" in s for s in cases), 2)
 
     def test_load_diagnostic_keeps_the_same_long_reference_fits(self):
         _, rows = audit.reference()

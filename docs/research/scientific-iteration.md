@@ -38,7 +38,7 @@ learning outcomes or higher accuracy from making more attempts.
 | Do the synthetic costs hold on real inputs? | [MovieLens, Rossmann and Taxi on three engines](iteration-sparse.md#three-engines-on-the-real-matrices) · [Longer batches on both Rust wheels](iteration-sparse.md#repeated-queries-on-the-real-matrices) |
 | Does the sparse Ridge speedup depend on solver precision? | [Default and high-precision references](iteration-sparse.md#default-ridge-solvers) |
 | Which operations accept an owned feature matrix? | [Examples](iteration-parity.md#reusing-a-feature-matrix) and [one versus ten calls, including conversion](iteration-parity.md#when-does-reuse-help) |
-| Which gaps persist across BenchAtlas screens? | [Matched cases and replay protocol](iteration-replay.md) |
+| Which gaps persist across BenchAtlas screens? | [Findings and protocol](iteration-replay.md) · [71 cases, transitions and recurring gaps](parity-replay.md) |
 | Which historical cases can we compare? | [v1](benchatlas-746357ff/README.md) · [v9](benchatlas-v9/README.md) · [Case checks](../../benchmarks/benchatlas_iteration_report.py) |
 
 For the historical check we require the same dataset, variant, model,
