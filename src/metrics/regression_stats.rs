@@ -35,6 +35,23 @@ struct Moments<S = Squares> {
 }
 
 impl Moments {
+    fn repair_unit_scatter(&mut self, values: impl Iterator<Item = f64>) {
+        // At |base| >= 2^-400 the first different f64 is at least
+        // 2^-453 away. Half that squared distance cannot round to zero.
+        if !self.scatter.small() || (self.scatter.is_zero() && self.base.abs() >= 2f64.powi(-400)) {
+            return;
+        }
+        let (mut mean, mut sum) = (0., 0.);
+        for (i, value) in values.enumerate().skip(1) {
+            let delta = (value - self.base) * Squares::TINY_SCALE - mean;
+            let step = delta / (i + 1) as f64;
+            mean += step;
+            sum += delta * (delta - step);
+        }
+        self.offset = mean / Squares::TINY_SCALE;
+        self.scatter = Squares::tiny_sum(sum);
+    }
+
     fn is_valid(&self) -> bool {
         self.base.is_finite() & self.offset.is_finite() & self.scatter.valid()
     }
@@ -275,6 +292,7 @@ impl RegressionStats {
             ..Rules::POSITIVE
         };
         let total = sample_weight::check(w, y.nrows(), batch)?;
+        let w = w.filter(|weights| !crate::array_all(weights.view(), |v| v == 1.));
         // A subnormal weight or fraction can lose precision even if the
         // *final* scatter is normal (e.g. very different shard masses).
         if let Some(weights) = w {
@@ -286,13 +304,32 @@ impl RegressionStats {
                 return Self::reduce::<true>(y, p, w);
             }
         }
-        let fast = Self::reduce::<false>(y, p, w)?;
+        let mut fast = Self::reduce::<false>(y, p, w)?;
         if fast.mass > 0. {
-            for (j, out) in fast.outputs.iter().enumerate() {
+            for (j, out) in fast.outputs.iter_mut().enumerate() {
                 let sums = [out.squared, out.truth.scatter, out.error.scatter];
                 if !sums.iter().any(|s| s.small()) {
                     continue;
                 }
+                // With unit weights, rescale only the endangered sums, once
+                // per column. The two absolute-error sums cannot cancel, so a
+                // perfect fit needs no second pass over the residuals.
+                let Some(weights) = w else {
+                    let a = y.column(j);
+                    out.truth.repair_unit_scatter(a.iter().copied());
+                    if out.under != 0. || out.over != 0. {
+                        let b = p.column(j);
+                        let errors = a.iter().zip(b).map(|(&v, &u)| v - u);
+                        out.error.repair_unit_scatter(errors.clone());
+                        if out.squared.small() {
+                            out.squared = Squares::tiny_sum(
+                                errors.map(|d| (d * Squares::TINY_SCALE).powi(2)).sum(),
+                            );
+                        }
+                    }
+                    out.validate()?;
+                    continue;
+                };
                 // Distinguish true zeros (exact fit, fixed bias or constant
                 // target) from a sum whose nonzero terms all rounded to zero.
                 let lost = sums.iter().any(|s| s.small() && !s.is_zero())
@@ -302,7 +339,7 @@ impl RegressionStats {
                         .enumerate()
                         .any(|(i, (&t, &u))| {
                             let d = t - u;
-                            w.is_none_or(|weights| weights[i] > 0.)
+                            weights[i] > 0.
                                 && ((out.squared.is_zero() && d != 0.)
                                     || (out.truth.scatter.is_zero() && t != out.truth.base)
                                     || (out.error.scatter.is_zero() && d != out.error.base))

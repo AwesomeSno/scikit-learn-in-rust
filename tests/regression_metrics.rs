@@ -31,6 +31,27 @@ fn reversed_targets_keep_their_units_across_updates_and_merges() -> Result<()> {
 }
 
 #[test]
+fn tiny_columns_match_unit_weights_and_keep_a_constant_bias() -> Result<()> {
+    // The smallest representable unit still has a meaningful root and
+    // variance ratio. The other outputs exercise ordinary and constant data.
+    for s in [f64::from_bits(1), 2f64.powi(-600), 2f64.powi(-452)] {
+        let y = array![[-s, 1., 0.], [s, 2., 0.], [-s, 3., 0.], [s, 4., 0.]];
+        let p = array![[s, 1.5, 0.], [-s, 2.5, 0.], [s, 3.5, 0.], [-s, 4.5, 0.]];
+        let a = RegressionStats::from_batch(&y, &p)?;
+        assert_eq!(a.raw_values(Rmse, true)?, array![2. * s, 0.5, 0.]);
+        for metric in [R2, ExplainedVariance] {
+            assert!((a.raw_values(metric, true)?[0] + 3.).abs() < 1e-14);
+        }
+        assert_eq!(a.raw_values(ExplainedVariance, true)?[1], 1.);
+        let b = RegressionStats::from_weighted(&y, &p, &Vector::ones(4))?;
+        for metric in [R2, ExplainedVariance, Rmse] {
+            assert_eq!(a.raw_values(metric, true)?, b.raw_values(metric, true)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn normalization_precedes_rounding_weighted_squares() -> Result<()> {
     let s = 2f64.powi(-400);
     let y = array![[-s, -2. * s], [s, 2. * s], [1., 1.]];
