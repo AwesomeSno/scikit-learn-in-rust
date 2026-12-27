@@ -62,11 +62,9 @@ The separate [native pilot](https://github.com/dmoliveira/scikit-learn-in-rust/c
 reuses one partial gradient on a single thread and gathers derivatives
 once per eligible wide histogram node. We compared it with a control
 using identical Python wrappers. The [boundary checks](../../benchmarks/benchatlas_pilot_checks.py)
-matched for 20 histogram cases, ten staged outputs and six binary
-logistic fits. They include weighted fits, missing entries, gain ties,
-and independent calculations of the objective, gradient and probabilities.
-The [native histogram profile](iteration-parity.md#where-histogram-training-spends-time)
-explains the choice of experiment.
+matched on six weighted binary logistic fits, with and without an
+intercept. We checked the objective, gradient and probabilities against
+independent calculations.
 
 ### Short logistic fits on Veterans
 
@@ -122,6 +120,17 @@ priority. The other six inputs have at most 50 features and serve as
 controls. Each fit used 40 stages, 15 leaves at most, 64 bins and no
 early stopping. All seven prediction hashes matched the previous Rust
 wheel and v9.
+
+The [native profile](iteration-parity.md#where-histogram-training-spends-time)
+motivated this experiment. In separate checks the two wheels agreed on
+20 classification and regression cases covering gain ties, missing values,
+weights and the loop boundaries. Six more cases tested a child with 128
+rows, varying its curvature sum across the `0.001` cutoff and the minimum
+leaf size between 128 and 129. We checked both ordinary and binary
+indicator blocks against the expected Newton step or unsplit prediction.
+Two multiclass fits, using all 135 features or sampling 128 of 256,
+matched at all five stages for both raw scores and probabilities. The
+next four draws from each caller's random stream also matched.
 
 Ratios are **control / pilot** in six reversed-order rounds with three
 timed calls per phase. Brackets give the range. The fit and prediction
