@@ -36,6 +36,20 @@ def test_small_error_mass_survives_and_zero_total_is_rejected():
             fn(a, b[:1])
 
 
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("weights", [[3, 0, .5, 1.5], [0, 0, 0, 0]])
+def test_binary_counts_match_reference_with_zero_weight_rows(normalize, weights):
+    y, pred = [0, 1, 1, 0], [1, 1, 1, 0]
+    opts = dict(normalize=normalize, sample_weight=weights)
+    for name in ("accuracy_score", "zero_one_loss"):
+        if any(weights):
+            assert getattr(rust, name)(y, pred, **opts) == getattr(metrics, name)(y, pred, **opts)
+        else:
+            for api in (metrics, rust):
+                with pytest.raises(ValueError):
+                    getattr(api, name)(y, pred, **opts)
+
+
 @pytest.mark.parametrize("w", [None, [2, 3, 5, 7], [1., .25, 0., 1.5], [0] * 4])
 @pytest.mark.parametrize("norm", [None, "true", "pred", "all"])
 @pytest.mark.parametrize("labels", [None, ["elm", "oak", "fir"]])
@@ -58,6 +72,19 @@ def test_confusion_matrix_subset_can_have_zero_mass_after_filtering():
     for mode in ("all", "true", "pred"):
         actual = rust.confusion_matrix([0, 2], [2, 1], labels=[0, 1], normalize=mode)
         assert_array_equal(actual, np.zeros((2, 2)))
+
+
+def test_confusion_matrix_duplicate_positions_single_label_warning_and_integer_limit():
+    for api in (metrics, rust):
+        with pytest.warns(UserWarning, match="single label"):
+            assert_array_equal(api.confusion_matrix([0, 0], [0, 0], labels=[0]), [[2]])
+        repeated = api.confusion_matrix([0, 0], [0, 0], labels=[0, 0, 1])
+        assert_array_equal(repeated, np.diag([0, 2, 0]))
+    upper = np.iinfo(np.int64).max
+    table = rust.confusion_matrix([0, 1], [1, 0], sample_weight=[upper - 1, 1])
+    assert table.dtype == np.int64 and table[0, 1] == upper - 1
+    with pytest.raises(ValueError, match="int64"):
+        rust.confusion_matrix([0, 1], [1, 0], sample_weight=[upper, 1])
 
 
 def test_confusion_matrix_wide_labels_and_small_output():
@@ -108,6 +135,26 @@ def test_multiclass_auc_zero_support(average, missing):
     with pytest.warns(UndefinedMetricWarning):
         actual = rust.roc_auc_score(TRUE[mask], PROB[mask], **opts)
     assert_allclose(actual, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("average", [None, "macro", "weighted", "micro"])
+def test_multiclass_auc_when_only_one_class_has_mass(average):
+    opts = dict(labels=list("abc"), average=average, multi_class="ovr",
+                sample_weight=[1, 0, 0, 0, 0, 0])
+    for api in (metrics, rust):
+        if average == "micro":
+            # Pooling columns still gives a positive and two negatives.
+            assert api.roc_auc_score(TRUE, PROB, **opts) == 1.
+        else:
+            with pytest.warns(UndefinedMetricWarning) as warnings:
+                score = api.roc_auc_score(TRUE, PROB, **opts)
+            assert len(warnings) == 3 and np.isnan(score).all()
+        empty = dict(opts, sample_weight=[0] * len(TRUE))
+        if average == "weighted":
+            assert api.roc_auc_score(TRUE, PROB, **empty) == 0.
+        else:
+            with pytest.raises(ValueError):
+                api.roc_auc_score(TRUE, PROB, **empty)
 
 
 def test_multiclass_auc_errors_and_zero_weight():
