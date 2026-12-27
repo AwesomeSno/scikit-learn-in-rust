@@ -34,11 +34,36 @@ elapsed times for predictions and updates. Phase CPU and RSS
 increase counts therefore cover 69 cases. The starting RSS of each
 phase includes retained allocations from earlier work.
 
-One round is enough to catch a changed split or prediction. The host
+One round can detect a changed split or prediction. The host
 experienced heavy load, swap pressure and intermittent pauses reading
 data. Timing differences can reflect contention. Use the six-round
 paired studies to evaluate specific optimizations. The two screens
 below were run separately and cannot be pooled into matched pairs.
+
+### Counting speedups
+
+For the 69 batch workloads, we also check the proposed **10× and
+100×** thresholds. The same case must retain primary quality and
+reach the factor against scikit-learn on both CPU and elapsed time
+for the named phase. The ledger reports how many cases qualify
+separately for training and prediction, and which counts persist
+across runs. A fast fit can come with a slow prediction.
+
+As a separate projection, take one fit plus 1, 10 or 100 times the
+median full-batch prediction time. Count cases that retain primary
+quality and have a lower projected total on both clocks. This uses
+ordinary arrays and assumes fixed costs. It excludes shared data
+preparation and interleaved updates and places no restriction on
+memory. The [measured reuse workflows](iteration-parity.md#when-does-reuse-help)
+time a different operation: a fresh snapshot followed by one or ten
+predictions with a model fitted outside the interval.
+
+The sparse controls retain the historical tolerances: scikit-learn
+uses LSQR at `1e-10` for Rossmann and `sparse_cg` at `1e-12` with up
+to 2,000 iterations for Taxi. These high-precision comparisons were
+designed to check solution accuracy. They cannot establish speedups
+against default solver settings. The [MovieLens experiment](iteration-sparse.md)
+includes both default and tighter scikit-learn settings.
 
 ## Which source revisions were compared?
 
