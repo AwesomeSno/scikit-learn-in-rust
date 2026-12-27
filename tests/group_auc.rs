@@ -19,6 +19,21 @@ fn groups_and_pairs_use_different_denominators() -> Result<()> {
     assert_eq!(a.groups[2].auc, None);
     assert_eq!(a.macro_auc, Some(17. / 36.));
     assert_eq!(a.pair_weighted_auc, Some(17. / 20.));
+    // Dense and sparse keys use different allocation and sorting paths.
+    // Include an unused ID and a nonzero lower bound near the integer limit.
+    let compact = groups.map(|g| {
+        usize::MAX
+            - match g {
+                7 => 3,
+                19 => 1,
+                _ => 0,
+            }
+    });
+    let mut dense = within_group_roc_auc(&y, &scores, &compact)?;
+    for (g, id) in dense.groups.iter_mut().zip([7, 19, 52]) {
+        g.group = id;
+    }
+    assert_eq!(dense, a);
     // Direct enumeration gives an independent reference, including ties.
     for group in &a.groups {
         let mut pairs = 0u128;

@@ -27,6 +27,51 @@ fn auc(twice_wins: u128, pairs: u128) -> f64 {
     twice_wins as f64 / (2 * pairs) as f64
 }
 
+type RankedRow = (usize, f64, bool);
+
+// A counting pass avoids a global comparison sort for compact group IDs.
+// Bound the extra scratch by one index per row even for arbitrary keys.
+fn group_rows(
+    actual: &Labels,
+    scores: &Vector,
+    groups: &[usize],
+    positive: usize,
+) -> (Vec<RankedRow>, usize) {
+    let rows = groups
+        .iter()
+        .zip(scores)
+        .zip(actual)
+        .map(|((&g, &s), &y)| (g, s, y == positive));
+    let lo = *groups.iter().min().unwrap();
+    let span = groups.iter().max().unwrap() - lo;
+    if span >= groups.len() {
+        let mut ordered: Vec<_> = rows.collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        return (ordered, 0);
+    }
+    let mut next = vec![0; span + 1];
+    for &key in groups {
+        next[key - lo] += 1;
+    }
+    let (mut offset, mut count) = (0, 0);
+    for n in &mut next {
+        count += usize::from(*n > 0);
+        let size = *n;
+        *n = offset;
+        offset += size;
+    }
+    let mut ordered = vec![(0, 0., false); groups.len()];
+    for row in rows {
+        let i = &mut next[row.0 - lo];
+        ordered[*i] = row;
+        *i += 1;
+    }
+    for block in ordered.chunk_by_mut(|a, b| a.0 == b.0) {
+        block.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    }
+    (ordered, count)
+}
+
 /// Compare only positive-negative pairs in the same group. The larger of
 /// the two global labels is positive. Ties, including signed zeros, earn
 /// half credit. Both means exclude single-class groups and are `None` if
@@ -40,14 +85,8 @@ pub fn within_group_roc_auc(
     if groups.len() != actual.len() {
         return Err("expected one group per observation");
     }
-    let mut rows: Vec<_> = groups
-        .iter()
-        .zip(scores)
-        .zip(actual)
-        .map(|((&g, &s), &y)| (g, s, y == hi))
-        .collect();
-    rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    let mut report = Vec::new();
+    let (rows, capacity) = group_rows(actual, scores, groups, hi);
+    let mut report = Vec::with_capacity(capacity);
     let (mut evaluated, mut sum, mut wins, mut pairs) = (0, 0., 0u128, 0u128);
     for block in rows.chunk_by(|a, b| a.0 == b.0) {
         let counts = block.chunk_by(|a, b| a.1 == b.1).map(|tie| {
