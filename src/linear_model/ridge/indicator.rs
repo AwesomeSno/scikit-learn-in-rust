@@ -19,11 +19,17 @@ pub(super) fn solve(
         || n < 1024
         || n / p < 16
         || n > u32::MAX as usize
-        || start(p) > x.nnz()
         || x.nnz() > n.saturating_mul(16)
         || !(alpha.is_normal() && alpha > 0. && alpha >= f64::EPSILON.sqrt() * x.nnz() as f64)
         || x.entries().any(|(_, value)| value != 1.)
     {
+        return None;
+    }
+    // Above the triangular table's budget, handle exactly two active
+    // columns per row. Store one lower-triangle index per observation.
+    // The width bound above makes every stored index fit in u16.
+    let sparse_pairs = start(p) > x.nnz();
+    if sparse_pairs && (n > 1 << 20 || x.nnz() != 2 * n) {
         return None;
     }
     let center = if intercept {
@@ -31,7 +37,8 @@ pub(super) fn solve(
     } else {
         0.
     };
-    let mut counts = vec![0_u32; start(p)];
+    let mut counts = vec![0_u32; if sparse_pairs { p } else { start(p) }];
+    let mut neighbors = vec![Vec::<u16>::new(); if sparse_pairs { p } else { 0 }];
     let mut rhs = Vector::zeros(p);
     let mut target_sum = 0.;
     for (i, &target) in y.iter().enumerate() {
@@ -41,6 +48,17 @@ pub(super) fn solve(
         }
         let target = target - center;
         target_sum += target;
+        if sparse_pairs {
+            let &[left, right] = columns else {
+                return None;
+            };
+            neighbors[right].push(left as u16);
+            for &j in columns {
+                rhs[j] += target;
+                counts[j] += 1;
+            }
+            continue;
+        }
         for (k, &j) in columns.iter().enumerate() {
             rhs[j] += target;
             let row = &mut counts[start(j)..start(j + 1)];
@@ -53,7 +71,7 @@ pub(super) fn solve(
     // A constant column disappears after centering. Remove its edges,
     // so cancellation against the rank-one term cannot give it a slope.
     let mass = Vector::from_shape_fn(p, |j| {
-        let frequency = f64::from(counts[start(j) + j]);
+        let frequency = f64::from(counts[if sparse_pairs { j } else { start(j) + j }]);
         if intercept && frequency == n as f64 {
             0.
         } else {
@@ -73,10 +91,21 @@ pub(super) fn solve(
     for j in 0..p {
         if mass[j] != 0. {
             rhs[j] -= mean[j] * target_sum;
-            for (l, &value) in counts[start(j)..start(j) + j].iter().enumerate() {
-                if value != 0 && mass[l] != 0. {
-                    indices.push(l);
-                    pairs.push(f64::from(value));
+            if sparse_pairs {
+                neighbors[j].sort_unstable();
+                for group in neighbors[j].chunk_by(|a, b| a == b) {
+                    let l = usize::from(group[0]);
+                    if mass[l] != 0. {
+                        indices.push(l);
+                        pairs.push(group.len() as f64);
+                    }
+                }
+            } else {
+                for (l, &value) in counts[start(j)..start(j) + j].iter().enumerate() {
+                    if value != 0 && mass[l] != 0. {
+                        indices.push(l);
+                        pairs.push(f64::from(value));
+                    }
                 }
             }
         } else {
@@ -85,6 +114,7 @@ pub(super) fn solve(
         offsets.push(indices.len());
     }
     drop(counts);
+    drop(neighbors);
     let gram = CsrMatrix::new((p, p), offsets, indices, pairs).ok()?;
     let apply = |v: &Vector, out: &mut Vector| {
         let offset = mean.dot(v);
@@ -160,6 +190,49 @@ fn conjugate_gradient(
 mod tests {
     use super::*;
     use crate::{Matrix, Result, csr::Features, linear_model::Ridge};
+
+    #[test]
+    fn two_indicators_match_lsqr_with_repeated_pairs_and_unused_columns() -> Result<()> {
+        let (n, p) = (4096, 256);
+        let y = Vector::from_shape_fn(n, |i| 8. + (i as f64 / 21.).sin());
+        for fixed in [true, false] {
+            let cols = (0..n)
+                .flat_map(|i| [if fixed { 0 } else { i % 47 }, 50 + (i % 991) % 149])
+                .collect();
+            let x = CsrMatrix::new(
+                (n, p),
+                (0..=n).map(|i| 2 * i).collect(),
+                cols,
+                vec![1.; 2 * n],
+            )?;
+            for intercept in [true, false] {
+                let fit = solve(&x, y.view(), intercept, 1.).expect("sparse pairs");
+                let (lsqr, _) = Ridge::new(1.).solve_lsqr(
+                    &x,
+                    y.view().insert_axis(Axis(1)),
+                    None,
+                    intercept,
+                    1e-13,
+                    512,
+                )?;
+                assert!((&fit.coef - &lsqr.coef).iter().all(|v| v.abs() < 1e-9));
+                assert!((fit.intercept[0] - lsqr.intercept[0]).abs() < 1e-9);
+                assert_eq!(fit.coef[[0, p - 1]], 0.);
+                if fixed && intercept {
+                    assert_eq!(fit.coef[[0, 0]], 0.);
+                }
+            }
+            assert!(solve(&x, y.view(), true, 1e-12).is_none());
+        }
+        // Two entries on average do not suffice: one triple and one singleton.
+        let mut offsets: Vec<_> = (0..=n).map(|i| 2 * i).collect();
+        offsets[1] = 3;
+        let mut columns = [0, 1].repeat(n);
+        columns[2] = 2;
+        let x = CsrMatrix::new((n, p), offsets, columns, vec![1.; 2 * n])?;
+        assert!(solve(&x, y.view(), true, 1.).is_none());
+        Ok(())
+    }
 
     #[test]
     fn indicator_products_preserve_the_penalized_fit() -> Result<()> {
