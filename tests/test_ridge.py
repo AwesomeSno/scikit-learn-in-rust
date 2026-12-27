@@ -16,6 +16,35 @@ from sklearn.utils import get_tags
 import sklearn_rust as rust
 
 
+@pytest.mark.parametrize("shape", [(19, 27), (1031, 33)])
+def test_dense_full_centering_keeps_unit_weight_results_with_large_offsets(shape):
+    rng = np.random.default_rng(137)
+    x = 1e10 + rng.normal(size=shape)
+    y = 1e8 + rng.normal(size=(len(x), 2))
+    params = dict(store_cv_results=True, alpha_per_target=True)
+    plain = rust.RidgeCV(**params).fit(x, y)
+    weighted = rust.RidgeCV(**params).fit(x, y, sample_weight=np.ones(len(x)))
+    for field in ("alpha_", "coef_", "intercept_", "scores_", "cv_results_"):
+        assert_array_equal(getattr(plain, field), getattr(weighted, field))
+
+
+def test_centered_blocks_do_not_subtract_overflowing_ignored_values():
+    rng = np.random.default_rng(943)
+    x = rng.normal(size=(1027, 17))
+    y = rng.normal(size=(len(x), 2))
+    w = np.ones(len(x))
+    w[512] = 0.
+    # All included values in this column are identical. Centering an
+    # excluded value before checking its weight would yield 0 * infinity.
+    x[:, 0] = 1e308
+    expected = rust.RidgeCV(store_cv_results=True).fit(x, y, sample_weight=w)
+    x[512, 0] = -1e308
+    actual = rust.RidgeCV(store_cv_results=True).fit(x, y, sample_weight=w)
+    assert_array_equal(actual.scores_, expected.scores_)
+    assert_array_equal(actual.cv_results_, expected.cv_results_)
+    assert_array_equal(actual.cv_results_[512], 0.)
+
+
 @pytest.mark.parametrize("intercept", [True, False])
 @pytest.mark.parametrize("mode", ["single", "shared", "per_target", "class"])
 def test_blocked_deleted_errors_and_holdout_match_independent_fits(intercept, mode, restore):

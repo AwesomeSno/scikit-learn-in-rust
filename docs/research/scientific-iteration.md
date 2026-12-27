@@ -23,6 +23,7 @@ learning outcomes or higher accuracy from making more attempts.
 | When does a faster batch buy another trial? | [K-means, revised query and M1 deadline](prediction-products.md) |
 | How many complete grid searches fit in a minute? | [Paired timings, replication, minute pilot and Figure 2](model-search.md) |
 | How many scored resamples fit in four seconds? | [Leave-one-out Ridge and independent replay of 309 seeds](leave-one-out-and-retrieval.md#four-seconds-for-resampling) |
+| Does faster centering help the default Ridge grid? | [Paired searches and longer prediction batches](leave-one-out-and-retrieval.md#centering-the-default-ridge-grid) |
 | Does the choice of retrieval method improve quality? | [SciFact: fixed BM25, TF-IDF and full-sort controls](leave-one-out-and-retrieval.md#scifact-the-cost-of-changing-ranking-methods) |
 | Where does histogram training spend time? | [Native phase profiles and a rejected optimization](histogram-sample.md) |
 | How sensitive is agreement to stopping? | [HAR](har-stopping.md) · [Binary ranking, probability scores and CoverType](solver-stopping.md) |

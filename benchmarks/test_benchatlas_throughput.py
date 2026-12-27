@@ -72,6 +72,22 @@ class ThroughputTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     audit.validate_response(h, rows, self.studies["press-fast-m5"], ROOT / "press-fast-m5.jsonl")
 
+    def test_default_batches_require_the_same_search_and_prediction(self):
+        search = self.studies["press-center-m5"]
+        for message, edit in (
+            ("batch sizes", lambda h, r: h.update(grid="31")),
+            ("batch sizes", lambda h, r: h.update(searches=1)),
+            ("protocol", lambda h, r: h.update(paired_sha256="0"*64)),
+            ("prediction", lambda h, r: r.update(scores_sha256="0"*64)),
+            ("median_ms", lambda h, r: r["total"]["trials_ms"].pop()),
+            ("cpu_median_ms", lambda h, r: r["response"].update(cpu_median_ms=0)),
+        ):
+            with self.subTest(message):
+                h, rows = deepcopy(self.studies["press-center-batches-m5"])
+                edit(h, rows[-1]["results"]["rust"])
+                with self.assertRaisesRegex(ValueError, message):
+                    audit.validate_response(h, rows, search, ROOT / "press-center-m5.jsonl", batches=True)
+
     def test_regression_screen_needs_both_clocks_and_five_losses_on_either(self):
         ref = dict.fromkeys(audit.CLOCKS, 1.)
         loss = dict.fromkeys(audit.CLOCKS, 1.10)
@@ -85,6 +101,9 @@ class ThroughputTests(unittest.TestCase):
         report = (ROOT / "leave-one-out-and-retrieval.md").read_text().splitlines()
         for row in audit.budget_rows(self.studies):
             self.assertIn(row, report)
+        rows = list(audit.centering_rows(self.studies))
+        start = report.index(rows[0])
+        self.assertEqual(report[start:start + len(rows)], rows)
         for table in (audit.ridge_rows, audit.retrieval_rows):
             for host in ("m1", "m5"):
                 rows = list(table(self.studies, host))

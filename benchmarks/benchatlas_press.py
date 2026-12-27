@@ -27,7 +27,26 @@ HERE = Path(__file__).resolve().parent
 
 def runner_hash():
     return sha256(b"".join((HERE / name).read_bytes() for name in (
-        "benchatlas_press.py", "benchatlas_search.py", "workload_curve.py", "atlas/builds.py"))).hexdigest()
+        "benchatlas_press.py", "benchatlas_search.py", "workload_curve.py", "atlas/builds.py",
+        "atlas/case.py"))).hexdigest()
+
+
+def atlas_digits(root):
+    """Use the raw pixels, before the clustering adapter standardizes all rows."""
+    from atlas.case import raw
+    from sklearn.model_selection import train_test_split
+
+    path, source = raw(root, "digits")
+    rows = np.loadtxt(path, delimiter=",")
+    if rows.shape != (1797, 65) or not np.array_equal(rows[:, -1], np.floor(rows[:, -1])):
+        raise ValueError("unexpected BenchAtlas Digits rows")
+    labels = rows[:, -1].astype(np.int64)
+    x, q, y, truth = train_test_split(rows[:, :-1] / 16., labels, test_size=.2,
+                                      random_state=42, stratify=labels)
+    arrays = tuple(np.ascontiguousarray(a) for a in (x, y, q, truth))
+    if list(map(digest, arrays)) != list(map(digest, data("digits", None))):
+        raise ValueError("BenchAtlas Digits differs from the frozen search split")
+    return arrays, source
 
 
 def load(install):
@@ -96,9 +115,12 @@ def compare(args, directory, out):
     engines = {"baseline": str(args.baseline.resolve()), "rust": str(args.rust.resolve()),
                "sklearn": None}
     runner = runner_hash()
-    hashes, shapes, expected = {}, {}, {}
+    hashes, shapes, expected, sources = {}, {}, {}, {}
     for name in SHORT:
-        arrays = data(name, None)
+        if name == "digits" and args.atlas is not None:
+            arrays, sources[name] = atlas_digits(args.atlas)
+        else:
+            arrays = data(name, None)
         hashes[name] = list(map(digest, arrays))
         shapes[name] = [list(a.shape) for a in arrays]
         np.savez(directory / f"{name}.npz", *arrays)
@@ -107,6 +129,8 @@ def compare(args, directory, out):
                   python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
                   sklearn=sklearn.__version__, runner_sha256=runner, hashes=hashes, shapes=shapes,
                   grids=GRIDS, baseline_revision=args.old_revision, candidate_revision=args.new_revision)
+    if sources:
+        header["sources"] = sources
     print(json.dumps(header, allow_nan=False), file=out, flush=True)
     identities = {}
     for name in SHORT:
@@ -139,6 +163,7 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         for option in ("--baseline", "--rust", "--output"):
             parser.add_argument(option, type=Path, required=True)
+        parser.add_argument("--atlas", type=Path, help="read and verify Digits from this BenchAtlas checkout")
         parser.add_argument("--old-revision", required=True)
         parser.add_argument("--new-revision", required=True)
         args = parser.parse_args()

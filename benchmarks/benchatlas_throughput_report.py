@@ -13,6 +13,7 @@ OLD = "6f60bcc78ccb39873ca9494fa930055ab85e0ffa"
 FIRST = "42430ad846d0ba4a080f7da17de87de0da71997f"
 SECOND = "b487214d623a1a87881f7b7b51ef64ab9e7c8f19"
 THIRD = "663f057aab465788df127f5f649db4a06da03d98"
+CENTERED = "34461f27+patch-sha256:0ad2373220ea1806ce17f7b216966f21fc8c3485c1673b9c30ec334e765aa62a"
 RIDGE = ("baseline", "rust", "sklearn")
 TEXT = ("full", "sklearn", "prior", "index", "bm25_full", "bm25")
 TASKS = ("digits", "regression")
@@ -158,11 +159,19 @@ def validate_budget(h, rows, search, builds):
     require(maximum == len(reference), "unused reference seeds")
 
 
-def validate_response(h, rows, search, path):
+def validate_response(h, rows, search, path, *, batches=False):
     ref, original = search
-    require((h["rounds"], h["calls"], h["repeats"]) == (6, 100, 9)
+    if batches:
+        require((h["grid"], h["searches"], h["predictions"]) == ("default", 10, 100), "batch sizes")
+        script, grid = "benchatlas_press_batches.py", "default"
+        phases, fields = ("total", "response"), ("alpha", "prediction_sha256", "scores_sha256")
+    else:
+        require(h["calls"] == 100, "response protocol")
+        script, grid = "benchatlas_press_response.py", "31"
+        phases, fields = ("timing",), ("alpha", "prediction_sha256")
+    require((h["rounds"], h["repeats"]) == (6, 9)
             and h["paired_sha256"] == sha256(path.read_bytes()).hexdigest()
-            and h["script"] == sha256(Path(__file__).with_name("benchatlas_press_response.py").read_bytes()).hexdigest()
+            and h["script"] == sha256(Path(__file__).with_name(script).read_bytes()).hexdigest()
             and all(h[k] == ref[k] for k in ("threads", "cpu", "host", "hashes", "runner_sha256",
                                              "python", "numpy", "scipy", "sklearn")), "response protocol")
     require([r["name"] for r in rows] == [r["name"] for r in original], "response workloads")
@@ -172,10 +181,32 @@ def validate_response(h, rows, search, path):
         expected = next(r["results"] for r in original if r["name"] == name)
         for row in group:
             for e, record in row["results"].items():
-                timing(record["timing"], h["repeats"])
+                for phase in phases:
+                    timing(record[phase], h["repeats"])
                 require(record["identity"] == expected[e]["identity"]
-                        and all(record[k] == expected[e]["grids"]["31"][k]
-                                for k in ("alpha", "prediction_sha256")), "different prediction replay")
+                        and all(record[k] == expected[e]["grids"][grid][k] for k in fields),
+                        "different prediction replay")
+
+
+def validate_centering(root, studies, builds, selections):
+    path = root / "press-center-m5.jsonl"
+    h, rows = studies["press-center-m5"] = read(path)
+    prior = studies["press-slices-m5"][0]
+    source = next(r["source"] for r in read(root / "benchatlas-v9/screen.jsonl")[1] if r["name"] == "digits")
+    require(h["sources"] == {"digits": {k: source[k] for k in ("revision", "hashes")}}
+            and h["runner_sha256"] == "473c61b0f2f5c29317eb22e3757400dd179500b808a469ba4e699f13ae1035bd"
+            and (h["baseline_revision"], h["candidate_revision"]) == (THIRD, CENTERED)
+            and all(h[k] == prior[k] for k in ("cpu", "host", "threads", "rounds", "repeats", "grids",
+                                               "python", "numpy", "scipy", "sklearn")), "centering protocol")
+    validate_ridge(h, rows, prior, builds, selections)
+    require(builds[THIRD][0] != builds[CENTERED][0] and builds[THIRD][1] == builds[CENTERED][1],
+            "centering builds")
+    for row in rows:
+        a, b = (row["results"][e]["grids"] for e in RIDGE[:2])
+        require(all(a[g]["scores_sha256"] == b[g]["scores_sha256"] for g in h["grids"]),
+                "changed deletion scores")
+    batches = studies["press-center-batches-m5"] = read(root / "press-center-batches-m5.jsonl")
+    validate_response(*batches, (h, rows), path, batches=True)
 
 
 def check(root):
@@ -213,6 +244,7 @@ def check(root):
     for key, search in (("press-response-m5", "press-fast-m5"), ("press-response-slices-m5", "press-slices-m5")):
         replay = studies[key] = read(root / f"{key}.jsonl")
         validate_response(*replay, studies[search], root / f"{search}.jsonl")
+    validate_centering(root, studies, builds, selections)
     return studies
 
 
@@ -281,6 +313,22 @@ def budget_rows(studies):
                f"{wall:.3f} / {cpu:.3f} | {peak:.2f} |")
 
 
+def centering_rows(studies):
+    h, rows = studies["press-center-batches-m5"]
+    for name in TASKS:
+        group = [row["results"] for row in rows if row["name"] == name]
+        for phase, label, calls in (("total", "search", h["searches"]), ("response", "predict", h["predictions"])):
+            old, new = [[r[e][phase] for r in group] for e in RIDGE[:2]]
+            cpu = [median(v["cpu_median_ms"] for v in build)/calls for build in (old, new)]
+            peaks = [median(v["peak_mib"] for v in build) for build in (old, new)]
+            ratios = []
+            for clock in reversed(CLOCKS):
+                r = [a[clock]/b[clock] for a, b in zip(old, new)]
+                ratios.append(f"{median(r):.2f}× [{min(r):.2f}, {max(r):.2f}] · {sum(x > 1 for x in r)}/6")
+            yield (f"| {name.title()} · {label} | {cpu[0]:.4f} → {cpu[1]:.4f} | "
+                   f"{ratios[0]} | {ratios[1]} | {peaks[0]:.2f} → {peaks[1]:.2f} |")
+
+
 def report(studies):
     for key, (h, rows) in studies.items():
         print("\n" + key)
@@ -294,6 +342,8 @@ def report(studies):
                 ratios = [len(r["results"]["rust"]["completed"])/len(r["results"][e]["completed"])
                           for r in rows[:-1]]
                 print(f"paired completions vs {e}: {median(ratios):.2f}x")
+        elif key == "press-center-batches-m5":
+            print(*centering_rows(studies), sep="\n")
         elif key.startswith("press-response"):
             for name in TASKS:
                 group = [r["results"] for r in rows if r["name"] == name]
@@ -333,6 +383,7 @@ if __name__ == "__main__":
     studies = check(args.root)
     if args.tables:
         print("budget", *budget_rows(studies), sep="\n")
+        print("centering", *centering_rows(studies), sep="\n")
         for table in (ridge_rows, retrieval_rows):
             for host in ("m1", "m5"):
                 print(host, *table(studies, host), sep="\n")

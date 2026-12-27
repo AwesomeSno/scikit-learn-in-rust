@@ -302,9 +302,67 @@ Across hosts the ID hashes and snapshot sizes agreed. Maximum score
 differences from the full sorts were `3.34e-16` for TF-IDF and zero
 for BM25. All query times describe batches on a local corpus.
 
+## Centering the default Ridge grid
+
+On the M5 Pro, the revised regression search used **9.5% less CPU time**
+at the median of six paired changes in the longer check. It won four rounds. Digits
+split the rounds evenly. Every range in the table includes 1×, and this
+host had substantial background load. These results warrant replication
+before drawing a conclusion about the default grid.
+
+The control here is the [third build](https://github.com/dmoliveira/scikit-learn-in-rust/commit/663f057aab465788df127f5f649db4a06da03d98).
+For a complete, unweighted, row-major design, the candidate computes the
+means directly from contiguous rows. It preserves the first-row offset
+and summation order. Centering a contiguous block also skips repeated
+row lookups, checking zero weights before subtracting. Indexed folds
+still use their training indices. Neither the solver nor the grid changed.
+
+The [six paired rounds](press-center-m5.jsonl) used the same two splits,
+three grids and scikit-learn reference as above. The runner verified the
+BenchAtlas Digits receipt and rebuilt the stratified split from raw pixels.
+All four array hashes matched the earlier experiment. Both Rust builds
+selected the same penalties and returned identical score and prediction hashes on
+every grid. On the default grid both selected 1, with 338/360 correct
+on Digits and 0.996430 regression RMSE. Across the grids, differences
+from scikit-learn were at most `8.66e-15` in validation scores and
+`2.01e-13` in regression predictions. All class labels agreed.
+
+The initial default-grid CPU ratios were 1.06× for each search. Standalone
+regression prediction triggered the slowdown rule: the candidate took
+longer in five elapsed and four CPU pairs. The [follow-up](press-center-batches-m5.jsonl)
+timed nine groups of ten full default-grid searches or 100 predictions
+from one fitted model per worker. The slowdown did not recur. Each row
+shows median CPU milliseconds per call, median paired speedups [range]
+and faster pairs, then sampled peak RSS in MiB. Timings exclude loading.
+
+| Task · phase | CPU ms, third → candidate | CPU ratio · wins | Elapsed ratio · wins | Peak MiB |
+|---|---:|---:|---:|---:|
+| Digits · search | 1.7386 → 1.7321 | 1.03× [0.85, 1.23] · 3/6 | 1.01× [0.66, 2.02] · 3/6 | 163.77 → 164.82 |
+| Digits · predict | 0.0498 → 0.0500 | 1.01× [0.88, 1.08] · 3/6 | 1.03× [0.76, 1.23] · 4/6 | 164.57 → 165.23 |
+| Regression · search | 4.8916 → 4.4620 | 1.11× [0.87, 1.37] · 4/6 | 1.10× [0.83, 1.38] · 4/6 | 174.77 → 174.18 |
+| Regression · predict | 0.1368 → 0.1260 | 1.02× [0.91, 1.20] · 4/6 | 1.02× [0.92, 1.21] · 4/6 | 175.27 → 174.61 |
+
+For this comparison, `THIRD` and `CENTERED` are separate checked-hash
+release installs. The candidate recording identifies the working tree
+by its base (`34461f27`) and the SHA-256 of the binary Git diff for
+`src/linear_model/least_squares.rs` and `src/linear_model/ridge/press.rs`.
+Set `REVISION` to the source revision or patch ID of the build being tested.
+Use the current runners for both commands:
+
+```sh
+python -B benchmarks/benchatlas_press.py --atlas "$ATLAS" \
+  --baseline "$THIRD" --rust "$CENTERED" --old-revision 663f057aab465788df127f5f649db4a06da03d98 \
+  --new-revision "$REVISION" --output target/press-center.jsonl
+python -B benchmarks/benchatlas_press_batches.py --atlas "$ATLAS" \
+  --baseline "$THIRD" --rust "$CENTERED" --paired target/press-center.jsonl \
+  --output target/press-center-batches.jsonl
+```
+
 ## Reproduce
 
 Use the [release wheel instructions](iteration-budget.md#reproduce).
+For the earlier three iterations, the runner sources are pinned at
+[`34461f27`](https://github.com/dmoliveira/scikit-learn-in-rust/tree/34461f2726e42dab3d13c1995432972a6d44c298/benchmarks).
 The machines used the same arm64 wheels, Python 3.12.16, NumPy 2.3.5,
 SciPy 1.18.1, scikit-learn 1.10.0 and psutil 7.2.2. Rust was 1.100.1
 and maturin 1.16.0. The earlier wheel was built at `ca9f09df`; its

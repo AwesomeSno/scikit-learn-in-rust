@@ -19,6 +19,23 @@ fn center_rows(
     start: usize,
     indices: Option<&[usize]>,
 ) {
+    if indices.is_none()
+        && let (Some(dst), Some(src), Some(offset)) =
+            (block.as_slice_mut(), rows.as_slice(), mean.as_slice())
+    {
+        let width = offset.len();
+        let input = src[start * width..].chunks_exact(width);
+        for ((out, row), &root) in dst.chunks_exact_mut(width).zip(input).zip(roots) {
+            if root == 0. {
+                out.fill(0.);
+            } else {
+                for ((v, &x), &m) in out.iter_mut().zip(row).zip(offset) {
+                    *v = root * (x - m);
+                }
+            }
+        }
+        return;
+    }
     for (i, (mut dst, &root)) in block.rows_mut().into_iter().zip(roots).enumerate() {
         if root == 0. {
             // Even a finite, ignored observation can overflow on subtraction.
@@ -75,7 +92,7 @@ impl TallRidge {
         }
         let center = match rows {
             Some(train) => data.center(train, intercept),
-            None => data.center(&(0..n).collect::<Vec<_>>(), intercept),
+            None => data.center_all(intercept),
         }
         .ok()?;
         let (gram, rhs) = products(data, &center, false, true, rows);
@@ -255,7 +272,7 @@ pub(super) fn fit(
     if dim > 8192 {
         return Err("exact leave-one-out needs a dense spectrum; set cv to a fold count");
     }
-    let c = data.center(&(0..n).collect::<Vec<_>>(), opts.fit_intercept)?;
+    let c = data.center_all(opts.fit_intercept)?;
     if opts.fit_intercept && c.root.iter().filter(|&&v| v > 0.).count() < 2 {
         return Err("a deleted fit has zero weight");
     }
