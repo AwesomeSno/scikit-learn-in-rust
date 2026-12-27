@@ -11,6 +11,7 @@ rule beat Ridge on both earlier validation weeks. We kept the published
 recipes and estimator defaults. The new Python interfaces are opt-in.
 
 - [Training profiles, input copies and a rejected K-means change](iteration-costs.md)
+- [Public-array replay protocol and case comparisons](iteration-replay.md)
 - [Single-label metrics](#single-label-metrics) and [owned feature matrices](#reusing-a-feature-matrix)
 - [Reproduction commands](#reproducing-the-diagnostics)
 
@@ -248,7 +249,7 @@ and fitting and prediction for `MultinomialNB`,
 cross-validation and operations that slice rows. The snapshot has no
 automatic invalidation or implicit cache.
 
-### What does a second use buy?
+### When does reuse help?
 
 Across nine v9 workloads, preparing the input once for **ten** calls
 used less CPU in 52 of 54 paired rounds. The corresponding elapsed
@@ -316,6 +317,31 @@ IMDb from the start. No partial rounds entered the table. The measured
 wheel includes the experimental Lloyd change; none of these workloads
 uses K-means. Keep this study separate from the public-array screen.
 
+### Retesting short queries on the proposed release
+
+The two shortest prepared calls took under 2 ms of CPU. We retested
+these splits on the proposed release (`a1e13cf8…`) with 64 one-call
+workflows or eight ten-call workflows per timed batch. Each workflow
+starts with the original CSR matrix and pays for its own snapshot in
+the prepared mode. Both paths produced the v9 prediction digest.
+
+| Split | Calls per snapshot | CPU ms per workflow, ordinary / prepared | Paired CPU ratio [range] | Paired elapsed ratio [range] | Wins CPU / elapsed |
+|---|---:|---:|---:|---:|---:|
+| MovieLens | 1 | .227 / .239 | .963 [.869, 1.071] | 1.689 [.643, 2.325] | 2 / 4 |
+| MovieLens | 10 | 2.443 / 1.401 | 1.744 [1.584, 1.932] | 3.352 [1.320, 10.417] | 6 / 6 |
+| Rossmann | 1 | 1.251 / 1.347 | .923 [.872, 1.028] | .766 [.390, 1.166] | 1 / 1 |
+| Rossmann | 10 | 12.469 / 6.265 | 1.959 [1.793, 2.130] | 1.544 [1.133, 3.142] | 6 / 6 |
+
+For one Rossmann call, median prepared / ordinary time rose **8.38%
+on CPU and 30.78% on elapsed time**. Five of six pairs slowed on each
+clock. At ten calls both workloads favored preparation in all six pairs
+on both clocks. These ratios use pairs from the same round, so they
+can differ from the ratio of separately reported medians. With only
+two query counts we cannot locate the break-even point. Prefer an
+ordinary array for a single prediction. Reuse an owned input when the
+same values will be queried repeatedly and the extra copy fits in memory.
+[Longer batches](parity-prepared-batches.jsonl)
+
 ## Reproducing the diagnostics
 
 Validate the archived controls with the standard library:
@@ -329,6 +355,7 @@ python3 -SB benchmarks/benchatlas_parity_report.py time docs/research/parity-tim
 python3 -SB benchmarks/benchatlas_parity_report.py phases docs/research/parity-hist-phases.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py phases docs/research/parity-logistic-phases.jsonl
 python3 -SB benchmarks/benchatlas_parity_report.py prepared docs/research/parity-prepared.jsonl
+python3 -SB benchmarks/benchatlas_prepared_batches.py docs/research/parity-prepared-batches.jsonl
 ```
 
 Use the [v9 dependencies](benchatlas-v9/README.md#measure-the-wheels).
@@ -354,6 +381,7 @@ python -B benchmarks/benchatlas_solver_phases.py "$ATLAS" hist --test "$TEST" \
   --scratch "$SCRATCH" --output "$OUT/hist.jsonl"
 python -B benchmarks/benchatlas_prepared.py "$ATLAS" --output "$OUT/prepared.jsonl"
 python -SB benchmarks/benchatlas_parity_report.py prepared "$OUT/prepared.jsonl"
+python -B benchmarks/benchatlas_prepared_batches.py "$OUT/prepared-batches.jsonl" --atlas "$ATLAS"
 ```
 
 The feature study starts a fresh worker per method and round, trains

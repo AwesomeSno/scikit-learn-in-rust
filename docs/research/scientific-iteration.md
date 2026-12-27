@@ -31,7 +31,8 @@ learning outcomes or higher accuracy from making more attempts.
 | What changes when a forest sees constant columns? | [Root partitions, sampling controls and temporal baselines](iteration-parity.md#extra-trees-constant-columns-change-the-comparison) |
 | What accounts for the remaining time and memory gaps? | [Logistic evaluations, 18 component measurements and the short-row Lloyd experiment](iteration-costs.md) |
 | How much does a sparse pair count help Ridge? | [MovieLens, repeated pairs and an eight-indicator control](iteration-sparse.md) |
-| Which operations accept an owned feature matrix? | [Examples and measurement protocol](iteration-parity.md#reusing-a-feature-matrix) |
+| Which operations accept an owned feature matrix? | [Examples](iteration-parity.md#reusing-a-feature-matrix) and [one versus ten calls, including conversion](iteration-parity.md#when-does-reuse-help) |
+| Which gaps persist across BenchAtlas screens? | [Matched cases and replay protocol](iteration-replay.md) |
 | Which historical cases can we compare? | [v1](benchatlas-746357ff/README.md) · [v9](benchatlas-v9/README.md) · [Case checks](../../benchmarks/benchatlas_iteration_report.py) |
 
 For the historical check we require the same dataset, variant, model,

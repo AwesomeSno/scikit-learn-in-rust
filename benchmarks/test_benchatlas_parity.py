@@ -11,6 +11,7 @@ import unittest
 import benchatlas_movie_batches as batches
 import benchatlas_movie_pairs as movies
 import benchatlas_parity_report as audit
+import benchatlas_prepared_batches as snapshots
 
 
 DATA = audit.FROZEN.parent.parent
@@ -107,6 +108,25 @@ class ParityTests(unittest.TestCase):
             _, build = audit.prepared(path)
         self.assertEqual(build["extension"],
                          "18589e90e80d437d4826a87eeebdea048733e9a78cc13747bd8c4370b2542cf6")
+
+    def test_repeated_snapshot_workflows_on_release_wheel(self):
+        head, *rows = audit.records((DATA / "parity-prepared-batches.jsonl").read_bytes())
+        check = snapshots.check
+        builds = self.validate(check, head, rows)
+        with redirect_stdout(StringIO()):
+            previous = movies.check(DATA / "parity-movie-pairs.jsonl")
+        self.assertEqual(builds["rust"], previous["baseline"])
+        self.validate(check, head, rows[:1], "snapshot batches")
+        self.validate(check, dict(head, sizes={"one": 1, "ten": 10}), rows, "snapshot batches")
+        for edit, reason in (
+                (lambda r: r.update(sha256="0" * 64), "batch control"),
+                (lambda r: r["trials"].reverse(), "seeded engine order"),
+                (lambda r: r["trials"][-1]["array"].update(wrapper_sha256="f" * 64), "mixed rust"),
+                (lambda r: r["trials"][1]["prepared"]["one"].update(prediction="f" * 64), "prediction"),
+                (lambda r: r["trials"][0]["array"]["ten"].update(peak_mib=0), "RSS")):
+            bad = deepcopy(rows)
+            edit(bad[-1])
+            self.validate(check, head, bad, reason)
 
     def test_lloyd_recovery_preserves_fits_prefix_and_shared_builds(self):
         path = DATA / "parity-lloyd.jsonl"

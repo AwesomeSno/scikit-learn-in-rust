@@ -51,6 +51,31 @@ def test_prepared_duplicate_coordinates_are_private_and_stay_sparse():
     assert rust.prepare_input(sparse.csr_matrix((2, 2**32))).shape == (2, 2**32)
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+def test_sparse_ridge_prediction_preserves_rows_and_rejects_bad_indices(dtype):
+    model = rust.Ridge(alpha=1.).fit(np.eye(4), [4., -5., 8., 99.])
+    # Repeated column 2, a stored zero, an empty row, and a nonzero intercept.
+    q = sparse.csr_matrix(([3., 0., 2., -1., 4.], [2, 0, 2, 1, 3], [0, 4, 4, 5]), shape=(3, 4))
+    q.indices, q.indptr = q.indices.astype(dtype), q.indptr.astype(dtype)
+    original = q.copy()
+    expected = np.array([-4., 26.5, 171.5])
+    snapshot = rust.prepare_input(q)
+    assert_array_equal(model.predict(q), expected)
+    for field in ("data", "indices", "indptr"):
+        assert_array_equal(getattr(q, field), getattr(original, field))
+    q.data.fill(np.nan)
+    assert_array_equal(model.predict(snapshot), expected)
+    for call in (rust.prepare_input, model.predict):
+        with pytest.raises(ValueError, match="finite"):
+            call(q)
+        for invalid in (-1, q.shape[1]):
+            bad = sparse.csr_matrix(([1.], [0], [0, 1]), shape=(1, 4))
+            bad.indices = np.array([invalid], dtype=dtype)
+            bad.indptr = bad.indptr.astype(dtype)
+            with pytest.raises(ValueError, match="indices"):
+                call(bad)
+
+
 @pytest.mark.parametrize("cls", [rust.MultinomialNB, rust.BernoulliNB, rust.ComplementNB])
 @pytest.mark.parametrize("n_classes", [2, 20])
 def test_sparse_reuse_for_incremental_counts_with_empty_rows(cls, n_classes):
