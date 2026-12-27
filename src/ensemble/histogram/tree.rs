@@ -222,6 +222,17 @@ impl Search<'_> {
         }
         let mut histograms = [[Stats::default(); 256]; N];
         let mut suffix = [Stats::default(); 256];
+        // For wide nodes amortize the derivative gather across >=32 blocks.
+        // Preserve row order. Cap scratch at 192 KiB on 64-bit machines.
+        let packed = (N == 4
+            && blocks.len() >= 32
+            && (256..=8192).contains(&rows.len())
+            && !self.unit_curvature)
+            .then(|| {
+                rows.iter()
+                    .map(|&i| (i, self.derivatives[i]))
+                    .collect::<Vec<_>>()
+            });
         for block in blocks {
             #[cfg(test)]
             let start = std::time::Instant::now();
@@ -237,6 +248,15 @@ impl Search<'_> {
                     .all(|&j| self.bins.thresholds[j].len() == 1 && !self.bins.has_missing[j])
             {
                 indicators(rows, self.derivatives, columns, &mut histograms);
+            } else if let Some(packed) = &packed {
+                for &(i, (g, h)) in packed {
+                    for k in 0..N {
+                        let bin = &mut histograms[k][columns[k][i] as usize];
+                        bin.g += g;
+                        bin.h += h;
+                        bin.count += 1;
+                    }
+                }
             } else {
                 let unit = self.unit_curvature && rows.len() >= 256;
                 for &i in rows {

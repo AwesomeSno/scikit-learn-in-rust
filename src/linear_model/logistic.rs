@@ -300,6 +300,20 @@ impl Objective<'_> {
         if count < 3 || width > 8192 / count {
             return chunk(0, n, gradient);
         }
+        // Retain the parallel reduction's exact shard boundaries and merge
+        // order. A serial caller only needs one live partial gradient.
+        if rayon::current_num_threads() == 1 {
+            let mut part = vec![0.; gradient.len()];
+            let mut loss = 0.;
+            for start in (0..n).step_by(rows) {
+                part.fill(0.);
+                loss += chunk(start, (start + rows).min(n), &mut part);
+                for (g, delta) in gradient.iter_mut().zip(&part) {
+                    *g += delta;
+                }
+            }
+            return loss;
+        }
         let mut parts = vec![0.; count * width];
         parts
             .par_chunks_exact_mut(width)
