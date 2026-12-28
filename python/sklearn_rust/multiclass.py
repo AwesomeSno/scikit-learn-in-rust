@@ -1,10 +1,12 @@
 """Multiclass meta-estimators: OneVsRest, OneVsOne, and OutputCode."""
 import itertools
 import numbers
+import sys
 import numpy as np
 
 from . import _native
 from ._base import _array, _Classifier, _fresh_estimator, _not_fitted, _seed, _tags_of
+from ._members import _ordered_map, _workers
 
 
 def _binary_response(model, x):
@@ -21,6 +23,7 @@ def _binary_response(model, x):
 
 
 class _Multiclass(_Classifier):
+    n_jobs = None  # Wrappers saved before independent fits could run in parallel.
     _sparse_input = property(lambda self: _tags_of(self.estimator).input_tags.sparse)
 
     def _query(self, X):
@@ -30,21 +33,34 @@ class _Multiclass(_Classifier):
 
 
 class OneVsRestClassifier(_Multiclass):
-    """One-vs-the-rest (OvR) multiclass strategy."""
-    _params = ("estimator",)
+    """Fit one binary model per class, serially by default.
 
-    def __init__(self, estimator):
+    ``n_jobs`` bounds concurrent fits; -1 uses all CPUs. Positive ``verbose``
+    reports each fitted class on stderr, or stdout from level 50.
+    """
+    verbose = 0
+
+    def __init__(self, estimator, *, n_jobs=None, verbose=0):
         self.estimator = estimator
+        self.n_jobs = n_jobs
+        self.verbose = verbose
 
     def fit(self, X, y):
         x = self._numeric_rows(X)
         classes, codes = self._labels(y)
         if len(codes) != x.shape[0]:
             raise ValueError("Expected a nonempty feature matrix and one label per row")
-        estimators = [
-            _fresh_estimator(self.estimator).fit(x, (codes == k).astype(np.intp))
-            for k in range(len(classes))
-        ]
+        if not isinstance(self.verbose, (numbers.Integral, np.bool_)) or self.verbose < 0:
+            raise ValueError("verbose must be a nonnegative integer or boolean")
+
+        def train(k):
+            model = _fresh_estimator(self.estimator).fit(x, (codes == k).astype(np.intp))
+            if self.verbose:
+                print(f"[OneVsRestClassifier] fitted class {k + 1} of {len(classes)}",
+                      file=sys.stderr if self.verbose < 50 else sys.stdout)
+            return model
+
+        estimators = _ordered_map(train, range(len(classes)), _workers(self.n_jobs))
         self.classes_, self.estimators_ = classes, estimators
         self.n_features_in_ = x.shape[1]
         return self
@@ -72,12 +88,13 @@ class OneVsOneClassifier(_Multiclass):
 
     Each margin (or positive probability) adds confidence to the larger
     class and subtracts it from the smaller. A bounded correction breaks
-    vote ties without overturning a strict lead.
+    vote ties without overturning a strict lead. ``n_jobs`` bounds concurrent
+    pair fits (default serial, -1 for all CPUs).
     """
-    _params = ("estimator",)
 
-    def __init__(self, estimator):
+    def __init__(self, estimator, *, n_jobs=None):
         self.estimator = estimator
+        self.n_jobs = n_jobs
 
     def fit(self, X, y):
         x = self._numeric_rows(X)
@@ -86,11 +103,16 @@ class OneVsOneClassifier(_Multiclass):
             raise ValueError("Expected a feature matrix and one label per row")
         if len(classes) < 2:
             raise ValueError("OneVsOneClassifier requires at least two classes")
-        estimators = []
-        for i, j in itertools.combinations(range(len(classes)), 2):
+
+        def train(pair):
+            i, j = pair
             mask = (codes == i) | (codes == j)
             yb = (codes[mask] == j).astype(np.intp)
-            estimators.append(_fresh_estimator(self.estimator).fit(x[mask], yb))
+            return _fresh_estimator(self.estimator).fit(x[mask], yb)
+
+        n = len(classes)
+        pairs = itertools.combinations(range(n), 2)
+        estimators = _ordered_map(train, pairs, _workers(self.n_jobs), count=n * (n - 1) // 2)
         self.classes_, self.estimators_ = classes, estimators
         self.n_features_in_ = x.shape[1]
         return self
@@ -137,14 +159,15 @@ class OutputCodeClassifier(_Multiclass):
     """Choose the nearest code word to the continuous binary responses.
 
     Signed margins use {-1, 1} words; probabilities use {0, 1}. The
-    number of bits is floor(code_size * number of classes).
+    number of bits is floor(code_size * number of classes). ``n_jobs``
+    bounds concurrent bit fits (default serial, -1 for all CPUs).
     """
-    _params = ("estimator", "code_size", "random_state")
 
-    def __init__(self, estimator, *, code_size=1.5, random_state=None):
+    def __init__(self, estimator, *, code_size=1.5, random_state=None, n_jobs=None):
         self.estimator = estimator
         self.code_size = code_size
         self.random_state = random_state
+        self.n_jobs = n_jobs
 
     def _book(self, count):
         signed = hasattr(self.estimator, "decision_function")
@@ -168,14 +191,15 @@ class OutputCodeClassifier(_Multiclass):
         classes, codes = self._labels(y)
         if len(codes) != x.shape[0]:
             raise ValueError("Expected a nonempty feature matrix and one label per row")
+        workers = _workers(self.n_jobs)
         book = self._book(len(classes))
-        estimators = []
-        for bit in book.T:
+
+        def train(bit):
             if np.all(bit == bit[0]):
-                estimators.append(_ConstantBit(bit[0]))
-            else:
-                target = bit[codes].astype(np.intp)
-                estimators.append(_fresh_estimator(self.estimator).fit(x, target))
+                return _ConstantBit(bit[0])
+            return _fresh_estimator(self.estimator).fit(x, bit[codes].astype(np.intp))
+
+        estimators = _ordered_map(train, book.T, workers)
         self.classes_, self.code_book_, self.estimators_ = classes, book, estimators
         self.n_features_in_ = x.shape[1]
         return self

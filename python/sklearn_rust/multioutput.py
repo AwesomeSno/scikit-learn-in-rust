@@ -3,12 +3,7 @@ import numpy as np
 
 from ._base import (_array, _Estimator, _fresh_estimator, _not_fitted, _Regressor,
                     _seed, _stack_blocks, _tags_of)
-
-
-def _fit_outputs(estimator, x, targets):
-    if targets.ndim != 2 or not targets.shape[1] or len(targets) != x.shape[0]:
-        raise ValueError("Expected a target matrix with one row per sample and at least one column")
-    return [_fresh_estimator(estimator).fit(x, column) for column in targets.T]
+from ._members import _ordered_map, _workers
 
 
 class _Outputs(_Estimator):
@@ -26,48 +21,58 @@ class _Outputs(_Estimator):
         return self._numeric_rows(X, self.n_features_in_)
 
 
-class MultiOutputRegressor(_Regressor, _Outputs):
-    """Multi target regression."""
-    _params = ("estimator",)
+class _IndependentOutputs(_Outputs):
+    n_jobs = None  # Default for previously saved wrappers.
 
-    def __init__(self, estimator):
+    def __init__(self, estimator, *, n_jobs=None):
         self.estimator = estimator
+        self.n_jobs = n_jobs
 
-    def fit(self, X, y):
-        x = self._numeric_rows(X)
-        self.estimators_ = _fit_outputs(self.estimator, x, _array(y))
-        self.n_features_in_ = x.shape[1]
-        return self
+    def _fit_outputs(self, x, targets):
+        if targets.ndim != 2 or not targets.shape[1] or len(targets) != x.shape[0]:
+            raise ValueError("Expected a target matrix with one row per sample and at least one column")
+
+        def train(column):
+            return _fresh_estimator(self.estimator).fit(x, column)
+
+        return _ordered_map(train, targets.T, _workers(self.n_jobs))
 
     def predict(self, X):
         x = self._query(X)
-        return np.column_stack([m.predict(x) for m in self.estimators_])
+        columns = _ordered_map(lambda m: m.predict(x), self.estimators_, _workers(self.n_jobs))
+        return np.column_stack(columns)
+
+
+class MultiOutputRegressor(_IndependentOutputs, _Regressor):
+    """Regress each target separately. ``n_jobs`` bounds concurrent fits and
+    predictions across outputs (default serial, -1 for all CPUs).
+    """
+
+    def fit(self, X, y):
+        x = self._numeric_rows(X)
+        self.estimators_ = self._fit_outputs(x, _array(y))
+        self.n_features_in_ = x.shape[1]
+        return self
 
 
 def _subset_accuracy(pred, y):
     return float(np.mean(np.all(pred == np.asarray(y), axis=1)))
 
 
-class MultiOutputClassifier(_Outputs):
-    """Multi target classification."""
+class MultiOutputClassifier(_IndependentOutputs):
+    """Classify each target separately. ``n_jobs`` bounds concurrent fits
+    and label predictions across outputs (default serial, -1 for all CPUs).
+    """
     _estimator_type = "classifier"
     _requires_y = True
-    _params = ("estimator",)
-
-    def __init__(self, estimator):
-        self.estimator = estimator
 
     def fit(self, X, Y):
         x = self._numeric_rows(X)
-        estimators = _fit_outputs(self.estimator, x, np.asarray(Y))
+        estimators = self._fit_outputs(x, np.asarray(Y))
         self.classes_ = [m.classes_ for m in estimators]
         self.estimators_ = estimators
         self.n_features_in_ = x.shape[1]
         return self
-
-    def predict(self, X):
-        x = self._query(X)
-        return np.column_stack([m.predict(x) for m in self.estimators_])
 
     def predict_proba(self, X):
         x = self._query(X)

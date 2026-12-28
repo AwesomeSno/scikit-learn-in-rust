@@ -50,6 +50,11 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `OneVsRestClassifier`, `OneVsOneClassifier`, `OutputCodeClassifier`,
+  `MultiOutputClassifier` and `MultiOutputRegressor` accept `n_jobs` for
+  independent fits. Multi-output label and value predictions use the same
+  limit. The default stays serial. `OneVsRestClassifier(verbose=1)` reports
+  completed class fits (#167).
 - Python multiclass and multi-output wrappers, prediction chains, `RFE`,
   `RFECV`, `SelectFromModel` and `SequentialFeatureSelector` now accept
   sparse features when their inner estimator does. Chain steps keep
