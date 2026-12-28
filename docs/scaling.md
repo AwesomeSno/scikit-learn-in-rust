@@ -809,6 +809,12 @@ A target vector produces a vector; a
 one-column matrix keeps its column. The regressor can take sparse
 features even though the target scaler works on dense columns.
 
+By default, `check_inverse=True` checks a sample of target rows after fitting
+and warns when `inverse_transform(transform(y))` does not recover the input.
+Set it to `False` to skip the outer check. A supplied transformer's own check,
+if any, still follows its own configuration. Exceptions during the check do
+not replace the last fitted pair. [See the inverse-check tests](../tests/test_target_inverse.py).
+
 ### Why check the divisor as well as the answer?
 
 Suppose the fitted line in training units is `w x + b`. Decoding with

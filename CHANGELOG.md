@@ -63,6 +63,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `TransformedTargetRegressor` accepts `check_inverse` and warns when
+  a sampled target round trip fails. Disabling the outer check leaves a
+  supplied transformer's own policy unchanged (#167).
 - A matched-wheel [histogram study](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/histogram-matched.md)
   records seven frozen cases and native phase controls. The sampled-cut
   pilot remains experimental after a response regression (#667).
