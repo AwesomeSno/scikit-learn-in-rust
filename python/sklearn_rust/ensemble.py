@@ -1,5 +1,7 @@
 """Parallel forests with deterministic prediction order and optional out-of-bag scores."""
 import warnings
+from typing import Any
+
 import numpy as np
 
 from . import _native
@@ -9,19 +11,24 @@ from ._base import (_array, _Classifier, _Estimator, _estimator_type_of, _featur
 from ._histogram import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from ._members import _EnsembleMembers
 from ._voting import VotingClassifier, VotingRegressor
-from .tree import _class_weights, _minimum, _TreeClassification, _TreeRegression, _TreeSettings
+from .tree import (_class_weights, _Count, _CountOrFraction, _Features, _minimum, _Seed,
+                   _TreeClassification, _TreeRegression, _TreeSettings)
 
 
 class _Forest(_TreeSettings):
+    n_outputs_: int
     _allow_nan = True
     _factory = _native.Grove
     _params = ("n_estimators", "bootstrap", "oob_score", "max_samples") + tuple(
         p for p in _TreeSettings._params if p != "splitter"
     )
 
-    def __init__(self, n_estimators=100, *, criterion="squared_error", max_depth=None,
-                 min_samples_split=2, min_samples_leaf=1, max_features=1.0, min_impurity_decrease=0.0,
-                 bootstrap=True, oob_score=False, random_state=None, max_samples=None):
+    def __init__(self, n_estimators: _Count = 100, *, criterion: str | None = "squared_error",
+                 max_depth: _Count | None = None, min_samples_split: _CountOrFraction = 2,
+                 min_samples_leaf: _CountOrFraction = 1, max_features: _Features = 1.0,
+                 min_impurity_decrease: float = 0.0, bootstrap: bool | None = True,
+                 oob_score: bool = False, random_state: _Seed = None,
+                 max_samples: _CountOrFraction | None = None) -> None:
         super().__init__(criterion=criterion, splitter=self._splitter, max_depth=max_depth,
                          min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
                          max_features=max_features, random_state=random_state,
@@ -76,9 +83,12 @@ class RandomForestClassifier(_TreeClassification, _Forest):
     _features = "sqrt"
     _params = _Forest._params + ("class_weight",)
 
-    def __init__(self, n_estimators=100, *, criterion="gini", max_depth=None, min_samples_split=2,
-                 min_samples_leaf=1, max_features="sqrt", min_impurity_decrease=0.0, bootstrap=True,
-                 oob_score=False, random_state=None, class_weight=None, max_samples=None):
+    def __init__(self, n_estimators: _Count = 100, *, criterion: str | None = "gini",
+                 max_depth: _Count | None = None, min_samples_split: _CountOrFraction = 2,
+                 min_samples_leaf: _CountOrFraction = 1, max_features: _Features = "sqrt",
+                 min_impurity_decrease: float = 0.0, bootstrap: bool | None = True,
+                 oob_score: bool = False, random_state: _Seed = None, class_weight: Any = None,
+                 max_samples: _CountOrFraction | None = None) -> None:
         super().__init__(n_estimators, criterion=criterion, max_depth=max_depth,
                          min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
                          max_features=max_features, min_impurity_decrease=min_impurity_decrease,
@@ -104,9 +114,12 @@ class ExtraTreesClassifier(RandomForestClassifier):
     """Average randomized classification trees, by default without bootstrapping."""
     _splitter = "random"
 
-    def __init__(self, n_estimators=100, *, criterion="gini", max_depth=None, min_samples_split=2,
-                 min_samples_leaf=1, max_features="sqrt", min_impurity_decrease=0.0, bootstrap=False,
-                 oob_score=False, random_state=None, class_weight=None, max_samples=None):
+    def __init__(self, n_estimators: _Count = 100, *, criterion: str | None = "gini",
+                 max_depth: _Count | None = None, min_samples_split: _CountOrFraction = 2,
+                 min_samples_leaf: _CountOrFraction = 1, max_features: _Features = "sqrt",
+                 min_impurity_decrease: float = 0.0, bootstrap: bool | None = False,
+                 oob_score: bool = False, random_state: _Seed = None, class_weight: Any = None,
+                 max_samples: _CountOrFraction | None = None) -> None:
         super().__init__(n_estimators, criterion=criterion, max_depth=max_depth,
                          min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
                          max_features=max_features, min_impurity_decrease=min_impurity_decrease,
@@ -118,9 +131,12 @@ class ExtraTreesRegressor(RandomForestRegressor):
     """Average randomized regression trees, by default without bootstrapping."""
     _splitter = "random"
 
-    def __init__(self, n_estimators=100, *, criterion="squared_error", max_depth=None,
-                 min_samples_split=2, min_samples_leaf=1, max_features=1.0, min_impurity_decrease=0.0,
-                 bootstrap=False, oob_score=False, random_state=None, max_samples=None):
+    def __init__(self, n_estimators: _Count = 100, *, criterion: str | None = "squared_error",
+                 max_depth: _Count | None = None, min_samples_split: _CountOrFraction = 2,
+                 min_samples_leaf: _CountOrFraction = 1, max_features: _Features = 1.0,
+                 min_impurity_decrease: float = 0.0, bootstrap: bool | None = False,
+                 oob_score: bool = False, random_state: _Seed = None,
+                 max_samples: _CountOrFraction | None = None) -> None:
         super().__init__(n_estimators, criterion=criterion, max_depth=max_depth,
                          min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
                          max_features=max_features, min_impurity_decrease=min_impurity_decrease,
