@@ -1,0 +1,123 @@
+{
+  "architecture": "arm64",
+  "baseline_commit": "9442ad1eac455083de326d773289804f6e30f5e5",
+  "binary_sha256": {
+    "probe": "b7988aa02efbbe431bcbf7671e8a910e5e1ca4aa4113649131f6101ab01b3154",
+    "profile": "460d5b45e869ab776f402e90844b9455acb2181cb596cb12262df3de09f97c9b"
+  },
+  "build": "isolated cargo release, no default features",
+  "independent_reference": "1024 rational cases, 917 supported, 209 exact ties, 107 undefined",
+  "load_average_after": [
+    46.11474609375,
+    48.994140625,
+    42.29296875
+  ],
+  "load_average_before": [
+    48.10791015625,
+    49.45654296875,
+    42.3740234375
+  ],
+  "platform": "Darwin",
+  "process_wall_seconds": 9.406398292048834,
+  "record_sha256": "d05e1467ef8ac1c568e30e1a178fbadc02a80467278f268e1170f324eb2d4b2f",
+  "recorded_utc": "2026-12-28T11:07:23.937874+00:00",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "schema": "paired-ap-matched-manifest-v1",
+  "source_sha256": {
+    "Cargo.lock": "2ae17be0083ffa1221d55ac70b17776848d84d51a4ff2f02d08027645cdb7c1e",
+    "benchmarks/check_paired_ap.py": "06f631164016ebf32c654bfcc216136e72127785b37b15490a56cd9f92dfe0a8",
+    "benchmarks/validate_paired_ap_profile.py": "5e0cf867b4eb1765bb82a3ecce73e31338d6a52d2f533efc0cb3f96ef1d082ed",
+    "examples/paired_ap_probe.rs": "1ebf1c2bad1791026d151edef524edbb2c8681d0113bc812d9648ab7976dce93",
+    "examples/paired_ap_profile.rs": "adb2f35befd67329491ccd87619f7a8decc98f07ab2475f45c019be8351700d6",
+    "src/metrics.rs": "54ec3393928876536ac38a355dc1aa670c61c7864a819e2cda044346ddb01d95",
+    "src/metrics/average_precision_bootstrap.rs": "1419a28b5ba7afaa8fc74516f94f58a709ed67032c78d2d0077843d2b34e6876",
+    "tests/average_precision_bootstrap.rs": "81e4bfdd4f98bda97aff26d030ee6ac4fded53ef51d50934b6d566be8a673c60",
+    "tests/test_paired_ap_profile_validator.py": "76dc7cc92da976eecbfcc95a31701259fb7d683e9cb362a6fffbdc38e2d4091f"
+  },
+  "summary": {
+    "few": {
+      "draws": {
+        "cached": {
+          "cpu_ms": 12.2695,
+          "peak_bytes": 0.0,
+          "retained_bytes": 0.0,
+          "wall_ms": 14.641063
+        },
+        "paired_cpu_change_percent": -91.16039214974712,
+        "paired_wall_change_percent": -90.21610100185775,
+        "regression_flag": false,
+        "scalar": {
+          "cpu_ms": 139.268,
+          "peak_bytes": 12288.0,
+          "retained_bytes": 0.0,
+          "wall_ms": 183.8744375
+        },
+        "slower_rounds_either_clock": 0
+      },
+      "max_absolute_error": 8.881784197001252e-16,
+      "setup": {
+        "cached": {
+          "cpu_ms": 0.078,
+          "peak_bytes": 33536.0,
+          "retained_bytes": 21248.0,
+          "wall_ms": 0.0772295
+        },
+        "paired_cpu_change_percent": 3800.0,
+        "paired_wall_change_percent": 5220.9119952224755,
+        "regression_flag": true,
+        "scalar": {
+          "cpu_ms": 0.002,
+          "peak_bytes": 4096.0,
+          "retained_bytes": 4096.0,
+          "wall_ms": 0.001458
+        },
+        "slower_rounds_either_clock": 6
+      }
+    },
+    "many": {
+      "draws": {
+        "cached": {
+          "cpu_ms": 36.9955,
+          "peak_bytes": 0.0,
+          "retained_bytes": 0.0,
+          "wall_ms": 43.9361665
+        },
+        "paired_cpu_change_percent": -79.41476576860535,
+        "paired_wall_change_percent": -79.23510391066019,
+        "regression_flag": false,
+        "scalar": {
+          "cpu_ms": 182.2165,
+          "peak_bytes": 12288.0,
+          "retained_bytes": 0.0,
+          "wall_ms": 214.4444585
+        },
+        "slower_rounds_either_clock": 0
+      },
+      "max_absolute_error": 4.926614671774132e-16,
+      "setup": {
+        "cached": {
+          "cpu_ms": 0.0645,
+          "peak_bytes": 41472.0,
+          "retained_bytes": 29184.0,
+          "wall_ms": 0.0653125
+        },
+        "paired_cpu_change_percent": 3200.0,
+        "paired_wall_change_percent": 4165.0,
+        "regression_flag": true,
+        "scalar": {
+          "cpu_ms": 0.002,
+          "peak_bytes": 4096.0,
+          "retained_bytes": 4096.0,
+          "wall_ms": 0.0014375
+        },
+        "slower_rounds_either_clock": 6
+      }
+    }
+  },
+  "thread_caps": {
+    "omp": 1,
+    "openblas": 1,
+    "rayon": 1,
+    "veclib": 1
+  }
+}
