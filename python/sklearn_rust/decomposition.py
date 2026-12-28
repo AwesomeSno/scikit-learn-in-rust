@@ -17,8 +17,12 @@ _FastICA = TypeVar("_FastICA", bound="FastICA")
 _Factor = TypeVar("_Factor", bound="FactorAnalysis")
 _SparsePCA = TypeVar("_SparsePCA", bound="SparsePCA")
 _MiniSparsePCA = TypeVar("_MiniSparsePCA", bound="MiniBatchSparsePCA")
+_SparseCoder = TypeVar("_SparseCoder", bound="SparseCoder")
+_DictLearning = TypeVar("_DictLearning", bound="DictionaryLearning")
+_MiniDict = TypeVar("_MiniDict", bound="MiniBatchDictionaryLearning")
 _RandomState = int | np.integer[Any] | np.random.RandomState | None
 _Contrast = Callable[..., tuple[ArrayLike, ArrayLike]]
+_CodingAlgorithm = Literal["omp", "lars", "lasso_lars", "lasso_cd", "threshold"]
 
 
 class _ComponentNames(_Transformer):
@@ -183,6 +187,7 @@ class _Coding(_Transformer):
         "transform_algorithm", "transform_n_nonzero_coefs", "transform_alpha",
         "split_sign", "positive_code", "transform_max_iter",
     )
+    split_sign: bool
 
     def _options(self):
         budget = self.transform_n_nonzero_coefs
@@ -197,13 +202,13 @@ class _Coding(_Transformer):
             raise _not_fitted()
         return self.components_
 
-    def transform(self, X, y=None):
+    def transform(self, X: ArrayLike, y: object = None) -> NDArray[np.float64]:
         return _native.sparse_code(_array(X), self._atoms(), self._options(), False)
 
-    def inverse_transform(self, X):
+    def inverse_transform(self, X: ArrayLike) -> NDArray[np.float64]:
         return _native.sparse_code(_array(X), self._atoms(), self._options(), True)
 
-    def get_feature_names_out(self, input_features=None):
+    def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
         # A fixed dictionary can transform before fit, but input names require a fitted width.
         if not hasattr(self, "n_features_in_"):
             raise _not_fitted()
@@ -214,9 +219,16 @@ class _Coding(_Transformer):
 class SparseCoder(_Coding):
     """Encode rows against a fixed dictionary; no fitting is required."""
     _params = ("dictionary",) + _Coding._params
+    n_components_: int
 
-    def __init__(self, dictionary, *, transform_algorithm="omp", transform_n_nonzero_coefs=None,
-                 transform_alpha=None, split_sign=False, positive_code=False, transform_max_iter=1000):
+    if TYPE_CHECKING:
+        # Fitting accepts dense inputs and no additional fit parameters.
+        def fit_transform(self, X: ArrayLike, y: object = None) -> NDArray[np.float64]: ...  # type: ignore[override]
+
+    def __init__(self, dictionary: ArrayLike, *, transform_algorithm: _CodingAlgorithm = "omp",
+                 transform_n_nonzero_coefs: int | np.integer[Any] | None = None,
+                 transform_alpha: float | None = None, split_sign: bool = False, positive_code: bool = False,
+                 transform_max_iter: int | np.integer[Any] = 1000) -> None:
         self.dictionary = dictionary
         self.transform_algorithm, self.transform_alpha = transform_algorithm, transform_alpha
         self.transform_n_nonzero_coefs = transform_n_nonzero_coefs
@@ -226,7 +238,7 @@ class SparseCoder(_Coding):
     def _atoms(self):
         return _array(self.dictionary)
 
-    def fit(self, X, y=None):
+    def fit(self: _SparseCoder, X: ArrayLike, y: object = None) -> _SparseCoder:
         x, d = _array(X), self._atoms()
         if (x.ndim != 2 or d.ndim != 2 or not x.size or not d.size or x.shape[1] != d.shape[1]
                 or not np.isfinite(x).all() or not np.isfinite(d).all()):
@@ -239,11 +251,19 @@ class DictionaryLearning(_Coding):
     """Alternate L1 coding and constrained updates to a learned dictionary."""
     _params = ("n_components", "alpha", "max_iter", "tol", "fit_algorithm", "code_init",
                "dict_init", "random_state", "positive_dict") + _Coding._params
+    components_: NDArray[np.float64]
+    error_: list[float]
+    n_iter_: int
 
-    def __init__(self, n_components=None, *, alpha=1., max_iter=1000, tol=1e-8,
-                 fit_algorithm="lars", transform_algorithm="omp", transform_n_nonzero_coefs=None,
-                 transform_alpha=None, code_init=None, dict_init=None, split_sign=False,
-                 random_state=None, positive_code=False, positive_dict=False, transform_max_iter=1000):
+    def __init__(self, n_components: int | np.integer[Any] | None = None, *, alpha: float = 1.,
+                 max_iter: int | np.integer[Any] = 1000, tol: float = 1e-8,
+                 fit_algorithm: Literal["lars", "cd"] = "lars",
+                 transform_algorithm: _CodingAlgorithm = "omp",
+                 transform_n_nonzero_coefs: int | np.integer[Any] | None = None,
+                 transform_alpha: float | None = None, code_init: ArrayLike | None = None,
+                 dict_init: ArrayLike | None = None, split_sign: bool = False,
+                 random_state: _RandomState = None, positive_code: bool = False, positive_dict: bool = False,
+                 transform_max_iter: int | np.integer[Any] = 1000) -> None:
         self.n_components, self.alpha, self.max_iter, self.tol = n_components, alpha, max_iter, tol
         self.fit_algorithm, self.transform_algorithm = fit_algorithm, transform_algorithm
         self.transform_n_nonzero_coefs, self.transform_alpha = transform_n_nonzero_coefs, transform_alpha
@@ -252,7 +272,7 @@ class DictionaryLearning(_Coding):
         self.positive_code, self.positive_dict = positive_code, positive_dict
         self.transform_max_iter = transform_max_iter
 
-    def fit_transform(self, X, y=None):
+    def fit_transform(self, X: ArrayLike, y: object = None) -> NDArray[np.float64]:  # type: ignore[override]
         x = _array(X)
         settings, pair = _dictionary_options(self, self.fit_algorithm, self.code_init, self.dict_init)
         self.components_, z, self.error_ = _native.learn_dictionary(
@@ -260,7 +280,7 @@ class DictionaryLearning(_Coding):
         self.n_features_in_, self.n_iter_ = x.shape[1], len(self.error_)
         return z
 
-    def fit(self, X, y=None):
+    def fit(self: _DictLearning, X: ArrayLike, y: object = None) -> _DictLearning:
         self.fit_transform(X)
         return self
 
@@ -297,15 +317,22 @@ class SparsePCA(_Components):
 class MiniBatchDictionaryLearning(_ComponentNames):
     """Mini-batch dictionary learning."""
     _params = ("n_components", "alpha", "batch_size", "max_iter", "random_state")
+    n_components_: int
 
-    def __init__(self, n_components=None, *, alpha=1.0, batch_size=256, max_iter=1000, random_state=None):
+    if TYPE_CHECKING:
+        # Fitting accepts dense inputs and no additional fit parameters.
+        def fit_transform(self, X: ArrayLike, y: object = None) -> NDArray[np.float64]: ...  # type: ignore[override]
+
+    def __init__(self, n_components: int | np.integer[Any] | None = None, *, alpha: float = 1.0,
+                 batch_size: int | np.integer[Any] = 256, max_iter: int | np.integer[Any] = 1000,
+                 random_state: _RandomState = None) -> None:
         self.n_components = n_components
         self.alpha = alpha
         self.batch_size = batch_size
         self.max_iter = max_iter
         self.random_state = random_state
 
-    def fit(self, X, y=None):
+    def fit(self: _MiniDict, X: ArrayLike, y: object = None) -> _MiniDict:
         x = _array(X)
         k = x.shape[1] if self.n_components is None else _integer(self.n_components, "n_components", 1)
         model = _native.MiniBatchDict(
@@ -316,7 +343,7 @@ class MiniBatchDictionaryLearning(_ComponentNames):
         self.n_components_ = len(self.components_)
         return self._store(model, x)
 
-    def inverse_transform(self, X):
+    def inverse_transform(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().inverse(_array(X))
 
 

@@ -504,6 +504,12 @@ inputs are dense, while transforms also accept sparse queries. The
 [downstream caller](../benchmarks/sparse_pca_types.py) checks these
 types for Python 3.10 and 3.12.
 
+`SparseCoder`, `DictionaryLearning` and `MiniBatchDictionaryLearning`
+also expose typed constructors, fitted state and transforms. A fixed
+`SparseCoder` can transform before fitting, though feature names require
+a fit. The [dictionary caller](../benchmarks/dictionary_types.py) checks
+subclasses and both Python typing targets.
+
 The [restart checks](../tests/test_decomposition_state.py) require exact
 coordinates on the same build. For independent fits, the small kernel
 examples allow `1e-10` absolute error for rounding and sparse PCA allows
