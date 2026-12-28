@@ -151,14 +151,16 @@ smallest entity ID in its connected component:
 ```rust
 use sklearn_rust::model_selection::{endpoint_groups, group_k_fold};
 
-let origin = [10, 20, 30, 50, 60, 80];
-let destination = [20, 30, 40, 60, 70, 90];
-let groups = endpoint_groups(&origin, &destination)?;
-assert_eq!(groups, [10, 10, 10, 50, 50, 80]);
-assert!(group_k_fold(&groups, 4, 17).is_err()); // Only three components.
-let folds = group_k_fold(&groups, 3, 17)?;
-assert_eq!(folds.len(), 3);
-# Ok::<(), sklearn_rust::Error>(())
+fn main() -> sklearn_rust::Result<()> {
+    let origin = [10, 20, 30, 50, 60, 80];
+    let destination = [20, 30, 40, 60, 70, 90];
+    let groups = endpoint_groups(&origin, &destination)?;
+    assert_eq!(groups, [10, 10, 10, 50, 50, 80]);
+    assert!(group_k_fold(&groups, 4, 17).is_err()); // Only three components.
+    let folds = group_k_fold(&groups, 3, 17)?;
+    assert_eq!(folds.len(), 3);
+    Ok(())
+}
 ```
 
 Pass the same groups to `stratified_group_k_fold` when balancing labels.
