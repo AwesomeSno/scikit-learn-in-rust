@@ -39,6 +39,7 @@ libm = "0.2"
 serde = { version = "1", features = ["derive"], optional = true }
 ndarray = { version = "0.17", features = ["rayon"] }
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+num-bigint = "0.4"
 rayon = "1.11"
 rand = "0.9"
 murmur3 = "0.6"

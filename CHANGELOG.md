@@ -27,6 +27,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   reference and pool rows out of fold, and keep query items fixed across
   support masks. See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md)
   (#768, #769, #770).
+- Rust `PairedRegressionBootstrap` resamples whole items to compare MAE
+  and RMSE together at fixed predictions. It reports paired draws, joint
+  outcomes and [leave-one-item changes](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md#two-errors-on-the-same-items)
+  (#776).
 - Rust stacking estimators accept explicit train/test splits and can check
   that each group stays in one test fold. See the [nested validation example](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/bounded-folds.md#keeping-repeated-readings-together)
   (#774).
