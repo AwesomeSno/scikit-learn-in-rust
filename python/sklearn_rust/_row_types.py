@@ -1,7 +1,8 @@
 """Dense and sparse row inputs shared by estimators."""
-from typing import Protocol
+from typing import Literal, Protocol
 
-from numpy.typing import ArrayLike
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 
 class _SparseRows(Protocol):
@@ -12,4 +13,15 @@ class _SparseRows(Protocol):
     def tocsr(self) -> object: ...
 
 
+class _CSR(_SparseRows, Protocol):
+    @property
+    def format(self) -> Literal["csr"]: ...
+
+    @property
+    def nnz(self) -> int: ...
+
+    def toarray(self) -> NDArray[np.generic]: ...
+
+
 _Rows = ArrayLike | _SparseRows
+_DenseOrCSR = NDArray[np.generic] | _CSR
