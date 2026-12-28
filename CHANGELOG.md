@@ -9,6 +9,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust `CrossedPairedRegressionBootstrap` compares fixed forecasts while
+  independently resampling two group axes over observed intersections. See
+  the [method and limits](https://dmoliveira.github.io/scikit-learn-in-rust/research/crossed-regression-bootstrap.md)
+  (#814).
 - Rust `PairedStratifiedRateBootstrap` compares pooled rates using paired
   whole-group draws within strata, retaining undefined draws. See the
   [method and limits](https://dmoliveira.github.io/scikit-learn-in-rust/research/paired-stratified-rates.md)
