@@ -1,7 +1,8 @@
 //! Pool fixed forecast errors by item, then resample the items together.
+use super::binary_units::{common_unit, integer, mean, scaled};
 use super::cluster_bootstrap::{sampled, validate_counts};
 use crate::{Result, Vector};
-use libm::{frexp, scalbn};
+use libm::scalbn;
 use num_bigint::{BigInt, Sign};
 use std::{cmp::Ordering, collections::BTreeMap};
 
@@ -70,34 +71,11 @@ impl RegressionBootstrapReport {
     }
 }
 
-// Each finite input is exactly an integer times a power of two. Use the
-// finest unit present in this sample; ordinary small integers stay small.
-// Exact totals make ties and row permutations independent of summation order.
-fn parts(x: f64) -> (i64, i32) {
-    let (fraction, exponent) = frexp(x);
-    let m = (fraction * (1_u64 << 53) as f64) as i64;
-    let zeros = m.trailing_zeros().min(53);
-    (m >> zeros, exponent - 53 + zeros as i32)
-}
-
 #[derive(Default, Debug)]
 struct Totals {
     rows: usize,
     absolute_gap: BigInt,
     squared: [BigInt; 2],
-}
-
-// Scale only the high bits for conversion to f64. The integer itself may
-// be far outside the floating-point range, even for an ordinary mean.
-fn scaled(x: &BigInt, exponent: i32) -> f64 {
-    let shift = x.bits().saturating_sub(63) as usize;
-    let high = u64::try_from(x.magnitude() >> shift).unwrap();
-    let value = scalbn(high as f64, exponent + shift as i32);
-    if x.sign() == Sign::Minus {
-        -value
-    } else {
-        value
-    }
 }
 
 impl Totals {
@@ -118,8 +96,7 @@ impl Totals {
 
     fn change(&self, unit: i32) -> Result<RegressionChange> {
         let n = self.rows as f64;
-        let bits = self.absolute_gap.bits() as i32;
-        let mae = scalbn(scaled(&self.absolute_gap, -bits) / n, unit + bits);
+        let mae = mean(&self.absolute_gap, unit, self.rows);
         let [a, b] = &self.squared;
         let gap = a - b;
         // sqrt(A/n) - sqrt(B/n) = ((A-B)/n) / (sqrt(A/n) + sqrt(B/n)).
@@ -143,7 +120,7 @@ impl Totals {
 
     #[cold]
     fn check_limit(&self, unit: i32, mae: f64, rmse: f64) -> Result<RegressionChange> {
-        let limit = BigInt::from((1_u64 << 53) - 1) << (971 - unit) as usize;
+        let limit = integer(f64::MAX, unit);
         let absolute = &limit * self.rows;
         let squared = &absolute * limit;
         let [a, b] = &self.squared;
@@ -199,26 +176,14 @@ impl PairedRegressionBootstrap {
         if y.is_empty() || [incumbent.len(), candidate.len(), keys.len()] != [y.len(); 3] {
             return Err("expected one target, two forecasts and one item key per row");
         }
-        // MAX = (2^53 - 1) * 2^971 must also have an integral representation.
-        let mut unit = 971;
-        for &x in y.iter().chain(incumbent).chain(candidate) {
-            if !x.is_finite() {
-                return Err("expected finite targets and forecasts");
-            }
-            if x != 0. {
-                unit = unit.min(parts(x).1);
-            }
-        }
-        let integer = |x| {
-            let (m, e) = parts(x);
-            BigInt::from(m) << (e - unit).max(0) as usize
-        };
+        let unit = common_unit(y.iter().chain(incumbent).chain(candidate).copied())
+            .ok_or("expected finite targets and forecasts")?;
         let mut by_item = BTreeMap::<_, Totals>::new();
         for (i, &key) in keys.iter().enumerate() {
             let item = by_item.entry(key).or_default();
-            let target = integer(y[i]);
-            let a = integer(incumbent[i]) - &target;
-            let b = integer(candidate[i]) - target;
+            let target = integer(y[i], unit);
+            let a = integer(incumbent[i], unit) - &target;
+            let b = integer(candidate[i], unit) - target;
             item.rows += 1;
             item.squared[0] += &a * &a;
             item.squared[1] += &b * &b;

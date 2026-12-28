@@ -6,6 +6,7 @@ mod batch_errors;
 mod binary_calibration;
 mod binary_log_loss;
 mod binary_ranking;
+mod binary_units;
 mod class_scores;
 mod classification_stats;
 mod cluster_bootstrap;
@@ -19,6 +20,7 @@ mod probability;
 mod regression_bootstrap;
 mod regression_stats;
 mod rolling_error_rank;
+mod sign_flip;
 mod top_k;
 mod weighted_ranking;
 #[cfg(feature = "full")]
@@ -61,6 +63,7 @@ pub mod native {
         mean_absolute_percentage_error, mean_pinball_loss, r2_score,
     };
     pub use super::rolling_error_rank::RollingErrorRank;
+    pub use super::sign_flip::SignFlipReport;
     pub use super::top_k::top_k_accuracy_score;
     pub use super::weighted_ranking::{
         BinaryThresholdCounts, average_precision_score_with_sample_weight, binary_threshold_counts,
