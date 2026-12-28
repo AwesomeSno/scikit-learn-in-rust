@@ -1,4 +1,5 @@
 """Describe fitted column order and invert branches with known loss semantics."""
+from numbers import Real
 from typing import Any, Literal, NamedTuple, overload
 
 import numpy as np
@@ -49,6 +50,20 @@ class _ColumnInverse:
     lineage_: tuple[ColumnLineage, ...]
     transformers_: list[tuple[str, Any, list[int]]]
     n_features_in_: int
+    transformer_weights: dict[str, float] | None
+
+    def _branch_weight(self, name):
+        weights = self.transformer_weights
+        if weights is None:
+            return None
+        if not isinstance(weights, dict):
+            raise ValueError("transformer_weights must be a dictionary or None")
+        if name not in weights:
+            return None
+        value = weights[name]
+        if not isinstance(value, Real) or not np.isfinite(value):
+            raise ValueError(f"Expected a finite scalar weight for branch {name!r}")
+        return value
 
     @staticmethod
     def _column_lineage(fitted, blocks):
@@ -103,6 +118,11 @@ class _ColumnInverse:
             kind = branch.capability
             if kind == "drop" or not branch.inputs:
                 continue
+            weight = self._branch_weight(branch.name)
+            if weight == 0:
+                for col in branch.inputs:
+                    reasons.setdefault(col, f"{branch.name!r} has zero weight")
+                continue
             if kind == "unsupported":
                 for col in branch.inputs:
                     reasons.setdefault(col, f"{branch.name!r} has no verified inverse")
@@ -112,6 +132,17 @@ class _ColumnInverse:
                 # Native CSR needs positive width. A zero-width branch
                 # still encodes a baseline, but needs no indicator storage.
                 block = block.toarray()
+            if weight is not None and weight != 1:
+                if hasattr(block, "tocsr"):
+                    # Sparse scalar division can multiply by a rounded
+                    # reciprocal: 49 * (1 / 49) is not an exact indicator.
+                    indicators = block.tocsr(copy=True)
+                    indicators.data = indicators.data / weight
+                    block = indicators
+                elif kind == "passthrough" and block.dtype.kind in "iu" and isinstance(weight, (int, np.integer)):
+                    block = block // weight
+                else:
+                    block = block / weight
             ambiguous = None
             lost = None
             if kind == "onehot":

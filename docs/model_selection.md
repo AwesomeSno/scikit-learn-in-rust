@@ -29,6 +29,20 @@ The fitted `sparse_output_` decision applies to later queries, even if
 every ID is unknown. `FeatureUnion` returns CSR whenever any branch is
 sparse. [Try the weighted, mixed and wide examples](../tests/test_full_coverage.py).
 
+**Can the input itself be sparse?** Yes. Python `ColumnTransformer` indexes
+sparse columns in CSR and gives each branch a sparse slice. Choose steps
+that accept sparse input, including the remainder. For example, centering
+would change implicit zeros, so use `StandardScaler(with_mean=False)`.
+Setting `n_jobs=2` allows two branches to run concurrently during fitting
+and transformation. Output order still follows the list of branches.
+The default runs serially. Use `verbose=True` to see each completed fit.
+
+`transformer_weights={"scaled": 0.5, "remainder": -2}` halves the output
+of `scaled` and multiplies the remaining columns by −2. `transform` reads
+the current weights. Use those same weights for `inverse_transform`.
+With a zero weight, request `partial=True` to recover the other fields.
+[Compare sparse inputs, branch weights and recovery](../tests/test_column_transformer.py).
+
 **What happens to unselected columns?** Python `ColumnTransformer` drops
 them by default. Set `remainder="passthrough"` to append their original
 values or `remainder=StandardScaler()` to append scaled values. If the
@@ -1032,6 +1046,21 @@ prefers `predict_proba`, as in scikit-learn 1.10, and falls back to
 `decision_function`. Margins go straight to the curve. Isotonic calibration
 uses probabilities directly. The wrapper defaults to logistic regression;
 pass the same base classifier on both sides for a paired comparison.
+
+In Python, `ensemble=True` keeps one model per fold. `ensemble=False`
+collects exactly one held-out response per row in the original row
+order, calibrates those responses together and refits the base on all
+rows. With six positives and six negatives, for example, the pooled
+Platt targets are `7/8` and `1/8`. The final refit supplies predictions
+only after the curve is fixed. For repeated measurements, pass a
+group-aware splitter and `fit(X, y, groups=ids)`.
+
+The default `"auto"` averages the fold models unless the classifier
+is a `FrozenEstimator`. In that case it pools the calibration rows
+and keeps the frozen fit. Use a separate calibration set that the
+frozen classifier has never seen. `n_jobs` bounds concurrent fold
+fits and defaults to serial execution. With a sparse-capable base
+classifier, training and held-out features stay sparse.
 
 The [wrapper checks](../tests/test_calibration.py) exercise the example,
 reversed class columns, probabilities and margins. Rust's

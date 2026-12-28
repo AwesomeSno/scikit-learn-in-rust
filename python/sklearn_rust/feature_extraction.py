@@ -1,14 +1,14 @@
 """Vocabulary models, configurable TF-IDF, feature hashing and image patches."""
 from collections.abc import Callable, Hashable, Iterable, Mapping, MutableMapping
 from numbers import Integral, Number
-from typing import Any, Literal, Protocol, SupportsIndex, TypeVar, overload
+from typing import Any, SupportsIndex, TypeVar, overload
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from . import _native
 from ._base import _check_real, _Estimator, _features, _integer, _not_fitted, _seed, _Transformer, _unpack
-from ._row_types import _Rows, _SparseRows
+from ._row_types import _DenseOrCSR, _Rows
 from ._text_analysis import WORD_PATTERN, _DocumentAnalysis
 from ._vocabulary import _declared_terms, _Text
 from .preprocessing import Normalizer, _OneToOne
@@ -179,19 +179,6 @@ _Record = TypeVar("_Record", bound=MutableMapping[Any, Any])
 _Mappings = Mapping[Any, object] | Iterable[Mapping[Any, object]]
 
 
-class _DictionaryCSR(_SparseRows, Protocol):
-    @property
-    def format(self) -> Literal["csr"]: ...
-
-    @property
-    def nnz(self) -> int: ...
-
-    def toarray(self) -> NDArray[np.generic]: ...
-
-
-_Encoded = NDArray[np.generic] | _DictionaryCSR
-
-
 def _expanded_record(row, separator, *, fit_only=False, legacy=False, integer=None, known=None):
     """Map categorical values to numeric indicators; repeated tags count."""
     result = {}
@@ -347,12 +334,12 @@ class DictVectorizer(_Estimator):
     def fit(self: _Dictionary, X: _Mappings, y: object = None) -> _Dictionary:
         return self._finish(*self._encode(X, _native.DictVec, fitting=True))
 
-    def fit_transform(self, X: _Mappings, y: object = None) -> _Encoded:
+    def fit_transform(self, X: _Mappings, y: object = None) -> _DenseOrCSR:
         (model, encoded), names, tokens = self._encode(
             X, _native.DictVec.fit_transform, self.sparse, fitting=True)
         return self._finish(model, names, tokens, encoded)
 
-    def transform(self, X: _Mappings) -> _Encoded:
+    def transform(self, X: _Mappings) -> _DenseOrCSR:
         encoded, _, _ = self._encode(X, self._fitted().transform, self.sparse)
         return self._output(encoded, self._columns)
 
