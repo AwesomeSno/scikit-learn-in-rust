@@ -23,6 +23,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 - Rust `GroupedRidge` fits a trend with a shared error per bench. The
   `survival` module builds discrete risk sets and converts hazards to
   survival curves (#766, #767).
+- `GroupedRidge::fit_conditional` estimates training-only offsets for
+  [future device readings](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md#future-readings-from-known-devices).
+  New devices use the population trend. A mask identifies each fallback (#784).
 - Rust callers can resample paired AUC differences by group, rank
   reference and pool rows out of fold, and keep query items fixed across
   support masks. See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md)

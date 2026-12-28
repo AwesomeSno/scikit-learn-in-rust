@@ -1,6 +1,6 @@
 //! Pool fixed forecast errors by item, then resample the items together.
-use super::binary_units::{common_unit, integer, mean, scaled};
 use super::cluster_bootstrap::{sampled, validate_counts};
+use crate::binary_units::{common_unit, integer, mean, scaled};
 use crate::{Result, Vector};
 use libm::scalbn;
 use num_bigint::{BigInt, Sign};
