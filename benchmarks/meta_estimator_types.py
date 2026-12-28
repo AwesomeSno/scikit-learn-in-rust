@@ -85,7 +85,7 @@ def check() -> None:
     assert_type(dual.dual_coef_, NDArray[np.float64])
     assert_type(dual.predict(q), NDArray[np.float64])
     assert_type(dual.score(x, y), float)
-    target = assert_type(Target(Dual()).fit(x, y), Target)
+    target = assert_type(Target(Dual(), check_inverse=False).fit(x, y), Target)
     assert_type(target.predict(q), NDArray[Any])
     assert_type(target.score(x, y), float)
 
@@ -145,6 +145,7 @@ def check() -> None:
         Columns([], n_jobs="two")  # type: ignore[arg-type]
         columns.transform()  # type: ignore[call-arg]
         Union([], n_jobs="two")  # type: ignore[arg-type]
+        Target(check_inverse="yes")  # type: ignore[arg-type]
         union.transform()  # type: ignore[call-arg]
 
 

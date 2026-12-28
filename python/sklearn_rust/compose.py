@@ -1,5 +1,6 @@
 """Meta-estimators for column-wise transformations and target transformations."""
 import numbers
+import warnings
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
@@ -237,15 +238,17 @@ class TransformedTargetRegressor(_Regressor, _Estimator):
     A new transformer and regressor replace the fitted pair only after both
     succeed. Pass a fitted estimator as a template to reuse its configuration.
     """
-    _params = ("regressor", "transformer", "func", "inverse_func")
+    _params = ("regressor", "transformer", "func", "inverse_func", "check_inverse")
 
     def __init__(self, regressor: Any = None, *, transformer: Any = None,
                  func: Callable[[NDArray[np.float64]], Any] | None = None,
-                 inverse_func: Callable[[NDArray[np.float64]], Any] | None = None) -> None:
+                 inverse_func: Callable[[NDArray[np.float64]], Any] | None = None,
+                 check_inverse: bool | np.bool_ = True) -> None:
         self.regressor = regressor
         self.transformer = transformer
         self.func = func
         self.inverse_func = inverse_func
+        self.check_inverse = check_inverse
 
     def _regressor(self):
         if self.regressor is not None:
@@ -262,18 +265,27 @@ class TransformedTargetRegressor(_Regressor, _Estimator):
         return tags
 
     def fit(self: _TargetT, X: _Rows, y: ArrayLike) -> _TargetT:
+        if not isinstance(self.check_inverse, (bool, np.bool_)):
+            raise ValueError("check_inverse must be a Boolean")
         targets, vector = _responses(y)
         if self.transformer is None:
             if (self.func is None) != (self.inverse_func is None):
                 raise ValueError("Provide both func and inverse_func, or neither")
             # Keep the inverse paired with this fit even after set_params.
-            transformer = FunctionTransformer(self.func, self.inverse_func, validate=True)
+            transformer = FunctionTransformer(self.func, self.inverse_func, validate=True,
+                                              check_inverse=self.check_inverse)
         else:
             if self.func is not None or self.inverse_func is not None:
                 raise ValueError("Use either transformer or func and inverse_func")
             transformer = _fresh_estimator(self.transformer)
         # Use the fitted mapping, not a training-only fit_transform shortcut.
         transformer.fit(targets)
+        if self.check_inverse:
+            sample = targets[::max(1, targets.shape[0] // 10)]
+            if not np.allclose(sample, transformer.inverse_transform(transformer.transform(sample))):
+                warnings.warn("The provided functions or transformer are not strictly inverse of each other. "
+                              "If you are sure you want to proceed regardless, set 'check_inverse=False'",
+                              UserWarning, stacklevel=2)
         yt = transformer.transform(targets)
         if vector and yt.ndim == 2 and yt.shape[1] == 1:
             yt = yt[:, 0]
