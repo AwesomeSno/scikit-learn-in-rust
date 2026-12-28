@@ -69,6 +69,9 @@ The [raw recording](paired-ap-matched-v1.jsonl) and
 individual calls, hashes and environment. Their SHA-256 digests are
 `d05e1467ef8ac1c568e30e1a178fbadc02a80467278f268e1170f324eb2d4b2f`
 and `e0cf0f582c7a741bd05b366c50ab6f0ab51c9ddc7427a5c1815d8a391d3716cf`.
+The recorded source bytes are preserved in commit
+`40a1f9f27eebfc45fb7d54ee5c2b30d8cf79a4c6`; verify the source pins against
+that snapshot rather than a later checkout whose sources may have changed.
 The run used Rust 1.100.1 on
 macOS arm64, with Rayon, OpenBLAS, OpenMP and Accelerate limited to one
 thread. The one-minute load average was about 48.1 at the start and 46.1 at
@@ -76,8 +79,14 @@ the end; elapsed results deserve cautious interpretation and quieter-host
 replication.
 
 ```sh
-python benchmarks/verify_paired_ap_manifest.py \
-  docs/research/paired-ap-matched-v1.jsonl docs/research/paired-ap-matched-v1-manifest.json
+# Use a fresh path for the original source snapshot.
+git worktree add --detach "$AP_PROFILE_SOURCE_DIR" 40a1f9f27eebfc45fb7d54ee5c2b30d8cf79a4c6
+(
+  cd "$AP_PROFILE_SOURCE_DIR"
+  python benchmarks/verify_paired_ap_manifest.py \
+    docs/research/paired-ap-matched-v1.jsonl docs/research/paired-ap-matched-v1-manifest.json
+)
+
 python benchmarks/validate_paired_ap_profile.py docs/research/paired-ap-matched-v1.jsonl
 cargo build --release --locked --example paired_ap_profile --example paired_ap_probe
 RAYON_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \

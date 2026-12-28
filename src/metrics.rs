@@ -16,6 +16,7 @@ mod group_auc;
 mod kappa;
 mod log_error;
 mod matthews;
+mod paired_rate_bootstrap;
 pub mod pairwise;
 mod probability;
 mod regression_bootstrap;
@@ -61,6 +62,9 @@ pub mod native {
         LogErrorStats, mean_squared_log_error, root_mean_squared_log_error,
     };
     pub use super::matthews::matthews_corrcoef;
+    pub use super::paired_rate_bootstrap::{
+        PairedStratifiedRateBootstrap, StratifiedRateBootstrapReport,
+    };
     pub use super::probability::{ProbabilityLoss, probability_loss};
     pub use super::regression_bootstrap::{
         PairedRegressionBootstrap, RegressionBootstrapReport, RegressionChange,
