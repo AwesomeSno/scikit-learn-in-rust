@@ -2,11 +2,19 @@
 import itertools
 import numbers
 import sys
+from typing import Any, TypeVar
+
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from . import _native
 from ._base import _array, _Classifier, _fresh_estimator, _not_fitted, _seed, _tags_of
 from ._members import _ordered_map, _workers
+from ._row_types import _Rows
+
+_Rest = TypeVar("_Rest", bound="OneVsRestClassifier")
+_Pairs = TypeVar("_Pairs", bound="OneVsOneClassifier")
+_Codes = TypeVar("_Codes", bound="OutputCodeClassifier")
 
 
 def _binary_response(model, x):
@@ -23,7 +31,9 @@ def _binary_response(model, x):
 
 
 class _Multiclass(_Classifier):
-    n_jobs = None  # Wrappers saved before independent fits could run in parallel.
+    classes_: NDArray[Any]
+    estimators_: list[Any]
+    n_jobs: int | np.integer[Any] | None = None  # Default for previously saved wrappers.
     _sparse_input = property(lambda self: _tags_of(self.estimator).input_tags.sparse)
 
     def _query(self, X):
@@ -38,14 +48,15 @@ class OneVsRestClassifier(_Multiclass):
     ``n_jobs`` bounds concurrent fits; -1 uses all CPUs. Positive ``verbose``
     reports each fitted class on stderr, or stdout from level 50.
     """
-    verbose = 0
+    verbose: int | np.integer[Any] | np.bool_ = 0
 
-    def __init__(self, estimator, *, n_jobs=None, verbose=0):
+    def __init__(self, estimator: Any, *, n_jobs: int | np.integer[Any] | None = None,
+                 verbose: int | np.integer[Any] | np.bool_ = 0) -> None:
         self.estimator = estimator
         self.n_jobs = n_jobs
         self.verbose = verbose
 
-    def fit(self, X, y):
+    def fit(self: _Rest, X: _Rows, y: ArrayLike) -> _Rest:
         x = self._numeric_rows(X)
         classes, codes = self._labels(y)
         if len(codes) != x.shape[0]:
@@ -65,14 +76,14 @@ class OneVsRestClassifier(_Multiclass):
         self.n_features_in_ = x.shape[1]
         return self
 
-    def predict_proba(self, X):
+    def predict_proba(self, X: _Rows) -> NDArray[Any]:
         x = self._query(X)
         probs = np.column_stack([m.predict_proba(x)[:, 1] for m in self.estimators_])
         denom = probs.sum(axis=1, keepdims=True)
         denom[denom == 0] = 1.0
         return probs / denom
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[Any]:
         x = self._query(X)
         if hasattr(self.estimators_[0], "predict_proba"):
             scores = np.column_stack([m.predict_proba(x)[:, 1] for m in self.estimators_])
@@ -92,11 +103,11 @@ class OneVsOneClassifier(_Multiclass):
     pair fits (default serial, -1 for all CPUs).
     """
 
-    def __init__(self, estimator, *, n_jobs=None):
+    def __init__(self, estimator: Any, *, n_jobs: int | np.integer[Any] | None = None) -> None:
         self.estimator = estimator
         self.n_jobs = n_jobs
 
-    def fit(self, X, y):
+    def fit(self: _Pairs, X: _Rows, y: ArrayLike) -> _Pairs:
         x = self._numeric_rows(X)
         classes, codes = self._labels(y)
         if len(codes) != x.shape[0]:
@@ -117,7 +128,7 @@ class OneVsOneClassifier(_Multiclass):
         self.n_features_in_ = x.shape[1]
         return self
 
-    def decision_function(self, X):
+    def decision_function(self, X: _Rows) -> NDArray[np.float64]:
         """Adjusted votes per class, or just the larger class for binary data."""
         x = self._query(X)
 
@@ -132,7 +143,7 @@ class OneVsOneClassifier(_Multiclass):
         scores = _native.pairwise_decisions(x.shape[0], len(self.classes_), responses())
         return scores[:, 0] if scores.shape[1] == 1 else scores
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[Any]:
         scores = self.decision_function(X)
         indices = (scores > .5).astype(np.intp) if scores.ndim == 1 else scores.argmax(axis=1)
         return self.classes_[indices]
@@ -163,7 +174,11 @@ class OutputCodeClassifier(_Multiclass):
     bounds concurrent bit fits (default serial, -1 for all CPUs).
     """
 
-    def __init__(self, estimator, *, code_size=1.5, random_state=None, n_jobs=None):
+    code_book_: NDArray[np.float64]
+
+    def __init__(self, estimator: Any, *, code_size: float = 1.5,
+                 random_state: int | np.integer[Any] | np.random.RandomState | None = None,
+                 n_jobs: int | np.integer[Any] | None = None) -> None:
         self.estimator = estimator
         self.code_size = code_size
         self.random_state = random_state
@@ -186,7 +201,7 @@ class OutputCodeClassifier(_Multiclass):
         draws = (np.random if rng is None else rng).uniform(size=(count, int(width)))
         return np.where(draws > .5, 1., -1. if signed else 0.)
 
-    def fit(self, X, y):
+    def fit(self: _Codes, X: _Rows, y: ArrayLike) -> _Codes:
         x = self._numeric_rows(X)
         classes, codes = self._labels(y)
         if len(codes) != x.shape[0]:
@@ -204,7 +219,7 @@ class OutputCodeClassifier(_Multiclass):
         self.n_features_in_ = x.shape[1]
         return self
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[Any]:
         x = self._query(X)
         responses = (_binary_response(model, x) for model in self.estimators_)
         return self.classes_[_native.decode_output_codes(x.shape[0], self.code_book_, responses)]

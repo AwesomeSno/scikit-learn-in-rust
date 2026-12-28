@@ -34,7 +34,11 @@ def test_independent_jobs_keep_class_pair_bit_and_column_order(name, as_sparse):
     template, x, y, opts = example(name)
     cls = getattr(rust, name)
     ref = getattr(multioutput if name.startswith("Multi") else multiclass, name)
-    assert inspect.signature(cls) == inspect.signature(ref)
+
+    def signature(factory):
+        return [(p.name, p.kind, p.default) for p in inspect.signature(factory).parameters.values()]
+
+    assert signature(cls) == signature(ref)
     if as_sparse:
         x = sparse.coo_array(x)
     serial = cls(template, **opts).fit(x, y)
