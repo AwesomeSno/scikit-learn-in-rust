@@ -1,18 +1,32 @@
 """Multioutput regression, classification, and chained predictions."""
 import numpy as np
 
-from ._base import _array, _Estimator, _fresh_estimator, _not_fitted, _Regressor, _seed
+from ._base import (_array, _Estimator, _fresh_estimator, _not_fitted, _Regressor,
+                    _seed, _stack_blocks, _tags_of)
 
 
 def _fit_outputs(estimator, x, targets):
-    if x.ndim != 2 or not x.size:
-        raise ValueError("Expected a nonempty feature matrix")
-    if targets.ndim != 2 or not targets.shape[1] or len(targets) != len(x):
+    if targets.ndim != 2 or not targets.shape[1] or len(targets) != x.shape[0]:
         raise ValueError("Expected a target matrix with one row per sample and at least one column")
     return [_fresh_estimator(estimator).fit(x, column) for column in targets.T]
 
 
-class MultiOutputRegressor(_Regressor, _Estimator):
+class _Outputs(_Estimator):
+    _sparse_input = property(lambda self: _tags_of(self.estimator).input_tags.sparse)
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        tags.target_tags.single_output = False
+        tags.target_tags.multi_output = True
+        return tags
+
+    def _query(self, X):
+        if not hasattr(self, "estimators_"):
+            raise _not_fitted()
+        return self._numeric_rows(X, self.n_features_in_)
+
+
+class MultiOutputRegressor(_Regressor, _Outputs):
     """Multi target regression."""
     _params = ("estimator",)
 
@@ -20,13 +34,13 @@ class MultiOutputRegressor(_Regressor, _Estimator):
         self.estimator = estimator
 
     def fit(self, X, y):
-        x = _array(X)
+        x = self._numeric_rows(X)
         self.estimators_ = _fit_outputs(self.estimator, x, _array(y))
         self.n_features_in_ = x.shape[1]
         return self
 
     def predict(self, X):
-        x = _array(X)
+        x = self._query(X)
         return np.column_stack([m.predict(x) for m in self.estimators_])
 
 
@@ -34,7 +48,7 @@ def _subset_accuracy(pred, y):
     return float(np.mean(np.all(pred == np.asarray(y), axis=1)))
 
 
-class MultiOutputClassifier(_Estimator):
+class MultiOutputClassifier(_Outputs):
     """Multi target classification."""
     _estimator_type = "classifier"
     _requires_y = True
@@ -44,7 +58,7 @@ class MultiOutputClassifier(_Estimator):
         self.estimator = estimator
 
     def fit(self, X, Y):
-        x = _array(X)
+        x = self._numeric_rows(X)
         estimators = _fit_outputs(self.estimator, x, np.asarray(Y))
         self.classes_ = [m.classes_ for m in estimators]
         self.estimators_ = estimators
@@ -52,18 +66,19 @@ class MultiOutputClassifier(_Estimator):
         return self
 
     def predict(self, X):
-        x = _array(X)
+        x = self._query(X)
         return np.column_stack([m.predict(x) for m in self.estimators_])
 
     def predict_proba(self, X):
-        x = _array(X)
+        x = self._query(X)
         return [m.predict_proba(x) for m in self.estimators_]
 
     def score(self, X, y):
         return _subset_accuracy(self.predict(X), y)
 
 
-class _ChainBase(_Estimator):
+class _ChainBase(_Outputs):
+    _sparse_input = property(lambda self: _tags_of(self.base_estimator).input_tags.sparse)
     _params = ("base_estimator", "order", "random_state")
 
     def __init__(self, base_estimator, *, order=None, random_state=None):
@@ -93,11 +108,9 @@ class _ChainBase(_Estimator):
         return order.astype(np.intp)
 
     def fit(self, X, Y):
-        x = _array(X)
+        x = self._numeric_rows(X)
         y_arr = np.asarray(Y)
-        if x.ndim != 2 or not x.size:
-            raise ValueError("Expected a nonempty feature matrix")
-        if y_arr.ndim != 2 or not y_arr.shape[1] or len(y_arr) != len(x):
+        if y_arr.ndim != 2 or not y_arr.shape[1] or len(y_arr) != x.shape[0]:
             raise ValueError("Y must be 2D with one row per sample and at least one target")
         order = self._order(y_arr.shape[1])
         estimators = []
@@ -106,22 +119,20 @@ class _ChainBase(_Estimator):
             target = y_arr[:, j]
             estimators.append(_fresh_estimator(self.base_estimator).fit(aug, target))
             if len(estimators) < len(order):
-                aug = np.column_stack([aug, target])
+                aug = _stack_blocks([aug, target[:, None]], x.shape[0])
         # A fitted prefix cannot predict the remaining target columns.
         self.order_, self.estimators_, self.n_features_in_ = order, estimators, x.shape[1]
         return self
 
     def predict(self, X):
-        if not hasattr(self, "estimators_"):
-            raise _not_fitted()
-        x = _array(X)
-        out = np.zeros((len(x), len(self.order_)), dtype=np.float64)
+        x = self._query(X)
+        out = np.zeros((x.shape[0], len(self.order_)), dtype=np.float64)
         aug = x
         for step, (j, m) in enumerate(zip(self.order_, self.estimators_, strict=True)):
             pred = m.predict(aug)
             out[:, j] = pred
             if step + 1 < len(self.order_):
-                aug = np.column_stack([aug, pred])
+                aug = _stack_blocks([aug, out[:, j:j + 1]], x.shape[0])
         return out
 
 
