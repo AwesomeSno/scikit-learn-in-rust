@@ -418,6 +418,10 @@ The [Lean proof](../proofs/Baselines.lean) `mirrored_fourth_gap` gives
 the identity in integer units. The [restart tests](../tests/test_kernel_state.py)
 compare both updates with fresh scikit-learn fits on all four rows.
 
+For separate sensor cycles, [fitted covariance log coordinates](research/covariance-log-coordinates.md)
+use a calibration-only arithmetic reference and preserve Frobenius inner
+products. Fit that reference inside each group-held-out fold.
+
 ### What does a prediction need?
 
 - Fit `EmpiricalCovariance` on `[1, 10]`, `[2, 20]`, `[3, 30]`. The

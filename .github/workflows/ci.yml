@@ -80,6 +80,7 @@ jobs:
       - run: cargo test --locked --example prequential_lesson
       - run: cargo test --locked --features full,serde
       - run: cargo test --locked -p sklearn-cli
+      - run: cargo run --locked --example covariance_log_folds
       - run: cargo run --locked --example workflow --features full
       - run: cargo xtask catalog
       - run: cargo xtask reliability
@@ -121,6 +122,18 @@ jobs:
         run: |
           uv run --no-project python -c 'from sklearn_rust import _native; assert not hasattr(_native, "FerroSvc")'
           uv run --no-project pytest -q tests
+      - name: Check out covariance profile source snapshot
+        uses: actions/checkout@v7
+        with:
+          ref: 39c5611abacc0fd5c845343cf888a468aefe6a11
+          path: .covariance-log-profile-source
+          persist-credentials: false
+      - name: Check covariance log coordinates against NumPy
+        run: |
+          cargo build --locked --example covariance_log_probe
+          uv run --no-project python -B benchmarks/check_covariance_log.py --exe target/debug/examples/covariance_log_probe
+          uv run --no-project python -B .covariance-log-profile-source/benchmarks/verify_covariance_log_profile.py \
+            docs/research/covariance-log-profile-v1.json docs/research/covariance-log-profile-v1-manifest.json
       - name: Check operation fixtures, snapshots and rejection stages
         run: uv run --no-project python benchmarks/test_operations.py
       - name: Check all three forecast pilots, answer logs and frozen thresholds offline

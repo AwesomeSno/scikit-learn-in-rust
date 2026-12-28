@@ -1,0 +1,60 @@
+{
+  "base_revision": "554fd77986b00fb85b0bf4c6ef2b4fa2be0ab76f",
+  "environment": {
+    "build": "release/default",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "cpu_model": "Apple M5 Pro",
+    "load_average_after": [
+      15.52392578125,
+      14.111328125,
+      16.89697265625
+    ],
+    "load_average_before": [
+      15.52392578125,
+      14.111328125,
+      16.89697265625
+    ],
+    "numpy": "2.3.5",
+    "recorded_utc": "2026-12-28T21:16:46Z",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "sampling": "six in-process calls after warm-up",
+    "target": "aarch64-apple-darwin",
+    "thread_limits": {
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "RAYON_NUM_THREADS": "1",
+      "VECLIB_MAXIMUM_THREADS": "1"
+    }
+  },
+  "recording_sha256": "3b295c8b5df56dfd3dea0d0e8bb13ff3ef85eb0dbd29faa4a51b67909c3302d2",
+  "schema": 1,
+  "source_sha256": {
+    "Cargo.lock": "2ae17be0083ffa1221d55ac70b17776848d84d51a4ff2f02d08027645cdb7c1e",
+    "Cargo.toml": "8bd270dd81548576065ad5891748bf48efebbfbf53223f3e57ff96f3b196e04e",
+    "benchmarks/check_covariance_log.py": "2a172c25b5a05d73118ccb82c90dd85200a64379ffb4f67f523eb331cb70d10e",
+    "benchmarks/record_covariance_log_profile.py": "167013b07f5aba6a17b7b16a9a348f508f4e3c128a4793b5861b6adf30e6ef48",
+    "benchmarks/verify_covariance_log_profile.py": "de6cf1b2b9cd4e02d7f17e6b98d26ae40f149fde629e5d53beef1048e4e7c3a4",
+    "examples/covariance_log_folds.rs": "644fb92d066b052b027fbe16e777ea3c0900b4ddfcb8435349786f59dec21066",
+    "examples/covariance_log_probe.rs": "045ae88fdb3e46c9a3bbb6c034ae56782a0287df1fbd66028ab5430521713bc2",
+    "examples/covariance_log_profile.rs": "c4032d4ce623b4f4c04cbd0ae669d63abf0570d17d7d3fec2d9f54e0c52ade96",
+    "src/covariance.rs": "6b83c788667ecb228e15df6f343bb810ca51c2d68c5eea17312542bd48195d21",
+    "src/covariance/log_coordinates.rs": "af70c676de7ab3e9819394587861e230c62193e8ac072dc8dbb2b4c98e25f039",
+    "src/lib.rs": "e04d12134b0aae916d8b270569ce46edb40f3ee9e6fd07c6b480cb373a1d83fb",
+    "tests/covariance_log.rs": "cd357d8b2dc22b53426dfb8f4914a59025700c7a90fa4818e48348a370f0618c",
+    "tests/test_covariance_log_profile.py": "8ebc8caa147f80c8915c49945625e03f4e7970dad8904dfbb454896aff045185"
+  },
+  "summary": {
+    "fit": {
+      "cpu_median_ns": 73000.0,
+      "peak_max_bytes": 2080,
+      "retained_max_bytes": 400,
+      "wall_median_ns": 71937.5
+    },
+    "transform_reused_workspace": {
+      "cpu_median_ns": 137500.0,
+      "peak_max_bytes": 5440,
+      "retained_max_bytes": 4800,
+      "wall_median_ns": 141354.0
+    }
+  }
+}
