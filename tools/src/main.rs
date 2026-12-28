@@ -29,6 +29,7 @@ Usage: cargo xtask <command>
   lessons                           Run Rust lessons and check the interactive viewer
   notebooks [--write]               Run Rust notebooks and check or refresh saved charts
   live                              Compare the published playbook with this checkout
+  live --file PATH                  Recheck one published file (partial verification)
   figures [--write] [ID ...]        Export PNGs and WebP previews from the staged lab
   cover [--write]                   Render the README banner from the staged playbook
   terrain [--write]                 Check or render the initial wireframe SVG
@@ -221,6 +222,7 @@ fn main() -> Result<()> {
             notebooks::build(Path::new("target/notebooks"), args.len() == 2)
         }
         ["live"] => playbook::live(),
+        ["live", "--file", path] => playbook::live_file(path),
         ["cover"] | ["cover", "--write"] => playbook::cover(args.len() == 2),
         ["figures", "--write", ids @ ..] => playbook::figures(ids, true),
         ["figures", ids @ ..] => playbook::figures(ids, false),

@@ -3526,7 +3526,22 @@ fn check_streams(browser: &mut Browser, url: &str, files: &str) -> Result<()> {
     browser.eval(
         "el('feed').value='traffic'; el('feed').dispatchEvent(new Event('change')); return true",
     )?;
-    let downloads = [
+    let downloads = stream_downloads();
+    let archive = super::root()?.join(files).join("streams");
+    for &path in downloads {
+        let expected = fs::read(archive.join(path)).with_context(|| format!("reading {path}"))?;
+        check_stream_download(browser, path, &expected)?;
+    }
+    check_pilot_links(browser)?;
+    println!(
+        "Verified three replays, three pilots, half-hour omissions, holdout, traffic lookback, warning times, forecast bands, change probabilities, recent histories, Gaussian likelihoods, Ridge blend, drift, deliveries, alarms, load, window pairs, simultaneous control, trial charts, paired timings and {} downloads at 1280, 390 and 320 px",
+        downloads.len()
+    );
+    Ok(())
+}
+
+fn stream_downloads() -> &'static [&'static str] {
+    &[
         "SCORES.md",
         "replication.json",
         "capture/replay-72d8c14.json",
@@ -3584,12 +3599,10 @@ fn check_streams(browser: &mut Browser, url: &str, files: &str) -> Result<()> {
         "paced/windows.jsonl",
         "optimized/windows.jsonl",
         "unpaced/windows.jsonl",
-    ];
-    let archive = super::root()?.join(files).join("streams");
-    for path in downloads {
-        let expected = fs::read(archive.join(path)).with_context(|| format!("reading {path}"))?;
-        check_stream_download(browser, path, &expected)?;
-    }
+    ]
+}
+
+fn check_pilot_links(browser: &mut Browser) -> Result<()> {
     let link = browser.eval(
         "el('pilot-horizon').value='5';
          el('pilot-group').value='transitions';
@@ -3619,10 +3632,6 @@ fn check_streams(browser: &mut Browser, url: &str, files: &str) -> Result<()> {
         )?;
         ensure!(state == expected, "pilot permalink did not preserve cohort");
     }
-    println!(
-        "Verified three replays, three pilots, half-hour omissions, holdout, traffic lookback, warning times, forecast bands, change probabilities, recent histories, Gaussian likelihoods, Ridge blend, drift, deliveries, alarms, load, window pairs, simultaneous control, trial charts, paired timings and {} downloads at 1280, 390 and 320 px",
-        downloads.len()
-    );
     Ok(())
 }
 
@@ -3665,6 +3674,7 @@ fn check_stream_download(browser: &mut Browser, path: &str, expected: &[u8]) -> 
         .as_str()
         .with_context(|| format!("missing or misdirected stream download: {path}"))?;
     check_published_digest(browser, url, &sha256(expected))
+        .map_err(|e| anyhow::anyhow!("streams/{path}: {e:#}"))
 }
 
 #[test]
@@ -4154,32 +4164,42 @@ pub fn lessons() -> Result<()> {
     Ok(())
 }
 
-fn check_published_file(browser: &mut Browser, filename: &str, local: &str) -> Result<()> {
-    let expected =
-        sha256(&fs::read(super::root()?.join(local)).with_context(|| format!("reading {local}"))?);
-    check_published_digest(browser, filename, &expected)
+fn local_digest(local: &str) -> Result<String> {
+    Ok(sha256(
+        &fs::read(super::root()?.join(local)).with_context(|| format!("reading {local}"))?,
+    ))
 }
 
 fn check_published_digest(browser: &mut Browser, filename: &str, expected: &str) -> Result<()> {
     #[derive(serde::Deserialize)]
     enum Read {
         Digest(String),
-        Http { status: u16, retry_after: bool },
+        Http {
+            status: u16,
+            retry_after: Option<String>,
+        },
+        Rejected(String),
     }
 
     let request = format!(
         r#"
-        const r=await fetch({},{{cache:'no-store'}});
-        if(!r.ok) return {{Http:{{status:r.status,retry_after:r.headers.has('Retry-After')}}}};
-        const hash=await crypto.subtle.digest('SHA-256',await r.arrayBuffer());
+        let bytes;
+        try {{
+            const r=await fetch({},{{cache:'no-store'}});
+            if(!r.ok) return {{Http:{{status:r.status,retry_after:r.headers.get('Retry-After')}}}};
+            bytes=await r.arrayBuffer();
+        }} catch (error) {{
+            return {{Rejected:String(error)}};
+        }}
+        const hash=await crypto.subtle.digest('SHA-256',bytes);
         return {{Digest:Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')}};
     "#,
         json!(filename)
     );
     let mut fetch = || -> Result<Read> {
-        let response = browser
-            .eval(&request)
-            .with_context(|| format!("fetching published {filename}"))?;
+        let response = browser.eval(&request).with_context(|| {
+            format!("checking published {filename}, expected SHA-256 {expected}")
+        })?;
         Ok(serde_json::from_value(response)?)
     };
     // Re-read just this file once, never a digest mismatch or a server's
@@ -4187,7 +4207,7 @@ fn check_published_digest(browser: &mut Browser, filename: &str, expected: &str)
     let mut response = fetch()?;
     if let Read::Http {
         status: status @ 502..=504,
-        retry_after: false,
+        retry_after: None,
     } = response
     {
         eprintln!("HTTP {status} for {filename}; retrying this file once");
@@ -4196,7 +4216,20 @@ fn check_published_digest(browser: &mut Browser, filename: &str, expected: &str)
     }
     let actual = match response {
         Read::Digest(hash) => hash,
-        Read::Http { status, .. } => anyhow::bail!("HTTP {status} for published {filename}"),
+        Read::Http {
+            status,
+            retry_after,
+        } => {
+            let delay = retry_after
+                .map(|value| format!("; Retry-After: {value}"))
+                .unwrap_or_default();
+            anyhow::bail!(
+                "HTTP {status} for published {filename}{delay}; expected SHA-256 {expected}"
+            )
+        }
+        Read::Rejected(message) => anyhow::bail!(
+            "browser fetch rejected for published {filename}: {message}; expected SHA-256 {expected}"
+        ),
     };
     ensure!(
         actual == expected,
@@ -4218,7 +4251,14 @@ fn published_file_recovery() -> Result<()> {
         (vec![200], false, 1, Some("SHA-256")),
         (vec![404], false, 1, Some("HTTP 404")),
         (vec![429], false, 1, Some("HTTP 429")),
-        (vec![503], true, 1, Some("HTTP 503")),
+        (
+            vec![503],
+            true,
+            1,
+            Some("HTTP 503 for published viewer.js; Retry-After: 60"),
+        ),
+        (vec![0], false, 1, Some("browser fetch rejected")),
+        (vec![502, 0], false, 2, Some("browser fetch rejected")),
     ] {
         browser.eval(&format!(
             r#"
@@ -4228,6 +4268,7 @@ fn published_file_recovery() -> Result<()> {
             window.fetch = async (file, options) => {{
                 if(options.cache!=='no-store') throw Error('unexpected cache policy');
                 const status = statuses[window.calls++];
+                if (status === 0) throw new TypeError('Failed to fetch');
                 if (status === 200 && {}) return window.originalFetch(file, options);
                 const headers = {} ? {{'Retry-After':'60'}} : {{}};
                 return new Response('wrong bytes', {{status, headers}});
@@ -4236,9 +4277,16 @@ fn published_file_recovery() -> Result<()> {
             error.is_none(),
             delay
         ))?;
-        let result = check_published_file(&mut browser, "viewer.js", "docs/viewer.js");
+        let expected = published_digest("viewer.js")?;
+        let result = check_published_digest(&mut browser, "viewer.js", &expected);
         if let Some(message) = error {
-            ensure!(result.unwrap_err().to_string().contains(message));
+            let diagnostic = result.unwrap_err().to_string();
+            ensure!(
+                diagnostic.contains(message)
+                    && diagnostic.contains("viewer.js")
+                    && diagnostic.contains(&expected),
+                "{diagnostic}"
+            );
         } else {
             result?;
         }
@@ -4247,11 +4295,8 @@ fn published_file_recovery() -> Result<()> {
     Ok(())
 }
 
-pub fn live() -> Result<()> {
-    let mut browser = Browser::launch()?;
-    browser.resize(1280, 850, 1.)?;
-    browser.open("https://dmoliveira.github.io/scikit-learn-in-rust/#models/kernel-pca")?;
-    let ids = gallery(&mut browser)?;
+fn inventory() -> Result<Vec<(String, String)>> {
+    let mut paths = Vec::new();
     for filename in [
         "estimators.json",
         "index.html",
@@ -4430,7 +4475,7 @@ pub fn live() -> Result<()> {
         "streams/optimized/report.json",
         "streams/unpaced/report.json",
     ] {
-        check_published_file(&mut browser, filename, &format!("docs/{filename}"))?;
+        paths.push((filename.to_owned(), format!("docs/{filename}")));
     }
     for entry in fs::read_dir(super::root()?.join("docs/research"))? {
         let entry = entry?;
@@ -4439,13 +4484,86 @@ pub fn live() -> Result<()> {
         if dir.starts_with("benchatlas-") && entry.path().join("screen.jsonl").is_file() {
             for file in ["screen.jsonl", "report.md"] {
                 let filename = format!("research/{dir}/{file}");
-                check_published_file(&mut browser, &filename, &format!("docs/{filename}"))?;
+                paths.push((filename.clone(), format!("docs/{filename}")));
             }
         }
     }
     for (id, _) in BOOKS {
         let filename = format!("notebooks/{id}.ipynb");
-        check_published_file(&mut browser, &filename, &filename)?;
+        paths.push((filename.clone(), filename));
+    }
+    Ok(paths)
+}
+
+fn published_digest(path: &str) -> Result<String> {
+    // Resolve only names the full audit uses, before opening the browser.
+    if let Some(file) = path.strip_prefix("streams/") {
+        if file.starts_with("timing-") && file.ends_with(".txt") {
+            return timings::expected(&super::root()?.join("docs/streams"), file);
+        }
+        if stream_downloads().contains(&file) {
+            return local_digest(&format!("docs/{path}"));
+        }
+    }
+    let (_, local) = inventory()?
+        .into_iter()
+        .find(|(name, _)| name == path)
+        .with_context(|| format!("not in the published inventory: {path}"))?;
+    local_digest(&local)
+}
+
+#[test]
+fn recheck_uses_the_published_inventory() -> Result<()> {
+    for path in [
+        "research/lloyd-products-resident.jsonl",
+        "streams/timing-constant.txt",
+        "streams/series/traffic.csv",
+        "research/benchatlas-v9/screen.jsonl",
+    ] {
+        assert_eq!(
+            published_digest(path)?,
+            local_digest(&format!("docs/{path}"))?
+        );
+    }
+    let notebook = format!("notebooks/{}.ipynb", BOOKS[0].0);
+    assert_eq!(published_digest(&notebook)?, local_digest(&notebook)?);
+    for path in [
+        "../Cargo.toml",
+        "streams/timing-unknown.txt",
+        "/viewer.js",
+        "https://example.com",
+        "viewer.js?other",
+        "streams/../viewer.js",
+    ] {
+        assert!(published_digest(path).is_err(), "{path}");
+    }
+    Ok(())
+}
+
+const PAGES: &str = "https://dmoliveira.github.io/scikit-learn-in-rust/";
+
+pub fn live_file(path: &str) -> Result<()> {
+    let expected = published_digest(path)?;
+    let mut browser = Browser::launch()?;
+    // Establish the Pages origin without loading the interactive gallery.
+    let page = if path == "style.css" {
+        "viewer.css"
+    } else {
+        "style.css"
+    };
+    browser.open(&format!("{PAGES}{page}"))?;
+    check_published_digest(&mut browser, path, &expected)?;
+    println!("Partial verification: {path} SHA-256 {expected} matches this checkout");
+    Ok(())
+}
+
+pub fn live() -> Result<()> {
+    let mut browser = Browser::launch()?;
+    browser.resize(1280, 850, 1.)?;
+    browser.open(&format!("{PAGES}#models/kernel-pca"))?;
+    let ids = gallery(&mut browser)?;
+    for (filename, local) in inventory()? {
+        check_published_digest(&mut browser, &filename, &local_digest(&local)?)?;
     }
     let count = browser.eval("return document.querySelectorAll('.lessons button').length")?;
     ensure!(
