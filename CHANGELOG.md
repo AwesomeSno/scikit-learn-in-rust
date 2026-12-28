@@ -9,6 +9,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust survival concordance reports comparable, concordant, discordant and
+  tied pairs within strata, including supported-only and complete-coverage
+  summaries. See the [worked example](docs/research/grouped-statistics.md#do-risks-rank-events-within-each-fleet) (#803).
 - Rust `PairedBalancedAccuracyBootstrap` compares fixed predictions while
   resampling whole groups, retaining the original class set and reporting
   undefined draws. See the [worked example](docs/research/balanced-bootstrap.md) (#797).

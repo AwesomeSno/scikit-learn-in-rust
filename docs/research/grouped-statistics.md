@@ -102,6 +102,62 @@ the fit and predictions unchanged. `survival_curve` sums `ln(1-h)` using
 fractions above give survival 5/6, 5/8 and 5/16. A hazard of one makes
 survival zero at that and all subsequent horizons.
 
+## Do risks rank events within each fleet?
+
+`survival::harrell_concordance` compares fixed predictions for an observed
+event with later observations. An event and a censor at the same time are
+also comparable; two events at the same time are not. Equal predictions,
+including the two signs of zero, receive half credit. Select
+`RiskDirection::HigherIsEarlier` when larger predictions mean earlier events,
+or `LowerIsEarlier` for the opposite convention. Durations must be finite and
+nonnegative and predictions finite. Unlike `RiskSet`, this ranking statistic
+also accepts an event at time zero.
+
+`within_stratum_concordance` reports each fleet in ascending key order,
+including fleets with no comparable pairs. Its macro mean gives each
+**supported** fleet one vote; its pair-weighted mean gives every comparable
+within-fleet pair one vote. Neither compares pairs across fleets. Call
+`require_complete()` to reject a report with any unsupported fleet. Counts
+use `u128`; reported scores are rounded to `f64`.
+
+In the [checked example](../../examples/stratified_concordance.rs), the first
+fleet has seven comparable pairs, five concordant and one tied, for 11/14.
+The second has two comparable pairs and scores zero. The supported-only
+mean is 11/28, while the pair-weighted score is 11/18. A third fleet has
+no pairs, so the example reports the supported-only mean but rejects it
+when complete coverage is requested.
+
+The implementation sorts and sweeps tied times using a rank-count tree:
+O(n log n) time and O(n) storage, with no pair matrix. The
+[direct pair tests](../../tests/survival_concordance.rs) include 2,000
+heavily tied generated cases. An optional
+[independent check](../../benchmarks/check_concordance.py), using lifelines
+0.30.0, compared 4,307 supported strata from another 2,000 generated
+cases against direct pairs within 1e-12.
+
+The [scale example](../../examples/concordance_scale.rs) generates 100,000
+rows in memory: 4,999,950,000 pooled pairs and 4,950,000 pairs within
+1,000 strata. One unoptimized local run took 0.046 seconds of wall time for
+the pooled sweep and 0.058 seconds for the stratified sweep; peak process RSS
+was 14,532,608 bytes including inputs and both reports. These are single-run
+sanity checks, not portable speed or memory guarantees.
+
+With lifelines 0.30.0 installed in an isolated Python environment, replay
+the checks without saving the generated rows:
+
+```sh
+cargo build --locked --example concordance_probe --example concordance_scale
+python benchmarks/check_concordance.py target/debug/examples/concordance_probe
+target/debug/examples/concordance_scale
+```
+
+On macOS, run the last command under `/usr/bin/time -l` to inspect peak
+process RSS; the example itself reports the two sweep times.
+
+Concordance describes the order of fixed predictions on the observed
+comparable pairs. It does not correct for censoring bias or capture
+uncertainty from training or choosing a checkpoint.
+
 ## Two rankings on the same groups
 
 `metrics::PairedAucBootstrap::new` accepts binary labels, two finite score
