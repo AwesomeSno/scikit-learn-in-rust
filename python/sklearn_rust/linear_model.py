@@ -1,7 +1,7 @@
 """Linear regression and classification with dense or sparse prediction."""
 import warnings
 from numbers import Integral, Real
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -15,7 +15,23 @@ from ._stochastic import Perceptron, SGDClassifier, SGDOneClassSVM, SGDRegressor
 from .model_selection import _native_cv, _PROBABILITY_LOSSES, _ranking_score, _RANKING_METRICS
 
 _L = TypeVar("_L", bound="_Linear")
+_LeastSquares = TypeVar("_LeastSquares", bound="LinearRegression")
+_Huber = TypeVar("_Huber", bound="HuberRegressor")
+_Quantile = TypeVar("_Quantile", bound="QuantileRegressor")
+_Consensus = TypeVar("_Consensus", bound="RANSACRegressor")
+_TheilSen = TypeVar("_TheilSen", bound="TheilSenRegressor")
 _R = TypeVar("_R", bound="Ridge")
+_RidgeCV = TypeVar("_RidgeCV", bound="RidgeCV")
+_Bayes = TypeVar("_Bayes", bound="BayesianRidge")
+_ARD = TypeVar("_ARD", bound="ARDRegression")
+_GLM = TypeVar("_GLM", bound="_Generalized")
+_Net = TypeVar("_Net", bound="ElasticNet")
+_NetCV = TypeVar("_NetCV", bound="ElasticNetCV")
+_Pursuit = TypeVar("_Pursuit", bound="OrthogonalMatchingPursuit")
+_PursuitCV = TypeVar("_PursuitCV", bound="OrthogonalMatchingPursuitCV")
+_Path = TypeVar("_Path", bound="_Angle")
+_PathCV = TypeVar("_PathCV", bound="LarsCV")
+_PathIC = TypeVar("_PathIC", bound="LassoLarsIC")
 _Margin = TypeVar("_Margin", bound="RidgeClassifier")
 _MarginCV = TypeVar("_MarginCV", bound="RidgeClassifierCV")
 _Logit = TypeVar("_Logit", bound="LogisticRegression")
@@ -26,6 +42,9 @@ _QUERY_VALUES = 1 << 19
 
 
 class _Linear(_Regressor, _Estimator):
+    coef_: NDArray[np.float64]
+    intercept_: float | NDArray[np.float64]
+
     def _linear(self: _L, model: Any, x: Any) -> _L:
         weights, self.intercept_ = model.parameters()
         self.coef_ = np.asarray(weights)
@@ -47,11 +66,12 @@ class LinearRegression(_Linear):
     _sparse_input = property(lambda self: not self.positive)
     _params = ("fit_intercept", "tol", "positive")
 
-    def __init__(self, *, fit_intercept=True, tol=1e-6, positive=False):
+    def __init__(self, *, fit_intercept: bool = True, tol: float = 1e-6, positive: bool = False) -> None:
         self.fit_intercept, self.tol = fit_intercept, tol
         self.positive = positive
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _LeastSquares, X: _Rows, y: ArrayLike,
+            sample_weight: ArrayLike | None = None) -> _LeastSquares:
         if not isinstance(self.positive, (bool, np.bool_)):
             raise ValueError("positive must be boolean")
         if self.positive and hasattr(X, "tocsr"):
@@ -72,12 +92,14 @@ class HuberRegressor(_Linear):
     _sparse_input = True
     _params = ("epsilon", "max_iter", "alpha", "warm_start", "fit_intercept", "tol")
 
-    def __init__(self, *, epsilon=1.35, max_iter=100, alpha=.0001, warm_start=False,
-                 fit_intercept=True, tol=1e-5):
+    outliers_: NDArray[np.bool_]
+
+    def __init__(self, *, epsilon: float = 1.35, max_iter: int = 100, alpha: float = .0001,
+                 warm_start: bool = False, fit_intercept: bool = True, tol: float = 1e-5) -> None:
         self.epsilon, self.max_iter, self.alpha = epsilon, max_iter, alpha
         self.warm_start, self.fit_intercept, self.tol = warm_start, fit_intercept, tol
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _Huber, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> _Huber:
         x = _features(X)
         previous = getattr(self, "_model", None) if self.warm_start else None
         settings = (self.epsilon, self.alpha, self.fit_intercept, _integer(self.max_iter, "max_iter", 1), self.tol)
@@ -96,11 +118,12 @@ class QuantileRegressor(_Linear):
     _sparse_input = True
     _params = ("quantile", "alpha", "fit_intercept", "max_iter", "tol")
 
-    def __init__(self, *, quantile=.5, alpha=1., fit_intercept=True, max_iter=10000, tol=1e-10):
+    def __init__(self, *, quantile: float = .5, alpha: float = 1., fit_intercept: bool = True,
+                 max_iter: int = 10000, tol: float = 1e-10) -> None:
         self.quantile, self.alpha, self.fit_intercept = quantile, alpha, fit_intercept
         self.max_iter, self.tol = max_iter, tol
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _Quantile, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> _Quantile:
         x = _features(X)
         settings = (self.quantile, self.alpha, self.fit_intercept, _integer(self.max_iter, "max_iter", 1), self.tol)
         w = None if sample_weight is None else _array(sample_weight)
@@ -117,15 +140,19 @@ class RANSACRegressor(_Regressor, _Estimator):
     _params = ("estimator", "min_samples", "residual_threshold", "max_trials", "max_skips",
                "stop_n_inliers", "stop_score", "stop_probability", "loss", "random_state")
 
-    def __init__(self, estimator=None, *, min_samples=None, residual_threshold=None, max_trials=100,
-                 max_skips=np.inf, stop_n_inliers=np.inf, stop_score=np.inf, stop_probability=.99,
-                 loss="absolute_error", random_state=None):
+    inlier_mask_: NDArray[np.bool_]
+    estimator_: LinearRegression
+
+    def __init__(self, estimator: LinearRegression | None = None, *, min_samples: float | None = None,
+                 residual_threshold: float | None = None, max_trials: int = 100, max_skips: float = np.inf,
+                 stop_n_inliers: float = np.inf, stop_score: float = np.inf, stop_probability: float = .99,
+                 loss: str = "absolute_error", random_state: int | np.random.RandomState | None = None) -> None:
         self.estimator, self.min_samples = estimator, min_samples
         self.residual_threshold, self.max_trials, self.max_skips = residual_threshold, max_trials, max_skips
         self.stop_n_inliers, self.stop_score = stop_n_inliers, stop_score
         self.stop_probability, self.loss, self.random_state = stop_probability, loss, random_state
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _Consensus, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> _Consensus:
         if self.estimator is not None and type(self.estimator) is not LinearRegression:
             raise ValueError("The native RANSAC estimator must be LinearRegression")
         if self.loss not in ("absolute_error", "squared_error"):
@@ -150,7 +177,7 @@ class RANSACRegressor(_Regressor, _Estimator):
         self.estimator_ = estimator._linear(model, x)
         return self._store(self.estimator_, x)
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[np.float64]:
         return self._fitted().predict(X)
 
 
@@ -158,13 +185,14 @@ class TheilSenRegressor(_Linear):
     """Spatial median of exhaustive or reproducibly sampled least-squares solutions."""
     _params = ("fit_intercept", "max_subpopulation", "n_subsamples", "max_iter", "tol", "random_state")
 
-    def __init__(self, *, fit_intercept=True, max_subpopulation=1e4, n_subsamples=None,
-                 max_iter=300, tol=1e-3, random_state=None):
+    def __init__(self, *, fit_intercept: bool = True, max_subpopulation: float = 1e4,
+                 n_subsamples: int | None = None, max_iter: int = 300, tol: float = 1e-3,
+                 random_state: int | np.random.RandomState | None = None) -> None:
         self.fit_intercept, self.max_subpopulation = fit_intercept, max_subpopulation
         self.n_subsamples, self.max_iter, self.tol = n_subsamples, max_iter, tol
         self.random_state = random_state
 
-    def fit(self, X, y):
+    def fit(self: _TheilSen, X: ArrayLike, y: ArrayLike) -> _TheilSen:
         x = _array(X)
         if not np.isfinite(self.max_subpopulation) or self.max_subpopulation < 1:
             raise ValueError("max_subpopulation must be at least one")
@@ -268,8 +296,8 @@ class RidgeCV(_RidgeGrid, _Linear):
     _sparse_input = True
     _params = ("alphas", "fit_intercept", "cv", "store_cv_results", "alpha_per_target")
 
-    def __init__(self, alphas=(.1, 1., 10.), *, fit_intercept=True, cv=None,
-                 store_cv_results=False, alpha_per_target=False):
+    def __init__(self, alphas: ArrayLike = (.1, 1., 10.), *, fit_intercept: bool = True, cv: Any = None,
+                 store_cv_results: bool = False, alpha_per_target: bool = False) -> None:
         self.alphas, self.fit_intercept, self.cv = alphas, fit_intercept, cv
         self.store_cv_results, self.alpha_per_target = store_cv_results, alpha_per_target
 
@@ -278,7 +306,8 @@ class RidgeCV(_RidgeGrid, _Linear):
         tags.target_tags.multi_output = True
         return tags
 
-    def fit(self, X, y, sample_weight=None, *, groups=None):
+    def fit(self: _RidgeCV, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None,
+            *, groups: ArrayLike | None = None) -> _RidgeCV:
         if y is None:
             raise ValueError(f"{type(self).__name__} requires y to be passed, but the target y is None")
         design = self._checked_matrix(X)
@@ -294,7 +323,7 @@ class RidgeCV(_RidgeGrid, _Linear):
         self._results(results, single)
         return self._linear(model, x)
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[np.float64]:
         return self._fitted().predict(_features(self._checked_matrix(X, self.n_features_in_)))
 
 
@@ -448,7 +477,13 @@ class RidgeClassifierCV(_RidgeGrid, _RidgeLabels):
         return self._store_margins(model, x, classes)
 
 
+_MeanAndStd = tuple[NDArray[np.float64], NDArray[np.float64]]
+
+
 class _Bayesian(_Regressor, _Estimator):
+    coef_: NDArray[np.float64]
+    intercept_: float
+    scores_: NDArray[np.float64]
     _params: tuple[str, ...] = (
         "max_iter", "tol", "alpha_1", "alpha_2", "lambda_1", "lambda_2", "compute_score", "fit_intercept",
     )
@@ -475,13 +510,22 @@ class _Bayesian(_Regressor, _Estimator):
         return self._store(model, x)
 
     @property
-    def sigma_(self):
+    def sigma_(self) -> NDArray[np.float64]:
         """Materialize the active covariance only when requested."""
         if not hasattr(self, "_model"):
             raise AttributeError("Call fit before reading sigma_")
         return self._model.covariance()
 
-    def predict(self, X, return_std=False):
+    @overload
+    def predict(self, X: ArrayLike, return_std: Literal[False] = False) -> NDArray[np.float64]: ...
+
+    @overload
+    def predict(self, X: ArrayLike, return_std: Literal[True]) -> _MeanAndStd: ...
+
+    @overload
+    def predict(self, X: ArrayLike, return_std: bool) -> NDArray[np.float64] | _MeanAndStd: ...
+
+    def predict(self, X: ArrayLike, return_std: bool = False) -> NDArray[np.float64] | _MeanAndStd:
         mean, std = self._fitted().predict(_array(X), return_std)
         return (mean, std) if return_std else mean
 
@@ -490,13 +534,16 @@ class BayesianRidge(_Bayesian):
     """Learn one regularizer and estimate observation and coefficient uncertainty."""
     _params = _Bayesian._params + ("alpha_init", "lambda_init")
 
-    def __init__(self, *, max_iter=300, tol=1e-3, alpha_1=1e-6, alpha_2=1e-6,
-                 lambda_1=1e-6, lambda_2=1e-6, alpha_init=None, lambda_init=None,
-                 compute_score=False, fit_intercept=True):
+    lambda_: float
+
+    def __init__(self, *, max_iter: int = 300, tol: float = 1e-3, alpha_1: float = 1e-6,
+                 alpha_2: float = 1e-6, lambda_1: float = 1e-6, lambda_2: float = 1e-6,
+                 alpha_init: float | None = None, lambda_init: float | None = None,
+                 compute_score: bool = False, fit_intercept: bool = True) -> None:
         super().__init__(max_iter, tol, alpha_1, alpha_2, lambda_1, lambda_2, compute_score, fit_intercept)
         self.alpha_init, self.lambda_init = alpha_init, lambda_init
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _Bayes, X: ArrayLike, y: ArrayLike, sample_weight: ArrayLike | None = None) -> _Bayes:
         return self._fit(X, y, (self.alpha_init, self.lambda_init, None), sample_weight)
 
 
@@ -504,13 +551,15 @@ class ARDRegression(_Bayesian):
     """Learn and prune per-feature precisions by automatic relevance determination."""
     _params = _Bayesian._params + ("threshold_lambda",)
 
-    def __init__(self, *, max_iter=300, tol=1e-3, alpha_1=1e-6, alpha_2=1e-6,
-                 lambda_1=1e-6, lambda_2=1e-6, threshold_lambda=1e4,
-                 compute_score=False, fit_intercept=True):
+    lambda_: NDArray[np.float64]
+
+    def __init__(self, *, max_iter: int = 300, tol: float = 1e-3, alpha_1: float = 1e-6,
+                 alpha_2: float = 1e-6, lambda_1: float = 1e-6, lambda_2: float = 1e-6,
+                 threshold_lambda: float = 1e4, compute_score: bool = False, fit_intercept: bool = True) -> None:
         super().__init__(max_iter, tol, alpha_1, alpha_2, lambda_1, lambda_2, compute_score, fit_intercept)
         self.threshold_lambda = threshold_lambda
 
-    def fit(self, X, y):
+    def fit(self: _ARD, X: ArrayLike, y: ArrayLike) -> _ARD:
         if self.threshold_lambda is None:
             raise ValueError("threshold_lambda must be nonnegative")
         return self._fit(X, y, (None, None, self.threshold_lambda))
@@ -519,9 +568,10 @@ class ARDRegression(_Bayesian):
 class _Generalized(_Linear):
     _params: tuple[str, ...] = ("alpha", "l1_ratio", "fit_intercept", "solver", "max_iter", "tol", "warm_start")
     link = "log"
+    power: float
 
-    def __init__(self, *, alpha=1., l1_ratio=0., fit_intercept=True, solver="auto",
-                 max_iter=100, tol=1e-4, warm_start=False):
+    def __init__(self, *, alpha: float = 1., l1_ratio: float = 0., fit_intercept: bool = True,
+                 solver: str = "auto", max_iter: int = 100, tol: float = 1e-4, warm_start: bool = False) -> None:
         self.alpha, self.l1_ratio = alpha, l1_ratio
         self.fit_intercept, self.solver = fit_intercept, solver
         self.max_iter, self.tol, self.warm_start = max_iter, tol, warm_start
@@ -535,7 +585,7 @@ class _Generalized(_Linear):
             return None
         return _weight_vector(value, rows)
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _GLM, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> _GLM:
         if self.solver not in ("auto", "lbfgs") or (self.solver == "lbfgs" and self.l1_ratio):
             raise ValueError("Use solver='auto' for elastic net or 'lbfgs' for L2 only")
         x = _features(X)
@@ -553,7 +603,7 @@ class _Generalized(_Linear):
         self.gradient_norm_, self.loss_ = gradient, loss
         return self._linear(model, x)
 
-    def score(self, X, y, sample_weight=None):
+    def score(self, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> float:
         """Weighted fraction of deviance explained (D²)."""
         x = _features(X)
         return self._fitted().score(x, _array(y), self._weights(sample_weight, x.shape[0]))
@@ -576,8 +626,9 @@ class TweedieRegressor(_Generalized):
     _sparse_input = True
     _params = _Generalized._params + ("power", "link")
 
-    def __init__(self, *, power=0., alpha=1., l1_ratio=0., fit_intercept=True, link="auto",
-                 solver="auto", max_iter=100, tol=1e-4, warm_start=False):
+    def __init__(self, *, power: float = 0., alpha: float = 1., l1_ratio: float = 0.,
+                 fit_intercept: bool = True, link: str = "auto", solver: str = "auto",
+                 max_iter: int = 100, tol: float = 1e-4, warm_start: bool = False) -> None:
         super().__init__(alpha=alpha, l1_ratio=l1_ratio, fit_intercept=fit_intercept, solver=solver,
                          max_iter=max_iter, tol=tol, warm_start=warm_start)
         self.power, self.link = power, link
@@ -585,6 +636,9 @@ class TweedieRegressor(_Generalized):
 
 class _Coordinate(_Linear):
     _joint = False
+    n_iter_: int
+    dual_gap_: float
+    converged_: bool
 
     def _inputs(self, X, y, sample_weight):
         y = _array(y)
@@ -617,8 +671,8 @@ class ElasticNet(_Coordinate):
     _sparse_input = True
     _params: tuple[str, ...] = ("alpha", "l1_ratio", "fit_intercept", "max_iter", "tol", "positive")
 
-    def __init__(self, alpha=1.0, *, l1_ratio=0.5, fit_intercept=True, max_iter=1000,
-                 tol=1e-4, positive=False):
+    def __init__(self, alpha: float = 1.0, *, l1_ratio: float = 0.5, fit_intercept: bool = True,
+                 max_iter: int = 1000, tol: float = 1e-4, positive: bool = False) -> None:
         self.alpha = alpha
         self.l1_ratio = l1_ratio
         self.fit_intercept = fit_intercept
@@ -626,7 +680,7 @@ class ElasticNet(_Coordinate):
         self.tol = tol
         self.positive = positive
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _Net, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> _Net:
         x, y, w = self._inputs(X, y, sample_weight)
         settings = (self.alpha, self.l1_ratio, self.fit_intercept,
                     _integer(self.max_iter, "max_iter", 1), self.tol)
@@ -642,7 +696,8 @@ class Lasso(ElasticNet):
     _sparse_input = True
     _params = ("alpha", "fit_intercept", "max_iter", "tol", "positive")
 
-    def __init__(self, alpha=1.0, *, fit_intercept=True, max_iter=1000, tol=1e-4, positive=False):
+    def __init__(self, alpha: float = 1.0, *, fit_intercept: bool = True, max_iter: int = 1000,
+                 tol: float = 1e-4, positive: bool = False) -> None:
         super().__init__(alpha, l1_ratio=1.0, fit_intercept=fit_intercept,
                          max_iter=max_iter, tol=tol, positive=positive)
 
@@ -653,7 +708,8 @@ class MultiTaskElasticNet(ElasticNet):
     _params: tuple[str, ...] = ("alpha", "l1_ratio", "fit_intercept", "max_iter", "tol")
     _joint = True
 
-    def __init__(self, alpha=1., *, l1_ratio=.5, fit_intercept=True, max_iter=1000, tol=1e-4):
+    def __init__(self, alpha: float = 1., *, l1_ratio: float = .5, fit_intercept: bool = True,
+                 max_iter: int = 1000, tol: float = 1e-4) -> None:
         super().__init__(alpha, l1_ratio=l1_ratio, fit_intercept=fit_intercept,
                          max_iter=max_iter, tol=tol)
 
@@ -663,7 +719,8 @@ class MultiTaskLasso(MultiTaskElasticNet):
     _sparse_input = True
     _params = ("alpha", "fit_intercept", "max_iter", "tol")
 
-    def __init__(self, alpha=1., *, fit_intercept=True, max_iter=1000, tol=1e-4):
+    def __init__(self, alpha: float = 1., *, fit_intercept: bool = True, max_iter: int = 1000,
+                 tol: float = 1e-4) -> None:
         super().__init__(alpha, l1_ratio=1., fit_intercept=fit_intercept, max_iter=max_iter, tol=tol)
 
 
@@ -678,13 +735,15 @@ class ElasticNetCV(_Coordinate):
         "l1_ratio", "eps", "alphas", "fit_intercept", "max_iter", "tol", "cv", "positive", "n_jobs",
     )
 
-    def __init__(self, *, l1_ratio=.5, eps=1e-3, alphas=100, fit_intercept=True, max_iter=1000,
-                 tol=1e-4, cv=None, positive=False, n_jobs=None):
+    def __init__(self, *, l1_ratio: ArrayLike = .5, eps: float = 1e-3, alphas: ArrayLike = 100,
+                 fit_intercept: bool = True, max_iter: int = 1000, tol: float = 1e-4, cv: Any = None,
+                 positive: bool = False, n_jobs: int | None = None) -> None:
         self.l1_ratio, self.eps, self.alphas = l1_ratio, eps, alphas
         self.fit_intercept, self.max_iter, self.tol = fit_intercept, max_iter, tol
         self.cv, self.positive, self.n_jobs = cv, positive, n_jobs
 
-    def fit(self, X, y, sample_weight=None, *, groups=None):
+    def fit(self: _NetCV, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None,
+            *, groups: ArrayLike | None = None) -> _NetCV:
         cv = _native_cv(self.cv, X, y, groups)
         x, y, w = self._inputs(X, y, sample_weight)
         parallel = _parallel_limit(self.n_jobs, cv if isinstance(cv, int) else len(cv))
@@ -696,7 +755,7 @@ class ElasticNetCV(_Coordinate):
         if ratios.ndim != 1 or (fixed is not None and fixed.ndim != 1):
             raise ValueError("Expected one-dimensional penalty grids")
         count = _integer(self.alphas, "alphas", 1) if auto else 0
-        grid = (ratios.tolist(), None if auto else fixed.tolist(), count, self.eps)
+        grid = (ratios.tolist(), None if fixed is None else fixed.tolist(), count, self.eps)
         fit, alpha, ratio, grids, scores = _native.coordinate_path(x, y, grid, settings, w)
         self._finish(x, fit)
         self.alpha_ = alpha
@@ -716,8 +775,9 @@ class LassoCV(ElasticNetCV):
     _sparse_input = True
     _params = ("eps", "alphas", "fit_intercept", "max_iter", "tol", "cv", "positive", "n_jobs")
 
-    def __init__(self, *, eps=1e-3, alphas=100, fit_intercept=True, max_iter=1000,
-                 tol=1e-4, cv=None, positive=False, n_jobs=None):
+    def __init__(self, *, eps: float = 1e-3, alphas: ArrayLike = 100, fit_intercept: bool = True,
+                 max_iter: int = 1000, tol: float = 1e-4, cv: Any = None, positive: bool = False,
+                 n_jobs: int | None = None) -> None:
         super().__init__(l1_ratio=1., eps=eps, alphas=alphas, fit_intercept=fit_intercept,
                          max_iter=max_iter, tol=tol, cv=cv, positive=positive, n_jobs=n_jobs)
 
@@ -732,8 +792,9 @@ class MultiTaskElasticNetCV(ElasticNetCV):
     _params: tuple[str, ...] = ("l1_ratio", "eps", "alphas", "fit_intercept", "max_iter", "tol", "cv", "n_jobs")
     _joint = True
 
-    def __init__(self, *, l1_ratio=.5, eps=1e-3, alphas=100, fit_intercept=True,
-                 max_iter=1000, tol=1e-4, cv=None, n_jobs=None):
+    def __init__(self, *, l1_ratio: ArrayLike = .5, eps: float = 1e-3, alphas: ArrayLike = 100,
+                 fit_intercept: bool = True, max_iter: int = 1000, tol: float = 1e-4,
+                 cv: Any = None, n_jobs: int | None = None) -> None:
         super().__init__(l1_ratio=l1_ratio, eps=eps, alphas=alphas, fit_intercept=fit_intercept,
                          max_iter=max_iter, tol=tol, cv=cv, n_jobs=n_jobs)
 
@@ -747,8 +808,8 @@ class MultiTaskLassoCV(MultiTaskElasticNetCV):
     _sparse_input = True
     _params = ("eps", "alphas", "fit_intercept", "max_iter", "tol", "cv", "n_jobs")
 
-    def __init__(self, *, eps=1e-3, alphas=100, fit_intercept=True, max_iter=1000,
-                 tol=1e-4, cv=None, n_jobs=None):
+    def __init__(self, *, eps: float = 1e-3, alphas: ArrayLike = 100, fit_intercept: bool = True,
+                 max_iter: int = 1000, tol: float = 1e-4, cv: Any = None, n_jobs: int | None = None) -> None:
         super().__init__(l1_ratio=1., eps=eps, alphas=alphas, fit_intercept=fit_intercept,
                          max_iter=max_iter, tol=tol, cv=cv, n_jobs=n_jobs)
 
@@ -768,13 +829,17 @@ def _one(values):
 
 class _Independent(_Regressor, _Estimator):
     """Fit one support per target; each fit borrows the same native feature matrix."""
+    coef_: NDArray[np.float64]
+    intercept_: float | NDArray[np.float64]
+    n_iter_: int | list[int]
+
     def _finish(self, x, models):
         weights, offsets = zip(*(m.parameters() for m in models))
         self.coef_ = np.asarray(_one(weights))
         self.intercept_ = offsets[0] if len(models) == 1 else np.asarray(offsets)
         return self._store(models, x)
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[np.float64]:
         x = _features(X)
         results = [m.predict(x) for m in self._fitted()]
         return results[0] if len(results) == 1 else np.column_stack(results)
@@ -788,10 +853,11 @@ class OrthogonalMatchingPursuit(_Independent):
     """Greedy least squares with either a feature budget or a residual energy limit."""
     _params = ("n_nonzero_coefs", "tol", "fit_intercept")
 
-    def __init__(self, *, n_nonzero_coefs=None, tol=None, fit_intercept=True):
+    def __init__(self, *, n_nonzero_coefs: int | None = None, tol: float | None = None,
+                 fit_intercept: bool = True) -> None:
         self.n_nonzero_coefs, self.tol, self.fit_intercept = n_nonzero_coefs, tol, fit_intercept
 
-    def fit(self, X, y):
+    def fit(self: _Pursuit, X: _Rows, y: ArrayLike) -> _Pursuit:
         x = _features(X)
         count = _budget(self.n_nonzero_coefs)
         settings = (count, self.tol, self.fit_intercept)
@@ -820,10 +886,10 @@ class OrthogonalMatchingPursuitCV(_Linear):
     """Choose the number of active features by cross-validation."""
     _params = ("fit_intercept", "max_iter", "cv")
 
-    def __init__(self, *, fit_intercept=True, max_iter=None, cv=None):
+    def __init__(self, *, fit_intercept: bool = True, max_iter: int | None = None, cv: Any = None) -> None:
         self.fit_intercept, self.max_iter, self.cv = fit_intercept, max_iter, cv
 
-    def fit(self, X, y, *, groups=None):
+    def fit(self: _PursuitCV, X: _Rows, y: ArrayLike, *, groups: ArrayLike | None = None) -> _PursuitCV:
         x = _features(X)
         limit = None if self.max_iter is None else _integer(self.max_iter, "max_iter", 0) or None
         cv = _native_cv(self.cv, X, y, groups)
@@ -851,6 +917,7 @@ class _Angle(_Independent):
     _lasso = False
     positive = False
     fit_path = True
+    fit_intercept: bool
 
     def _knots(self, x, models):
         alphas, active = zip(*(m.knots() for m in models))
@@ -869,12 +936,14 @@ class _Angle(_Independent):
             raise AttributeError("Fit with fit_path=True to access coef_path_")
         return _one([m.coefficients() for m in self._model])
 
-    def fit(self, X, y):
+    def fit(self: _Path, X: _Rows, y: ArrayLike) -> _Path:
         x = _features(X)
         if self._lasso:
-            steps, alpha = _integer(self.max_iter, "max_iter", 1), self.alpha
+            lasso = cast("LassoLars", self)
+            steps, alpha = _integer(lasso.max_iter, "max_iter", 1), lasso.alpha
         else:
-            steps, alpha = _integer(self.n_nonzero_coefs, "n_nonzero_coefs", 1), 0.
+            budget = cast("Lars", self).n_nonzero_coefs
+            steps, alpha = _integer(budget, "n_nonzero_coefs", 1), 0.
         settings = (self.fit_intercept, steps, self.positive)
         models = [_native.Angle(x, col, settings, self._lasso, alpha) for col in _targets(y)]
         return self._knots(x, models)
@@ -884,7 +953,8 @@ class Lars(_Angle):
     """Least-angle regression, with one path per target."""
     _params = ("fit_intercept", "n_nonzero_coefs", "fit_path")
 
-    def __init__(self, *, fit_intercept=True, n_nonzero_coefs=500, fit_path=True):
+    def __init__(self, *, fit_intercept: bool = True, n_nonzero_coefs: int = 500,
+                 fit_path: bool = True) -> None:
         self.fit_intercept, self.n_nonzero_coefs, self.fit_path = fit_intercept, n_nonzero_coefs, fit_path
 
 
@@ -893,7 +963,8 @@ class LassoLars(_Angle):
     _params = ("alpha", "fit_intercept", "max_iter", "fit_path", "positive")
     _lasso = True
 
-    def __init__(self, alpha=1., *, fit_intercept=True, max_iter=500, fit_path=True, positive=False):
+    def __init__(self, alpha: float = 1., *, fit_intercept: bool = True, max_iter: int = 500,
+                 fit_path: bool = True, positive: bool = False) -> None:
         self.alpha, self.fit_intercept, self.max_iter = alpha, fit_intercept, max_iter
         self.fit_path, self.positive = fit_path, positive
 
@@ -902,11 +973,12 @@ class LarsCV(_Angle):
     """Compare least-angle paths at the union of the validation knots."""
     _params: tuple[str, ...] = ("fit_intercept", "max_iter", "max_n_alphas", "cv")
 
-    def __init__(self, *, fit_intercept=True, max_iter=500, max_n_alphas=1000, cv=None):
+    def __init__(self, *, fit_intercept: bool = True, max_iter: int = 500,
+                 max_n_alphas: int = 1000, cv: Any = None) -> None:
         self.fit_intercept, self.max_iter = fit_intercept, max_iter
         self.max_n_alphas, self.cv = max_n_alphas, cv
 
-    def fit(self, X, y, *, groups=None):
+    def fit(self: _PathCV, X: _Rows, y: ArrayLike, *, groups: ArrayLike | None = None) -> _PathCV:
         x = _features(X)
         settings = (self.fit_intercept, _integer(self.max_iter, "max_iter", 1), self.positive)
         cv = _native_cv(self.cv, X, y, groups)
@@ -921,7 +993,8 @@ class LassoLarsCV(LarsCV):
     _params = LarsCV._params + ("positive",)
     _lasso = True
 
-    def __init__(self, *, fit_intercept=True, max_iter=500, max_n_alphas=1000, cv=None, positive=False):
+    def __init__(self, *, fit_intercept: bool = True, max_iter: int = 500,
+                 max_n_alphas: int = 1000, cv: Any = None, positive: bool = False) -> None:
         super().__init__(fit_intercept=fit_intercept, max_iter=max_iter, max_n_alphas=max_n_alphas, cv=cv)
         self.positive = positive
 
@@ -930,12 +1003,12 @@ class LassoLarsIC(_Linear):
     """Select a Lasso knot by the Akaike or Bayesian information criterion."""
     _params = ("criterion", "fit_intercept", "max_iter", "positive", "noise_variance")
 
-    def __init__(self, criterion="aic", *, fit_intercept=True, max_iter=500,
-                 positive=False, noise_variance=None):
+    def __init__(self, criterion: str = "aic", *, fit_intercept: bool = True, max_iter: int = 500,
+                 positive: bool = False, noise_variance: float | None = None) -> None:
         self.criterion, self.fit_intercept, self.max_iter = criterion, fit_intercept, max_iter
         self.positive, self.noise_variance = positive, noise_variance
 
-    def fit(self, X, y):
+    def fit(self: _PathIC, X: _Rows, y: ArrayLike) -> _PathIC:
         if self.criterion not in ("aic", "bic"):
             raise ValueError("criterion must be 'aic' or 'bic'")
         x = _features(X)
