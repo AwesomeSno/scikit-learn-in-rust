@@ -215,6 +215,75 @@ Use macOS or Linux, set `OUT` to a fresh private file and adjust the
 executable path for a custom Cargo target directory. The last command
 checks the [published recording](regression-bootstrap.jsonl) offline.
 
+## One sign per item
+
+After comparing several candidates, how often does **any** of them
+reach the largest observed gain if each item's results can reverse
+together? In this [eight-item example](../../tests/sign_flip.rs),
+candidate A reaches its observed mean in 9 of 256 assignments.
+Allowing A, B or C to reach the same threshold raises the count to 27.
+Replacing B and C with copies of A leaves the count at 9.
+
+Use one row per independent item and one column per fixed candidate.
+Each cell gives the reduction in the **same loss, in the same units**,
+relative to a common incumbent. Positive is better. If an item has
+several readings, decide how to combine them into one change per
+candidate before running this comparison. Each item gets one vote.
+
+```rust
+use sklearn_rust::metrics::SignFlipReport;
+
+fn main() -> sklearn_rust::Result<()> {
+    let changes = [
+        [1., -1., 1.], [1., -1., 1.],
+        [1., 1., -1.], [1., 1., -1.], [1., 1., -1.],
+        [1., 1., 1.], [1., 1., 1.], [-1., 1., 1.],
+    ];
+    let report = SignFlipReport::from_rows(&changes)?;
+    assert_eq!((report.global, report.assignments), (27, 256));
+    assert_eq!(report.individual, [9, 37, 93]);
+    assert_eq!(report.maximum, [27, 99, 193]);
+    Ok(())
+}
+```
+
+| Candidate | Observed mean | Own column ≥ mean | Any column ≥ mean |
+|---|---:|---:|---:|
+| A | +0.75 | 9 | 27 |
+| B | +0.50 | 37 | 99 |
+| C | +0.25 | 93 | 193 |
+
+For each assignment, multiply a whole row by +1 or −1. This keeps
+the candidates paired within each item. Count ties and include the
+original assignment. `global` counts assignments whose maximum meets
+or exceeds the largest original mean, even when all means are negative.
+Divide a count by `assignments` for its one-sided reference fraction.
+To check the first row by hand, at most one entry can be negative to
+reach +0.75. There are nine such sign patterns per column, and these
+three sets are disjoint.
+
+**Assumptions.** Under the joint null, item vectors must be independent,
+and the distribution of each vector must be invariant under reversing
+all its signs. Zero mean alone is insufficient. Related folds, overlapping
+training data, asymmetric changes and unrecorded tuning can invalidate
+the interpretation. The diagnostic conditions on the supplied predictions.
+It gives no guarantee on a new sample and does not establish strong
+family-wise error control under arbitrary partial nulls.
+
+`SignFlipReport::exact(&matrix)` also accepts a Rust `Matrix`.
+Both entry points require 1–16 rows and at least one column. Ragged
+rows, nonfinite inputs or a column whose absolute values sum beyond
+`f64::MAX` fail before enumeration. That sum is attainable by choosing
+the signs to align that column. The [implementation](../../src/metrics/sign_flip.rs)
+uses exact binary sums to compare thresholds. Only the displayed means
+round to `f64`. A Gray code changes one item's sign per step, so `G`
+items and `K` candidates take `O(K × 2^G)` arithmetic operations
+and `O(GK)` storage. The largest run has 65,536 assignments.
+
+```sh
+cargo test --locked --release --test sign_flip
+```
+
 ## Rank a reference sample against an unlabeled mixture
 
 `semi_supervised::SourceRanking::cross_fit` uses `Source::Reference` and
