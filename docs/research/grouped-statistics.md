@@ -3,7 +3,8 @@
 Use a group ID to describe what two rows share. A bench can shift all its
 measurements. Repeated measurements of one device should travel together
 across folds. A cluster bootstrap draws a whole group at a time. These
-Rust APIs are opt-in and work with the default features.
+Rust APIs are opt-in and work with the default features. For fixed-class
+classification, see the [paired balanced-accuracy example](balanced-bootstrap.md).
 
 ## A shared offset on each bench
 

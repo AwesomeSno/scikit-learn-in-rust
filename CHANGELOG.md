@@ -9,6 +9,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust `PairedBalancedAccuracyBootstrap` compares fixed predictions while
+  resampling whole groups, retaining the original class set and reporting
+  undefined draws. See the [worked example](docs/research/balanced-bootstrap.md) (#797).
 - Opt in to resumable frozen three-engine BenchAtlas recordings with
   `--resumable` and recover verified prefixes with `--resume-from` into a fresh output.
   [Resume a frozen run](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/benchatlas-resume.md) ([#694](https://github.com/dmoliveira/scikit-learn-in-rust/issues/694)).

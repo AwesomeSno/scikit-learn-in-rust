@@ -2,6 +2,7 @@
 //! streaming summaries have the same signatures with or without `full`.
 //! Select `metrics::backend` for FerroLearn's averaging and scoring options.
 mod average_precision;
+mod balanced_bootstrap;
 mod batch_errors;
 mod binary_calibration;
 mod binary_log_loss;
@@ -30,6 +31,9 @@ pub use native::*;
 
 pub mod native {
     pub use super::average_precision::average_precision_score;
+    pub use super::balanced_bootstrap::{
+        BalancedAccuracyBootstrapReport, PairedBalancedAccuracyBootstrap,
+    };
     use super::batch_errors::Loss;
     pub use super::binary_calibration::{
         BinaryCalibration, BrierDecomposition, CalibrationBins, ReliabilityBin, brier_score_loss,
