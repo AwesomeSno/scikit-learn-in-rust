@@ -1,4 +1,4 @@
-use super::binary_units::{common_unit, integer, mean};
+use crate::binary_units::{common_unit, integer, mean};
 use crate::{Matrix, Result, Vector};
 use num_bigint::{BigInt, BigUint};
 

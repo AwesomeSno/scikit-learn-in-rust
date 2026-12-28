@@ -6,7 +6,6 @@ mod batch_errors;
 mod binary_calibration;
 mod binary_log_loss;
 mod binary_ranking;
-mod binary_units;
 mod class_scores;
 mod classification_stats;
 mod cluster_bootstrap;

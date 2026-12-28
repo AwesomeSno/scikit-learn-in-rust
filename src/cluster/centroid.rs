@@ -15,6 +15,8 @@ mod dense;
 pub use dense::DenseKMeansInput;
 #[cfg(target_os = "macos")]
 mod products;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod profile;
 #[cfg(test)]
 mod study;
 
