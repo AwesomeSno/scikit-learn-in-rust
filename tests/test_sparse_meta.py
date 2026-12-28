@@ -233,3 +233,5 @@ if __name__ == "__main__":
 
     for name in CLASSIFIERS + OUTPUTS + SELECTORS + ["CalibratedClassifierCV"]:
         check_estimator_sparse_tag(name, _wrapper(name))
+    check_estimator_sparse_tag("ColumnTransformer", rust.ColumnTransformer(
+        [("scale", rust.StandardScaler(with_mean=False), [0])], remainder="passthrough"))

@@ -267,7 +267,9 @@ def _stack_blocks(blocks: list[Any], rows: int, *, sparse: bool | None = None) -
         sparse = any(hasattr(block, "tocsr") for block in blocks)
     if sparse:
         from scipy.sparse import csr_matrix, hstack
-        return hstack([csr_matrix(block) for block in blocks], format="csr")
+        # Let SciPy preserve array semantics when a branch emits a sparse array.
+        return hstack([block.tocsr() if hasattr(block, "tocsr") else csr_matrix(block)
+                       for block in blocks], format="csr")
     return np.hstack([block.toarray() if hasattr(block, "tocsr") else block for block in blocks])
 
 

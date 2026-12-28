@@ -54,6 +54,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `ColumnTransformer` accepts sparse input with compatible branches,
+  including the remainder. `n_jobs`, `verbose` and `transformer_weights`
+  control [branch execution and weighting](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/model_selection.md).
+  Type checkers distinguish dense and CSR outputs (#162, #166, #167).
 - Python `CalibratedClassifierCV` accepts sparse features with a compatible
   base classifier and supports `n_jobs` and `ensemble`. The default pools
   held-out responses for frozen classifiers and averages fold models for

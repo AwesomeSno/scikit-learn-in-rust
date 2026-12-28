@@ -29,6 +29,20 @@ The fitted `sparse_output_` decision applies to later queries, even if
 every ID is unknown. `FeatureUnion` returns CSR whenever any branch is
 sparse. [Try the weighted, mixed and wide examples](../tests/test_full_coverage.py).
 
+**Can the input itself be sparse?** Yes. Python `ColumnTransformer` indexes
+sparse columns in CSR and gives each branch a sparse slice. Choose steps
+that accept sparse input, including the remainder. For example, centering
+would change implicit zeros, so use `StandardScaler(with_mean=False)`.
+Setting `n_jobs=2` allows two branches to run concurrently during fitting
+and transformation. Output order still follows the list of branches.
+The default runs serially. Use `verbose=True` to see each completed fit.
+
+`transformer_weights={"scaled": 0.5, "remainder": -2}` halves the output
+of `scaled` and multiplies the remaining columns by −2. `transform` reads
+the current weights. Use those same weights for `inverse_transform`.
+With a zero weight, request `partial=True` to recover the other fields.
+[Compare sparse inputs, branch weights and recovery](../tests/test_column_transformer.py).
+
 **What happens to unselected columns?** Python `ColumnTransformer` drops
 them by default. Set `remainder="passthrough"` to append their original
 values or `remainder=StandardScaler()` to append scaled values. If the
