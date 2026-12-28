@@ -5,7 +5,7 @@ import numpy as np
 
 from . import _native
 from ._base import (_array, _estimator_type_of, _features, _fresh_estimator, _input_names, _integer,
-                    _unpack, _Classifier, _Estimator, _Transformer)
+                    _tags_of, _unpack, _Classifier, _Estimator, _Transformer)
 
 
 def f_classif(X, y):
@@ -190,7 +190,7 @@ def _feature_importance(est, *, square=False):
 def _rfe_widths(x, y, target, step, *, cv=False):
     if x.ndim != 2 or x.shape[1] < 2:
         raise ValueError("Recursive elimination requires at least two features")
-    if y.ndim == 0 or len(x) != len(y):
+    if y.ndim == 0 or x.shape[0] != len(y):
         raise ValueError("Expected one target per row")
     width = x.shape[1]
     name = "min_features_to_select" if cv else "n_features_to_select"
@@ -243,15 +243,24 @@ def _rfe_fold(estimator, x, y, widths, train, test):
 
 
 class _MaskSelector(_Selector):
+    _sparse_input = property(lambda self: _tags_of(self.estimator).input_tags.sparse)
+
+    def _folds(self, x, y, groups):
+        from .model_selection import _search_splits
+        # A custom splitter sees the original sparse format. Convert once
+        # for the repeated train/test row and feature subsets.
+        if not hasattr(x, "tocsr"):
+            x = _array(x)
+        return _search_splits(self.cv, x, y, classifier=_estimator_type_of(self.estimator) == "classifier",
+                              groups=groups)
+
     def get_support(self, indices=False):
         mask = self._fitted()
         return np.flatnonzero(mask) if indices else mask.copy()
 
     def transform(self, X):
         mask = self._fitted()
-        x = _matrix(X)
-        if x.shape[1] != self.n_features_in_:
-            raise ValueError("Feature count changed")
+        x = self._numeric_rows(X, self.n_features_in_)
         return x[:, mask]
 
 
@@ -267,7 +276,7 @@ class RFE(_MaskSelector):
         self.step = step
 
     def fit(self, X, y):
-        x, y = _array(X), np.asarray(y)
+        x, y = self._numeric_rows(X), np.asarray(y)
         widths = _rfe_widths(x, y, self.n_features_to_select, self.step)
         return self._refit(x, y, widths)
 
@@ -300,12 +309,9 @@ class RFECV(RFE):
         self.cv = cv
 
     def fit(self, X, y, *, groups=None):
-        from .model_selection import _cv_splits
-        x, y = _array(X), np.asarray(y)
+        x, y = self._checked_matrix(X), np.asarray(y)
         widths = _rfe_widths(x, y, self.min_features_to_select, self.step, cv=True)
-        splits = _cv_splits(self.cv, x, y, classifier=self._estimator_type == "classifier", groups=groups)
-        if not splits:
-            raise ValueError("Expected at least one validation split")
+        x, splits = self._folds(x, y, groups)
         scores = np.empty((len(splits), len(widths)))
         results = {"n_features": widths}
         for i, (train, test) in enumerate(splits):
@@ -332,7 +338,7 @@ class SelectFromModel(_MaskSelector):
         self.max_features = max_features
 
     def fit(self, X, y=None):
-        x = _array(X)
+        x = self._numeric_rows(X)
         model = _fresh_estimator(self.estimator)
         model = model.fit(x, y) if y is not None else model.fit(x)
         imp = _feature_importance(model)
@@ -359,13 +365,14 @@ class SequentialFeatureSelector(_MaskSelector):
         self.cv = cv
 
     def fit(self, X, y=None, *, groups=None):
-        from .model_selection import _cv_splits
-        x = _array(X)
+        from .model_selection import _with_target
+        x = self._checked_matrix(X)
         y_arr = None if y is None else np.asarray(y)
+        if y_arr is not None and (y_arr.ndim == 0 or len(y_arr) != x.shape[0]):
+            raise ValueError("Expected one target per row")
         n_features = x.shape[1]
         target = n_features // 2 if self.n_features_to_select == "auto" else _integer(self.n_features_to_select, "n_features_to_select", 1)
-        splits = _cv_splits(self.cv, x, y_arr, classifier=_estimator_type_of(self.estimator) == "classifier",
-                            groups=groups)
+        x, splits = self._folds(x, y_arr, groups)
         selected = np.zeros(n_features, dtype=bool) if self.direction == "forward" else np.ones(n_features, dtype=bool)
         while selected.sum() != target:
             candidates = np.flatnonzero(~selected if self.direction == "forward" else selected)
@@ -376,8 +383,10 @@ class SequentialFeatureSelector(_MaskSelector):
                 cols = np.flatnonzero(trial)
                 scores = []
                 for train, test in splits:
-                    est = _fresh_estimator(self.estimator).fit(x[train][:, cols], y_arr[train])
-                    scores.append(float(est.score(x[test][:, cols], y_arr[test])))
+                    train_y = None if y_arr is None else y_arr[train]
+                    test_y = None if y_arr is None else y_arr[test]
+                    est = _with_target(_fresh_estimator(self.estimator).fit, x[train][:, cols], train_y)
+                    scores.append(float(_with_target(est.score, x[test][:, cols], test_y)))
                 m = float(np.mean(scores))
                 if m > best_score:
                     best_score, best_idx = m, c

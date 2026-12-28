@@ -54,6 +54,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python multiclass and multi-output wrappers, prediction chains, `RFE`,
+  `RFECV`, `SelectFromModel` and `SequentialFeatureSelector` now accept
+  sparse features when their inner estimator does. Chain steps keep
+  appended columns sparse and selectors return sparse subsets (#162).
 - Python linear regressors retain the subclass type through `fit`.
   Type checkers also distinguish the mean from the `(mean, std)` pair
   returned by Bayesian regression with `return_std=True` (#166).

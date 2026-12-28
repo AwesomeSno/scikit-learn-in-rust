@@ -577,6 +577,11 @@ class _Estimator:
                              f"is expecting {width} features as input")
         return x
 
+    def _numeric_rows(self, X: Any, width: int | None = None) -> Any:
+        """Indexable features for an inner estimator, including sparse row subsets."""
+        x = self._checked_matrix(X, width)
+        return _csr_rows(x) if hasattr(x, "tocsr") else _array(x)
+
     def _store(self: _E, model: Any, x: Any) -> _E:
         self._model = model
         self.n_features_in_: int = x.shape[1]
