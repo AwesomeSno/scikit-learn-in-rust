@@ -69,6 +69,8 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `FastICA` and `FactorAnalysis` expose typed constructors, fitted
+  arrays, transforms and scores; `fit` preserves subclasses (#166).
 - Python `GridSearchCV` and `RandomizedSearchCV` accept `n_jobs` for bounded,
   ordered candidate/fold workers. Parallel folds copy inputs and fit arguments;
   refitting remains serial (#167).

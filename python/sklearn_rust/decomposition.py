@@ -1,5 +1,5 @@
 """Linear and kernel projections fitted with Rust spectral solvers."""
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Literal, TypeVar
 import warnings
 
 import numpy as np
@@ -13,6 +13,10 @@ _PCA = TypeVar("_PCA", bound="PCA")
 _Incremental = TypeVar("_Incremental", bound="IncrementalPCA")
 _Kernel = TypeVar("_Kernel", bound="KernelPCA")
 _SVD = TypeVar("_SVD", bound="TruncatedSVD")
+_FastICA = TypeVar("_FastICA", bound="FastICA")
+_Factor = TypeVar("_Factor", bound="FactorAnalysis")
+_RandomState = int | np.integer[Any] | np.random.RandomState | None
+_Contrast = Callable[..., tuple[ArrayLike, ArrayLike]]
 
 
 class _ComponentNames(_Transformer):
@@ -24,14 +28,18 @@ class _ComponentNames(_Transformer):
 
 
 class _Components(_ComponentNames):
-    def transform(self, X):
+    def transform(self, X: _Rows) -> NDArray[np.float64]:
         return self._fitted().transform(_features(X))
 
-    def inverse_transform(self, X):
+    def inverse_transform(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().inverse(_array(X))
 
 
 class _Latent(_Components):
+    if TYPE_CHECKING:
+        # Latent fits accept dense inputs and no additional fit parameters.
+        def fit_transform(self, X: ArrayLike, y: object = None) -> NDArray[np.float64]: ...  # type: ignore[override]
+
     def _training_data(self, X):
         if hasattr(X, "tocsr"):
             raise ValueError("Latent model fitting requires dense observations")
@@ -83,16 +91,25 @@ class FastICA(_Latent):
     """
     _params = ("n_components", "algorithm", "whiten", "fun", "fun_args", "max_iter",
                "tol", "w_init", "whiten_solver", "random_state")
+    mixing_: NDArray[np.float64]
+    mean_: NDArray[np.float64]
+    whitening_: NDArray[np.float64]
+    n_iter_: int
+    converged_: bool
 
-    def __init__(self, n_components=None, *, algorithm="parallel", whiten="unit-variance",
-                 fun="logcosh", fun_args=None, max_iter=200, tol=1e-4, w_init=None,
-                 whiten_solver="svd", random_state=None):
+    def __init__(self, n_components: int | np.integer[Any] | None = None, *,
+                 algorithm: Literal["parallel", "deflation"] = "parallel",
+                 whiten: Literal["unit-variance", "arbitrary-variance", False] = "unit-variance",
+                 fun: Literal["logcosh", "exp", "cube"] | _Contrast = "logcosh",
+                 fun_args: dict[str, Any] | None = None, max_iter: int | np.integer[Any] = 200,
+                 tol: float = 1e-4, w_init: ArrayLike | None = None,
+                 whiten_solver: Literal["svd", "eigh"] = "svd", random_state: _RandomState = None) -> None:
         self.n_components, self.algorithm, self.whiten = n_components, algorithm, whiten
         self.fun, self.fun_args = fun, fun_args
         self.max_iter, self.tol, self.w_init = max_iter, tol, w_init
         self.whiten_solver, self.random_state = whiten_solver, random_state
 
-    def fit(self, X, y=None):
+    def fit(self: _FastICA, X: ArrayLike, y: object = None) -> _FastICA:
         x = self._training_data(X)
         k = None if self.n_components is None else _integer(self.n_components, "n_components", 1)
         if self.whiten is False:
@@ -113,14 +130,23 @@ class FactorAnalysis(_Latent):
     """Gaussian latent variables, feature-specific noise and optional orthogonal rotation."""
     _params = ("n_components", "tol", "max_iter", "noise_variance_init", "svd_method",
                "iterated_power", "rotation", "random_state")
+    mean_: NDArray[np.float64]
+    noise_variance_: NDArray[np.float64]
+    loglike_: list[float]
+    n_iter_: int
+    converged_: bool
 
-    def __init__(self, n_components=None, *, tol=1e-2, max_iter=1000, noise_variance_init=None,
-                 svd_method="randomized", iterated_power=3, rotation=None, random_state=0):
+    def __init__(self, n_components: int | np.integer[Any] | None = None, *, tol: float = 1e-2,
+                 max_iter: int | np.integer[Any] = 1000, noise_variance_init: ArrayLike | None = None,
+                 svd_method: Literal["randomized", "lapack"] = "randomized",
+                 iterated_power: int | np.integer[Any] = 3,
+                 rotation: Literal["varimax", "quartimax"] | None = None,
+                 random_state: _RandomState = 0) -> None:
         self.n_components, self.tol, self.max_iter = n_components, tol, max_iter
         self.noise_variance_init, self.svd_method = noise_variance_init, svd_method
         self.iterated_power, self.rotation, self.random_state = iterated_power, rotation, random_state
 
-    def fit(self, X, y=None):
+    def fit(self: _Factor, X: ArrayLike, y: object = None) -> _Factor:
         x = self._training_data(X)
         k = None if self.n_components is None else _integer(self.n_components, "n_components", 0)
         noise = None if self.noise_variance_init is None else _array(self.noise_variance_init)
@@ -128,16 +154,16 @@ class FactorAnalysis(_Latent):
         opts = (self.svd_method, _integer(self.iterated_power, "iterated_power", 0), self.rotation)
         return self._finish(_native.Latent.factor(x, settings, opts, noise), x)
 
-    def get_covariance(self):
+    def get_covariance(self) -> NDArray[np.float64]:
         return self._fitted().covariance(False)
 
-    def get_precision(self):
+    def get_precision(self) -> NDArray[np.float64]:
         return self._fitted().covariance(True)
 
-    def score_samples(self, X):
+    def score_samples(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().score_samples(_array(X))
 
-    def score(self, X, y=None):
+    def score(self, X: ArrayLike, y: object = None) -> float:
         return float(self.score_samples(X).mean())
 
 

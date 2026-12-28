@@ -588,6 +588,13 @@ whitening map. `FactorAnalysis` rebuilds the posterior map from the
 loadings and noise variances. With zero factors the posterior has no
 columns, but each feature still has a mean and a noise variance.
 
+The Python `FastICA` and `FactorAnalysis` constructors, fitted arrays,
+transforms and scores are typed, and `fit` retains a subclass's type.
+`FastICA.mean_` and `whitening_` are available only when whitening is
+enabled; annotations do not change that runtime condition. The
+[downstream caller](../benchmarks/latent_types.py) checks callable
+contrasts, sparse queries and Python 3.10/3.12 types.
+
 ## Can one setting reverse the nearest neighbor?
 
 Start at the origin. Row 0 is three blocks east. Row 1 is two blocks
