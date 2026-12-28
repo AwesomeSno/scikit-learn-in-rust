@@ -86,6 +86,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `GridSearchCV` and `RandomizedSearchCV` now default to
+  `error_score=np.nan`, reporting failed folds instead of immediately raising.
+  Use `error_score="raise"` for the previous behavior; all-failed searches
+  and full-data refit errors still raise (#167).
 - Python `SparseCoder`, `DictionaryLearning` and `MiniBatchDictionaryLearning`
   expose typed constructors, fitted state and transforms (#166).
 - Python `SparsePCA` and `MiniBatchSparsePCA` expose typed constructors,

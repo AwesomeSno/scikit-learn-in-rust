@@ -3,13 +3,14 @@ import copy
 import itertools
 import math
 import numbers
+import traceback
 import warnings
 from bisect import bisect_right
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from time import perf_counter
-from typing import Any, Generic, Protocol, TypeVar
+from typing import Any, Generic, Literal, Protocol, TypeVar
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -173,12 +174,14 @@ def _parameter_columns(candidates):
 
 
 def _search_ranks(scores):
-    # Equal scores share the first position of the tie. NaNs sort last
-    # and form one group even when every candidate has undefined scores.
-    order = np.argsort(-scores, kind="stable")
-    ranked = scores[order]
-    first = np.r_[True, (ranked[1:] != ranked[:-1])
-                  & ~(np.isnan(ranked[1:]) & np.isnan(ranked[:-1]))]
+    # Match the reference's sentinel and minimum-rank ties, including
+    # floating-point rounding and infinite scores mixed with failed fits.
+    if np.isnan(scores).all():
+        return np.ones(len(scores), dtype=np.int32)
+    comparable = np.nan_to_num(scores, nan=np.nanmin(scores) - 1)
+    order = np.argsort(-comparable, kind="stable")
+    ranked = comparable[order]
+    first = np.r_[True, ranked[1:] != ranked[:-1]]
     ranks = np.empty(len(scores), dtype=np.int32)
     ranks[order] = np.maximum.accumulate(np.where(first, np.arange(1, len(scores) + 1), 0))
     return ranks
@@ -315,8 +318,16 @@ def _search_scorer(scoring, estimator):
     return partial(_prediction_score, _PREDICTION_METRICS[scoring], -1 if scoring.startswith("neg_") else 1)
 
 
-def _score_value(scorer, est, x, y, params):
-    result = scorer(est, x, **params) if y is None else scorer(est, x, y, **params)
+def _score_value(scorer, est, x, y, params, *, error_score="raise"):
+    try:
+        result = scorer(est, x, **params) if y is None else scorer(est, x, y, **params)
+    except Exception:
+        if error_score == "raise":
+            raise
+        warnings.warn(f"Scoring failed. The score on this partition will be set to "
+                      f"{error_score}. Details:\n{traceback.format_exc()}",
+                      UserWarning, stacklevel=2)
+        return float(error_score)
     if isinstance(result, np.ndarray) and result.size == 1:
         result = result.item()
     if not isinstance(result, numbers.Real):
@@ -378,27 +389,50 @@ def _private_search_copy(value: Any) -> Any:
     return result
 
 
-def _fit_score(est, x, y, train, test, routed, scorer, return_train, *, isolate=False):
+def _fit_score(est, x, y, train, test, routed, scorer, return_train, error_score, *, isolate=False):
     start = perf_counter()
     fit_idx, score_idx = _fold_indices(est, x, train, test)
     x_train, y_train, fit_params = _take_rows(x, fit_idx), _take_rows(y, train), routed.fit(train)
     if isolate:
         x_train, y_train, fit_params = _private_search_copy((x_train, y_train, fit_params))
-    _with_target(est.fit, x_train, y_train, fit_params)
+    try:
+        _with_target(est.fit, x_train, y_train, fit_params)
+    except Exception:
+        if error_score == "raise":
+            raise
+        failed = float(error_score)
+        return failed, failed if return_train else None, perf_counter() - start, 0., traceback.format_exc()
     if not return_train:
         del x_train, y_train  # By default the two feature copies need not coexist.
     x_test, y_test, score_params = _take_rows(x, score_idx), _take_rows(y, test), routed.score(test)
     if isolate:
         x_test, y_test, score_params = _private_search_copy((x_test, y_test, score_params))
     fitted = perf_counter()
-    score = _score_value(scorer, est, x_test, y_test, score_params)
+    score = _score_value(scorer, est, x_test, y_test, score_params, error_score=error_score)
     elapsed = perf_counter() - fitted
     # Match the reference: score_time covers only the held-out score.
     train_params = routed.score(train) if return_train else None
     if isolate and train_params is not None:
         train_params = _private_search_copy(train_params)
-    training = _score_value(scorer, est, x_train, y_train, train_params) if return_train else None
-    return score, training, fitted - start, elapsed
+    training = (_score_value(scorer, est, x_train, y_train, train_params, error_score=error_score)
+                if return_train else None)
+    return score, training, fitted - start, elapsed, None
+
+
+def _report_fit_failures(errors, total, error_score):
+    if not errors:
+        return
+    summary = "\n".join(f"{count} fits failed with the following error:\n{error}"
+                        for error, count in Counter(errors).items())
+    if len(errors) == total:
+        raise ValueError(f"\nAll the {total} fits failed. It is very likely that your model "
+                         f"is misconfigured. Set error_score='raise' to debug.\n{summary}")
+    try:
+        from sklearn.exceptions import FitFailedWarning  # type: ignore[import-untyped]
+    except ImportError:
+        FitFailedWarning = RuntimeWarning
+    warnings.warn(f"\n{len(errors)} fits failed out of a total of {total}. Their scores "
+                  f"will be set to {error_score}.\n{summary}", FitFailedWarning, stacklevel=3)
 
 
 def _search_ordered(func, tasks, workers):
@@ -463,6 +497,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
     estimator: _Model
     scoring: _Scoring = None  # Also the default for earlier pickles.
     return_train_score: bool = False
+    error_score: float | Literal["raise"] = np.nan  # Also the default for earlier pickles.
     n_jobs: int | np.integer[Any] | None = None  # Also the default for earlier pickles.
     scorer_: Callable[..., float]
     multimetric_: bool
@@ -492,23 +527,27 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         times = np.empty((2, len(splits)))
         means = np.empty((2, len(candidates)))
         stds = np.empty_like(means)
+        fit_errors = []
 
         def evaluate(task):
             i, j, params, train, test = task
             result = _fit_score(self._candidate(params), x, y, train, test, routed, scorer,
-                                self.return_train_score, isolate=workers > 1)
+                                self.return_train_score, self.error_score, isolate=workers > 1)
             return i, j, result
 
         tasks = ((i, j, params, train, test) for i, params in enumerate(candidates)
                  for j, (train, test) in enumerate(splits))
         limit = min(workers, len(candidates) * len(splits))
-        for i, j, (score, training, fit_time, score_time) in _search_ordered(evaluate, tasks, limit):
+        for i, j, (score, training, fit_time, score_time, fit_error) in _search_ordered(evaluate, tasks, limit):
             scores[i, j], times[0, j], times[1, j] = score, fit_time, score_time
+            if fit_error is not None:
+                fit_errors.append(fit_error)
             if train_scores is not None:
                 train_scores[i, j] = training
             if j + 1 == len(splits):
                 means[:, i] = times.mean(axis=1)
                 stds[:, i] = times.std(axis=1)
+        _report_fit_failures(fit_errors, len(candidates) * len(splits), self.error_score)
         results = dict(_parameter_columns(candidates))
         results["params"] = candidates
         for i, key in enumerate(("fit_time", "score_time")):
@@ -532,6 +571,9 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
     def _run_search(self, X, y, candidates, groups, fit_params):
         if not isinstance(self.return_train_score, (bool, np.bool_)):
             raise ValueError("return_train_score must be a boolean")
+        if not (isinstance(self.error_score, numbers.Real)
+                or (isinstance(self.error_score, str) and self.error_score == "raise")):
+            raise ValueError("error_score must be a real number or 'raise'")
         workers = _workers(self.n_jobs)
         classifier = self._estimator_type == "classifier"
         y = None if y is None else _indexable(y)
@@ -654,15 +696,17 @@ class GridSearchCV(_BaseSearchCV[_Model]):
     Parallel folds copy their inputs and fit arguments before calling a fresh
     estimator. Custom copy hooks and global state may still share objects.
     """
-    _params = ("estimator", "param_grid", "scoring", "cv", "refit", "return_train_score", "n_jobs")
+    _params = ("estimator", "param_grid", "scoring", "cv", "refit", "return_train_score", "n_jobs",
+               "error_score")
 
     def __init__(self, estimator: _Model, param_grid: _Space, *, scoring: _Scoring = None,
                  cv: Any = None, refit: bool = True, return_train_score: bool = False,
-                 n_jobs: int | np.integer[Any] | None = None):
+                 n_jobs: int | np.integer[Any] | None = None, error_score: float | Literal["raise"] = np.nan):
         self.estimator = estimator
         self.param_grid = param_grid
         self.scoring = scoring
         self.n_jobs = n_jobs
+        self.error_score = error_score
         self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit
@@ -744,18 +788,20 @@ class RandomizedSearchCV(_BaseSearchCV[_Model]):
     and fit arguments; custom copy hooks and global state may still share objects.
     """
     _params = ("estimator", "param_distributions", "n_iter", "scoring", "cv", "refit",
-               "random_state", "return_train_score", "n_jobs")
+               "random_state", "return_train_score", "n_jobs", "error_score")
 
     def __init__(self, estimator: _Model, param_distributions: _Space, *,
                  n_iter: int | np.integer[Any] = 10, scoring: _Scoring = None,
                  cv: Any = None, refit: bool = True,
                  random_state: int | np.integer[Any] | np.random.RandomState | None = None,
-                 return_train_score: bool = False, n_jobs: int | np.integer[Any] | None = None):
+                 return_train_score: bool = False, n_jobs: int | np.integer[Any] | None = None,
+                 error_score: float | Literal["raise"] = np.nan):
         self.estimator = estimator
         self.param_distributions = param_distributions
         self.n_iter = n_iter
         self.scoring = scoring
         self.n_jobs = n_jobs
+        self.error_score = error_score
         self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit

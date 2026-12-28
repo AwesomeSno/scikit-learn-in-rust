@@ -262,6 +262,15 @@ the extra scoring calls and releases the training block before preparing
 the validation rows. [Check a weighted kernel search](../tests/test_search_scoring.py)
 where the training scores would select a different penalty.
 
+For both searches, `error_score=np.nan` is the default: a fold whose fit
+fails contributes NaN and reports a warning. Set a numeric `error_score` to
+use that value instead, or `"raise"` to propagate fit and scoring exceptions.
+Scorer exceptions also use the numeric fallback and issue a warning. Invalid
+scorer return values still raise. If every fit fails, the search raises
+instead of selecting a candidate. A full-data refit error always propagates.
+When scikit-learn is installed, failed fits report its `FitFailedWarning`;
+otherwise they report `RuntimeWarning`.
+
 ### What does a missed class cost?
 
 An alert system gets nine out of ten decisions right by predicting
