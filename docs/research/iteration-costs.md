@@ -478,6 +478,115 @@ Host contention and build differences prevent attributing the slower
 responses to the Lloyd loop. The evidence was sufficient to withhold
 the change. [Longer batches](parity-lloyd-batches.jsonl)
 
+### Repeating Lloyd with identical Python wrappers
+
+**Keep the short-row change experimental.** On Digits seed 43, public
+prediction took 5.54% more CPU and 9.96% more elapsed time at the paired
+median. Four CPU pairs and five elapsed pairs slowed, meeting the rule
+above. The elapsed changes ranged from −31.78% to +80.05%. The larger
+batch check did not reproduce the increase. Only the training path changed,
+so these measurements cannot identify the cause of the prediction result.
+
+The [control](https://github.com/dmoliveira/scikit-learn-in-rust/commit/85c6de7da7fe2351bf449a6364030f04fe6334f9)
+and [pilot](https://github.com/dmoliveira/scikit-learn-in-rust/commit/4a51197f73abe122070cec52a062ab972a2d763d)
+share the checked Python source digest `1be78f864d4564c1…`. The release
+extensions start `3b84ae8a6acde2b8…` and `e576bbd1b17ec37e…`. The pilot
+permits blocked products for unweighted dense inputs with 32–255 features,
+at least 1,024 rows and 8–64 centers on one macOS worker. Uncertain steps
+fall back to the ordered scan. The 784-pixel case checks the existing wide path.
+
+In the [public calls](lloyd-matched-public.jsonl), all three engines
+agreed on the 25,391 assignments across five cases. Both Rust wheels
+reproduced the v9 full-width center hashes, inertia and iteration counts.
+The Digits rows are the full dataset, reused for scoring at three seeds.
+MNIST uses its official split. The 32-component PCA fit used training
+rows only and took place outside KMeans timing. The shared transform and
+fit took 414 ms together. All four short-row fits beat scikit-learn on
+both clocks in all six rounds. No prediction reached that standard.
+
+Each pair below is **CPU / elapsed**. Fit ratios compare scikit-learn
+to the pilot; larger is faster for the pilot. Percentage changes compare
+the pilot to the Rust control, `100 × (pilot / control − 1)` within a
+round. Each cell reports the median of six rounds. Peak is the median
+of the larger sampled phase RSS per worker, in MiB.
+
+| Case · ARI ↑ | Fit ratio vs scikit-learn | Fit change % | Prediction change % | Peak: control / pilot / scikit-learn |
+|---|---:|---:|---:|---:|
+| Digits 42 · .515027 | 1.598 / 1.605 | −62.60 / −61.05 | −4.33 / −2.43 | 66.55 / 68.01 / 130.12 |
+| Digits 43 · .472154 | 1.549 / 1.477 | −54.49 / −49.42 | +5.54 / +9.96 | 66.52 / 69.20 / 130.29 |
+| Digits 44 · .533373 | 1.698 / 1.695 | −64.24 / −64.47 | +4.13 / +5.72 | 66.20 / 66.48 / 129.30 |
+| MNIST pixels · .403808 | 1.004 / 1.004 | −0.27 / −0.24 | +0.07 / +0.03 | 827.46 / 827.27 / 910.19 |
+| MNIST PCA32 · .399322 | 1.789 / 1.788 | −57.72 / −57.60 | −4.29 / −2.72 | 98.59 / 98.83 / 160.28 |
+
+The [longer runs](lloyd-matched-batches.jsonl) repeat eight fits and
+128 predictions per timing, with three timings per phase. Median Digits
+prediction changes for seeds 42, 43 and 44 were −0.49 / −0.65%,
+−0.55 / −0.45% and −0.43 / −0.52%. On seed 43 the elapsed range still
+spanned −5.76% to +27.12%. Fit CPU fell 58–62% across these batches.
+Run the checker below for absolute times, ranges, slower-pair counts
+and phase memory increases. The timing evidence comes from one M5 Pro.
+
+#### Native short-row costs
+
+The [native replay](lloyd-matched-native.jsonl) times the **control**
+algorithm on each frozen short input. An ignored release test first
+fits without timers, then checks each instrumented run against that fit.
+The coordinator verifies the same label and center hashes as the wheel.
+The first search allocates the assignments. Subsequent searches include
+packing centers, scanning distances, checking for label changes and
+reducing inertia. Updates accumulate rows and masses and form new centers.
+The step counter includes a final check with no update on Digits.
+
+Median **CPU / elapsed ms** across three runs, summing repeated phases
+within a run. Input preparation, movement checks and output validation
+are outside these intervals. Short intervals include timer overhead.
+These separate runs do not decompose a public wheel time by subtraction.
+
+| Case | Updates | Tolerance | First search | Center updates | Later searches | Query |
+|---|---:|---:|---:|---:|---:|---:|
+| Digits 42 | 25 | .549 / .547 | .356 / .355 | 1.277 / .955 | 8.259 / 8.184 | .276 / .270 |
+| Digits 43 | 16 | .535 / .533 | .360 / .355 | .780 / .618 | 5.321 / 5.278 | .329 / .329 |
+| Digits 44 | 22 | .172 / .172 | .127 / .132 | .461 / .329 | 2.583 / 2.562 | .120 / .115 |
+| MNIST PCA32 | 30 | 2.844 / 2.842 | 1.959 / 1.951 | 7.519 / 7.507 | 58.407 / 58.239 | .328 / .328 |
+
+Later searches dominated all four runs. On this 64-bit host, the assignment
+buffer holds 28,752 bytes on Digits and 960,000 bytes on PCA32. Packed
+centers and the update sums each hold 5,120 and 2,560 bytes respectively,
+plus 80 bytes for the ten counts. Movement bounds were disabled. These
+are individual buffer sizes; they need not be live together.
+
+#### Reproduce the matched comparison
+
+Use the [v9 environment](benchatlas-v9/README.md) including pandas and
+PyArrow. Build both revisions with `maturin 1.17.1` and `--release --locked`.
+Install each wheel in its own directory (`OLD`, `NEW`), then compile its
+wrappers with `python -m compileall -f --invalidation-mode checked-hash`.
+Use the current checkout for the recorder and release test. Set `TEST` to
+the lib-test executable printed by Cargo; `SCRATCH` holds private, temporary
+comparison buffers. `OUT` must have fresh destinations.
+
+```sh
+export RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+export MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+PYTHONPATH="$NEW" python -B benchmarks/benchatlas.py "$ATLAS" --datasets digits mnist \
+  --tol 1e-4 --three-way --baseline "$OLD" --check-bytecode --rounds 6 --repeats 3 \
+  --old-revision 85c6de7da7fe2351bf449a6364030f04fe6334f9 \
+  --new-revision 4a51197f73abe122070cec52a062ab972a2d763d \
+  --verify-screen docs/research/benchatlas-v9/screen.jsonl --output "$OUT/lloyd-matched-public.jsonl"
+python -B benchmarks/benchatlas_lloyd_batches.py "$ATLAS" --baseline "$OLD" --rust "$NEW" \
+  --output "$OUT/lloyd-matched-batches.jsonl"
+cargo test --release --locked --lib --no-run
+python -B benchmarks/benchatlas_short_rows.py "$ATLAS" --test "$TEST" --scratch "$SCRATCH" \
+  --output "$OUT/lloyd-matched-native.jsonl"
+python3 -SB benchmarks/benchatlas_short_rows_report.py "$OUT"
+```
+
+An interrupted attempt lacked the two optional package versions and was
+excluded. A fresh run stopped when the dataset volume disconnected.
+The [resume command](#reproduction) validated its three complete Digits
+records and kept them byte for byte. Both MNIST cases then ran in full.
+Omit `"$OUT"` from the last command to check the published files offline.
+
 ## Reproduction
 
 Use the [v9 environment](benchatlas-v9/README.md#measure-the-wheels)
