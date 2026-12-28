@@ -6,6 +6,9 @@ use libm::scalbn;
 use num_bigint::{BigInt, Sign};
 use std::{cmp::Ordering, collections::BTreeMap};
 
+mod crossed;
+pub use crossed::CrossedPairedRegressionBootstrap;
+
 #[cfg(test)]
 mod tests;
 

@@ -152,6 +152,10 @@ jobs:
           uv run --no-project python -B benchmarks/check_paired_stratified_rates.py --exe target/debug/examples/paired_stratified_rate_probe
           uv run --no-project python -B .paired-stratified-rate-profile-source/benchmarks/verify_paired_stratified_rate_profile.py \
             docs/research/paired-stratified-rates-profile-v1.json docs/research/paired-stratified-rates-profile-v1-manifest.json
+      - name: Check crossed regression against repeated sessions
+        run: |
+          cargo build --locked --example crossed_regression_probe
+          uv run --no-project python -B benchmarks/check_crossed_regression.py --exe target/debug/examples/crossed_regression_probe
       - name: Check operation fixtures, snapshots and rejection stages
         run: uv run --no-project python benchmarks/test_operations.py
       - name: Check all three forecast pilots, answer logs and frozen thresholds offline
