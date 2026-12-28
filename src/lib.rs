@@ -65,6 +65,8 @@ mod parallel;
 mod patience;
 pub mod pipeline;
 pub mod preprocessing;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod profile;
 pub mod random_projection;
 mod reduction;
 mod sample_weight;

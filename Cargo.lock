@@ -2531,6 +2531,7 @@ dependencies = [
  "rand 0.9.5",
  "rayon",
  "rustfft",
+ "rustix",
  "serde",
  "serde_json",
  "statrs 0.19.1",
