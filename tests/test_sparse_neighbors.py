@@ -5,8 +5,10 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy import sparse
+from sklearn import neighbors as reference
 from sklearn.neighbors import NearestNeighbors as Reference
 
+import sklearn_rust as rust
 from sklearn_rust import CountVectorizer, NearestNeighbors
 
 
@@ -85,6 +87,94 @@ def test_sparse_storage_cost_does_not_depend_on_the_width():
     for bad in (sparse.csr_array((1, 2)), sparse.csr_array([[np.inf]])):
         with pytest.raises(ValueError):
             model.radius_neighbors(bad)
+
+
+@pytest.mark.parametrize("name", [
+    "KNeighborsClassifier", "KNeighborsRegressor",
+    "RadiusNeighborsClassifier", "RadiusNeighborsRegressor",
+])
+@pytest.mark.parametrize("weights", ["uniform", "distance"])
+def test_supervised_mixed_storage_matches_reference_and_reloads(name, weights, restore):
+    rng = np.random.default_rng(731)
+    x = rng.normal(size=(137, 7))
+    q = rng.normal(size=(17, 7))
+    for rows in (x, q):
+        rows[:, 2:] *= rng.random(size=rows[:, 2:].shape) > .6
+    classifier = name.endswith("Classifier")
+    y = np.where(np.arange(len(x)) % 2, "measured", "missing") if classifier else x[:, 0]
+    options = {"n_neighbors": 4} if name.startswith("K") else {"radius": 4.5}
+    expected = getattr(reference, name)(weights=weights, algorithm="brute", **options).fit(x, y)
+    for train in (np.asarray, sparse.csr_array, sparse.coo_matrix):
+        model = getattr(rust, name)(weights=weights, **options).fit(train(x), y)
+        saved = restore(model)
+        for query in (q, sparse.csc_matrix(q)):
+            pred = expected.predict(query)
+            for fitted in (model, saved):
+                if classifier:
+                    assert_array_equal(fitted.predict(query), pred)
+                    assert_allclose(fitted.predict_proba(query), expected.predict_proba(query), atol=1e-13)
+                else:
+                    assert_allclose(fitted.predict(query), pred, atol=1e-13)
+            query_method = "kneighbors_graph" if name.startswith("K") else "radius_neighbors_graph"
+            kwargs = {} if name.startswith("K") else {"sort_results": True}
+            graph = getattr(saved, query_method)(query, mode="distance", **kwargs)
+            control = getattr(expected, query_method)(query, mode="distance", **kwargs)
+            assert_array_equal(graph.indptr, control.indptr)
+            assert_array_equal(graph.indices, control.indices)
+            assert_allclose(graph.data, control.data, atol=1e-13)
+
+
+def test_sparse_wide_models_keep_exact_matches_and_empty_balls(restore):
+    width = 2**32 + 1
+    x = sparse.csr_array(([0., 4., 9.], [0, width - 1, width - 1], [0, 0, 1, 2, 3]),
+                         shape=(4, width))
+    zeros = sparse.csr_array((1, width))
+    unseen = sparse.csr_array(([2.], [width - 1], [0, 1]), shape=(1, width))
+    y = [41, 7, 50, 50]
+    model = rust.KNeighborsClassifier(3, weights="distance").fit(x, y)
+    saved = restore(model)
+    x.data[:] = 123.
+    for fitted in (model, saved):
+        assert_array_equal(fitted.kneighbors(zeros, return_distance=False), [[0, 1, 2]])
+        assert_array_equal(fitted.predict(zeros), [7])
+        assert_array_equal(fitted.predict_proba(zeros), [[.5, .5, 0.]])
+        with pytest.raises(ValueError, match="feature"):
+            fitted.predict(sparse.csr_array((1, 2)))
+    ball = restore(rust.RadiusNeighborsClassifier(radius=0., outlier_label=7).fit(x, y))
+    assert_array_equal(ball.predict(unseen), [7])
+    assert_array_equal(ball.predict_proba(unseen), [[1., 0., 0.]])
+    mean = restore(rust.RadiusNeighborsRegressor(radius=0.).fit(x, y))
+    with pytest.warns(UserWarning, match="No neighbors"):
+        assert np.isnan(mean.predict(unseen)).all()
+
+
+@pytest.mark.parametrize("contamination", ["auto", .08])
+def test_sparse_outlier_self_exclusion_and_novelty(contamination, restore):
+    rng = np.random.default_rng(162)
+    x = rng.normal(size=(101, 8))
+    q = rng.normal(size=(17, 8))
+    x[:, 4:] *= rng.integers(2, size=x[:, 4:].shape)
+    x[1] = x[0]  # Duplicate coordinates still represent separate rows.
+    args = dict(n_neighbors=6, contamination=contamination)
+    for novelty in (False, True):
+        control = reference.LocalOutlierFactor(**args, novelty=novelty, algorithm="brute")
+        model = rust.LocalOutlierFactor(**args, novelty=novelty)
+        rows = sparse.csr_array(x)
+        if novelty:
+            control.fit(x)
+            model.fit(rows)
+            saved = restore(model)
+            for query in (q, sparse.coo_matrix(q)):
+                assert_allclose(saved.score_samples(query), control.score_samples(query), atol=1e-12)
+                assert_allclose(saved.decision_function(query), control.decision_function(query), atol=1e-12)
+                assert_array_equal(saved.predict(query), control.predict(query))
+        else:
+            assert_array_equal(model.fit_predict(rows), control.fit_predict(x))
+        assert_allclose(model.negative_outlier_factor_, control.negative_outlier_factor_, atol=1e-12)
+        assert_allclose(model.offset_, control.offset_, atol=1e-12)
+        ids = model.kneighbors(return_distance=False)
+        assert ids[0, 0] == 1 and ids[1, 0] == 0
+        assert not np.any(ids == np.arange(len(x))[:, None])
 
 
 @pytest.mark.parametrize("make", [np.asarray, sparse.csr_array])

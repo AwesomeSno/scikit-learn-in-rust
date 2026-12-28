@@ -60,6 +60,15 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `ColumnTransformer` accepts sparse input with compatible branches,
+  including the remainder. `n_jobs`, `verbose` and `transformer_weights`
+  control [branch execution and weighting](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/model_selection.md).
+  Type checkers distinguish dense and CSR outputs (#162, #166, #167).
+- Python `CalibratedClassifierCV` accepts sparse features with a compatible
+  base classifier and supports `n_jobs` and `ensemble`. The default pools
+  held-out responses for frozen classifiers and averages fold models for
+  other classifiers. See the [calibration guide](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/model_selection.md#which-rows-teach-the-probability-curve)
+  (#162, #166, #167).
 - Python `OneVsRestClassifier`, `OneVsOneClassifier`, `OutputCodeClassifier`,
   `MultiOutputClassifier` and `MultiOutputRegressor` accept `n_jobs` for
   independent fits. Multi-output label and value predictions use the same
@@ -72,9 +81,20 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   `RFECV`, `SelectFromModel` and `SequentialFeatureSelector` now accept
   sparse features when their inner estimator does. Chain steps keep
   appended columns sparse and selectors return sparse subsets (#162).
+- Euclidean neighbor classifiers, regressors and `LocalOutlierFactor`
+  accept sparse training and query rows, including after a checkpoint reload.
+  Python type checkers retain the fitted subclass and distinguish labels,
+  probabilities and numeric scores (#162, #166).
+- `LocalOutlierFactor` exposes only the response methods available in its
+  current `novelty` mode, including when used inside a pipeline (#162).
 - Python linear regressors retain the subclass type through `fit`.
   Type checkers also distinguish the mean from the `(mean, std)` pair
   returned by Bayesian regression with `return_std=True` (#166).
+- Least-squares, Ridge, pursuit, least-angle, kernel and multi-task
+  regressors advertise their target matrix support. Poisson and Gamma
+  declare their target domain. `TransformedTargetRegressor` follows the
+  configured regressor for multi-output support. Its fitted methods and
+  those of `KernelRidge` are typed for callers (#162, #166).
 - `RidgeCV` and `RidgeClassifierCV` reuse centered training products across
   penalties on eligible dense folds. Weak penalties keep the SVD solver.
   See the [model selection study](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/model-search.md).

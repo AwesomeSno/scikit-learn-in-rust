@@ -171,13 +171,9 @@ def test_import_does_not_load_sklearn():
 PORT_GAPS = {
     "sparse": frozenset("""
         AdaBoostClassifier AdaBoostRegressor BaggingClassifier BaggingRegressor
-        CalibratedClassifierCV ColumnTransformer DecisionTreeClassifier
-        DecisionTreeRegressor ExtraTreeClassifier ExtraTreeRegressor
+        DecisionTreeClassifier DecisionTreeRegressor ExtraTreeClassifier ExtraTreeRegressor
         ExtraTreesClassifier ExtraTreesRegressor GradientBoostingClassifier GradientBoostingRegressor
-        KNeighborsClassifier KNeighborsRegressor LocalOutlierFactor
-        NuSVC RadiusNeighborsClassifier
-        RadiusNeighborsRegressor RandomForestClassifier RandomForestRegressor
-        RandomTreesEmbedding
+        NuSVC RandomForestClassifier RandomForestRegressor RandomTreesEmbedding
     """.split()),
 }
 
@@ -208,6 +204,70 @@ def test_tags_match_reference(name):
         assert ours == expected, inner
 
 
+@pytest.mark.parametrize("name", [
+    "LinearRegression", "Ridge", "Lars", "LassoLars", "OrthogonalMatchingPursuit",
+    "KernelRidge", "TransformedTargetRegressor", "MultiTaskElasticNet", "MultiTaskElasticNetCV",
+    "MultiTaskLasso", "MultiTaskLassoCV",
+])
+def test_regressor_target_shape_tags_match_actual_fits(name):
+    from scipy import sparse
+
+    rng = np.random.default_rng(162)
+    x = rng.normal(size=(45, 5))
+    y = x[:, [3, 0]] + [1., 3.]
+    model = getattr(rust, name)()
+    tags = get_tags(model).target_tags
+    expected = get_tags(REFERENCE[name]()).target_tags
+    assert tags.multi_output == expected.multi_output is True
+    assert tags.single_output == expected.single_output
+
+    formats = (np.asarray, sparse.csr_array) if get_tags(model).input_tags.sparse else (np.asarray,)
+    for storage in formats:
+        train, query = storage(x), storage(x[::4])
+        result = model.fit(train, y).predict(query)
+        assert result.shape == (len(y[::4]), 2)
+        if name in ("LinearRegression", "Ridge", "KernelRidge", "TransformedTargetRegressor"):
+            # The default sparse Ridge cutoff is looser than the Rust solve.
+            options = {"solver": "lsqr", "tol": 1e-13} if name == "Ridge" else {}
+            reference = REFERENCE[name](**options).fit(train, y).predict(query)
+            assert_allclose(result, reference, atol=1e-7, rtol=1e-7)
+        assert np.isfinite(model.score(train, y))
+        if tags.single_output:
+            assert model.fit(train, y[:, 0]).predict(query).shape == (len(y[::4]),)
+        else:
+            with pytest.raises(ValueError, match="target matrix"):
+                model.fit(train, y[:, 0])
+
+
+def test_target_regressor_multi_output_tag_follows_the_current_base():
+    x = np.arange(8.)[:, None]
+    y = np.hstack((x + 1., 8. - x))
+    model = rust.TransformedTargetRegressor()
+    assert get_tags(model).target_tags.multi_output
+    assert model.fit(x, y).predict(x).shape == y.shape
+    model.set_params(regressor=rust.HuberRegressor())
+    assert not get_tags(model).target_tags.multi_output
+    with pytest.raises(ValueError, match="target vector"):
+        model.fit(x, y)
+    assert model.predict(x).shape == y.shape
+
+
+@pytest.mark.parametrize("name,minimum", [("PoissonRegressor", 0.), ("GammaRegressor", .01)])
+def test_glm_positive_target_tags_allow_negative_features(name, minimum):
+    x = [[-1.], [0.], [1.]]
+    y = [minimum, 2., 4.]
+    model = getattr(rust, name)()
+    tags = get_tags(model)
+    assert tags.target_tags.positive_only == get_tags(REFERENCE[name]()).target_tags.positive_only is True
+    assert not tags.input_tags.positive_only
+    assert (model.fit(x, y).predict(x) > 0.).all()
+    with pytest.raises(ValueError, match="invalid targets"):
+        model.fit(x, [-1., 2., 4.])
+    if minimum:
+        with pytest.raises(ValueError, match="invalid targets"):
+            model.fit(x, [0., 2., 4.])
+
+
 @pytest.mark.parametrize("wrap", [
     lambda inner: rust.GridSearchCV(inner, {}),
     lambda inner: rust.RandomizedSearchCV(inner, {}),
@@ -216,8 +276,10 @@ def test_tags_match_reference(name):
     lambda inner: rust.FrozenEstimator(inner),
     lambda inner: rust.SelfTrainingClassifier(inner),
     lambda inner: rust.FixedThresholdClassifier(inner),
+    lambda inner: rust.CalibratedClassifierCV(inner),
 ], ids=["GridSearchCV", "RandomizedSearchCV", "TunedThresholdClassifierCV",
-        "Pipeline", "FrozenEstimator", "SelfTrainingClassifier", "FixedThresholdClassifier"])
+        "Pipeline", "FrozenEstimator", "SelfTrainingClassifier", "FixedThresholdClassifier",
+        "CalibratedClassifierCV"])
 def test_meta_estimators_report_inner_sparse_support(wrap):
     assert get_tags(wrap(rust.LogisticRegression())).input_tags.sparse
     assert not get_tags(wrap(rust.DecisionTreeClassifier())).input_tags.sparse

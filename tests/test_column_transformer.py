@@ -1,11 +1,17 @@
 """Column selections and the fitted remainder must survive held-out transforms."""
+import inspect
+from threading import Barrier, Event, get_ident
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
+from scipy import sparse
 from sklearn import preprocessing
+from sklearn.base import clone
 from sklearn.compose import ColumnTransformer as Reference
 from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import KFold
+from sklearn.utils import get_tags
 
 import sklearn_rust as rust
 
@@ -94,3 +100,147 @@ def test_invalid_remainder_or_query_cannot_change_the_fitted_schema():
     for invalid in (x[:, :2], np.c_[x, x], x[0]):
         with pytest.raises(ValueError):
             model.transform(invalid)
+
+
+@pytest.mark.parametrize("storage", [sparse.csr_matrix, sparse.csc_array, sparse.coo_matrix])
+@pytest.mark.parametrize("threshold", [0., .25, 1.])
+@pytest.mark.parametrize("jobs", [None, 2])
+def test_weighted_sparse_columns_and_remainder_match_reference(storage, threshold, jobs):
+    x = np.eye(8, 4)
+    q = np.arange(12.).reshape(3, 4)
+    weights = {"scale": .5, "remainder": -2., "id": 3}
+
+    def make(cls, lib, jobs):
+        branches = [("scale", lib.StandardScaler(with_mean=False), [3, 0]),
+                    ("empty", "passthrough", []), ("id", "passthrough", [2])]
+        return cls(branches, remainder=lib.MaxAbsScaler(), n_jobs=jobs,
+                   sparse_threshold=threshold, transformer_weights=weights)
+
+    ref = make(Reference, preprocessing, None)
+    model = clone(make(rust.ColumnTransformer, rust, jobs))
+    inputs = storage(x)
+    a = model.fit_transform(inputs)
+    b = ref.fit_transform(sparse.csr_matrix(x))
+    assert model.sparse_output_ == ref.sparse_output_ == (threshold > .125)
+    assert_array_equal(model.get_feature_names_out(), ref.get_feature_names_out())
+    assert [branch.inputs for branch in model.lineage_] == [(3, 0), (), (2,), (1,)]
+    for got, want in ((a, b), (model.transform(storage(q)), ref.transform(sparse.csr_matrix(q)))):
+        if model.sparse_output_:
+            assert got.format == want.format == "csr"
+            got, want = got.toarray(), want.toarray()
+        assert_allclose(got, want, rtol=1e-13)
+    assert_allclose(model.inverse_transform(a).astype(float), x, atol=1e-14)
+    assert_array_equal(inputs.toarray(), x)
+
+
+def test_sparse_tags_follow_branches_and_the_remainder():
+    def signature(cls):
+        return [(p.name, p.kind, p.default) for p in inspect.signature(cls).parameters.values()]
+
+    assert signature(rust.ColumnTransformer) == signature(Reference)
+    model = rust.ColumnTransformer([("scale", rust.StandardScaler(), [0])], remainder="passthrough")
+    assert not get_tags(model).input_tags.sparse
+    assert get_tags(model.set_params(scale__with_mean=False)).input_tags.sparse
+    assert not get_tags(model.set_params(remainder=rust.StandardScaler())).input_tags.sparse
+    assert get_tags(model.set_params(remainder="drop", scale="passthrough")).input_tags.sparse
+    assert get_tags(model.set_params(scale=preprocessing.MaxAbsScaler())).input_tags.sparse
+
+
+def test_sparse_selection_keeps_integer_ids_and_widens_duplicate_entries(monkeypatch):
+    model = rust.ColumnTransformer([("id", "passthrough", [1])], remainder="passthrough",
+                                   sparse_threshold=1., n_jobs=2)
+    x = sparse.coo_matrix((np.array([100, 100, -2], dtype=np.int8),
+                           ([0, 0, 1], [1, 1, 0])), shape=(4, 2))
+    ids = sparse.csr_matrix(np.array([[0, 2**63 + 1], [0, 0]], dtype=np.uint64))
+
+    def fail(*args, **kwargs):
+        pytest.fail("expanded a sparse input or branch")
+
+    monkeypatch.setattr(sparse.csr_matrix, "toarray", fail)
+    monkeypatch.setattr(sparse.csr_matrix, "todense", fail)
+    for f in (model.fit_transform, model.transform):
+        assert_array_equal(f(x).data, [200., -2.])
+        assert_array_equal(f(ids).data, ids.data)
+    assert_array_equal(x.data, [100, 100, -2])
+    model.set_params(remainder=rust.MaxAbsScaler())
+    with pytest.raises(ValueError, match="id.*lose integer precision"):
+        model.fit(ids)
+
+
+def test_parallel_branches_reassemble_in_declaration_order_and_preserve_fitted_state(capsys):
+    events = [Event(), Event()]
+    barrier = Barrier(2, timeout=10)
+    caller = get_ident()
+
+    class Branch:
+        def fit(self, X, y):
+            self.index = X[0, 0]
+            self.worker = get_ident()
+            self.calls = 0
+            return self
+
+        def transform(self, X):
+            # Both operations must overlap, and the second branch finishes first.
+            assert X.format == "csr"
+            barrier.wait()
+            event = events[self.calls]
+            self.calls += 1
+            if self.index:
+                event.set()
+            else:
+                assert event.wait(timeout=10)
+            return X
+
+    template = Branch()
+    model = rust.ColumnTransformer([("first", template, [0]), ("last", template, [1]),
+                                    ("omit", "drop", [2])], n_jobs=2, verbose=True)
+    x = np.arange(18).reshape(6, 3)
+    assert_array_equal(model.fit_transform(sparse.coo_array(x)), x[:, :2])
+    log = capsys.readouterr().out
+    assert log.count("[ColumnTransformer]") == 2 and "first" in log and "last" in log and "omit" not in log
+    assert not hasattr(template, "worker")
+    assert len({caller, *(branch.worker for _, branch, _ in model.transformers_[:2])}) == 3
+    old = model.transformers_
+    for opts, error in [(dict(n_jobs=0), "n_jobs"), (dict(verbose=1), "verbose"),
+                        (dict(transformer_weights={"remainder": np.nan}), "finite scalar"),
+                        (dict(transformer_weights=[]), "transformer_weights")]:
+        model.set_params(n_jobs=2, verbose=False, transformer_weights=None,
+                         transformers=[], remainder="passthrough").set_params(**opts)
+        with pytest.raises(ValueError, match=error):
+            model.fit(x)
+    assert model.transformers_ is old
+    model.set_params(transformer_weights=None)
+    assert_array_equal(model.transform(sparse.csc_matrix(x[::-1])), x[::-1, :2])
+
+
+@pytest.mark.parametrize("weight", [-2., 49., 1.e-318])
+def test_live_weights_and_zero_weight_recovery_keep_unaffected_fields(weight):
+    x = np.array([[0, 1], [1, 2], [2, 3], [3, 4]])
+    steps = [("city", rust.OneHotEncoder(), [0])]
+    weights = {"city": weight, "remainder": .5}
+    model = rust.ColumnTransformer(steps, remainder="passthrough", sparse_threshold=1.,
+                                   transformer_weights=weights)
+    values = model.fit_transform(x)
+    assert values.format == "csr"
+    before = values.data.copy()
+    assert_array_equal(model.inverse_transform(values), x)
+    assert_array_equal(values.data, before)
+    zeroed = model.set_params(transformer_weights={"city": 0.}).transform(x)
+    assert_array_equal(zeroed.toarray()[:, :-1], 0.)
+    part = model.inverse_transform(zeroed, partial=True)
+    assert_array_equal(part.missing, [[True, False]] * 4)
+    assert_array_equal(part.values[:, 1], x[:, 1])
+    with pytest.raises(ValueError, match="city.*zero weight"):
+        model.inverse_transform(zeroed)
+
+
+@pytest.mark.parametrize("storage", [np.asarray, sparse.csr_array])
+def test_integer_weight_preserves_wide_ids_and_rejects_overflow(storage):
+    model = rust.ColumnTransformer([], remainder="passthrough", sparse_threshold=1.,
+                                   transformer_weights={"remainder": -2})
+    x = np.array([[2**55 + 1], [0]], dtype=np.int64)
+    output = model.fit_transform(storage(x))
+    assert isinstance(output, storage if storage is sparse.csr_array else np.ndarray)
+    assert model.inverse_transform(output).tolist() == x.tolist()
+    with pytest.raises(ValueError, match="overflow"):
+        model.transform(storage(np.array([[90]], dtype=np.int8)))

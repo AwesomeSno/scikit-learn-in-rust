@@ -63,6 +63,7 @@ class LinearRegression(_Linear):
     data. ``tol`` controls the unconstrained SVD and LSQR solvers.
     """
     positive = False  # Wrappers saved before the option was introduced.
+    _target_multi_output = True
     _sparse_input = property(lambda self: not self.positive)
     _params = ("fit_intercept", "tol", "positive")
 
@@ -209,6 +210,7 @@ class TheilSenRegressor(_Linear):
 class Ridge(_Linear):
     """Weighted ridge; dense single-output batches also support partial_fit."""
     _sparse_input = True
+    _target_multi_output = True
     _params = ("alpha", "fit_intercept")
 
     def __init__(self, alpha: float = 1.0, *, fit_intercept: bool = True) -> None:
@@ -612,12 +614,14 @@ class _Generalized(_Linear):
 class PoissonRegressor(_Generalized):
     """Log-link regression for counts and rates, with optional exposure weights."""
     _sparse_input = True
+    _target_positive_only = True
     power = 1.
 
 
 class GammaRegressor(_Generalized):
     """Log-link regression for positive, continuous targets."""
     _sparse_input = True
+    _target_positive_only = True
     power = 2.
 
 
@@ -636,6 +640,8 @@ class TweedieRegressor(_Generalized):
 
 class _Coordinate(_Linear):
     _joint = False
+    _target_multi_output = property(lambda self: self._joint)
+    _target_single_output = property(lambda self: not self._joint)
     n_iter_: int
     dual_gap_: float
     converged_: bool
@@ -852,6 +858,7 @@ def _budget(value):
 class OrthogonalMatchingPursuit(_Independent):
     """Greedy least squares with either a feature budget or a residual energy limit."""
     _params = ("n_nonzero_coefs", "tol", "fit_intercept")
+    _target_multi_output = True
 
     def __init__(self, *, n_nonzero_coefs: int | None = None, tol: float | None = None,
                  fit_intercept: bool = True) -> None:
@@ -952,6 +959,7 @@ class _Angle(_Independent):
 class Lars(_Angle):
     """Least-angle regression, with one path per target."""
     _params = ("fit_intercept", "n_nonzero_coefs", "fit_path")
+    _target_multi_output = True
 
     def __init__(self, *, fit_intercept: bool = True, n_nonzero_coefs: int = 500,
                  fit_path: bool = True) -> None:
@@ -962,6 +970,7 @@ class LassoLars(_Angle):
     """Trace the least-angle Lasso path to the requested penalty."""
     _params = ("alpha", "fit_intercept", "max_iter", "fit_path", "positive")
     _lasso = True
+    _target_multi_output = True
 
     def __init__(self, alpha: float = 1., *, fit_intercept: bool = True, max_iter: int = 500,
                  fit_path: bool = True, positive: bool = False) -> None:

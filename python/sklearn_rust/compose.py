@@ -1,40 +1,49 @@
 """Meta-estimators for column-wise transformations and target transformations."""
 import numbers
-from typing import Any, TypeVar
+from time import perf_counter
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from ._base import (_Estimator, _feature_block, _fit_transform, _fresh_estimator, _input_names,
+from ._base import (_csr_rows, _Estimator, _feature_block, _fit_transform, _fresh_estimator, _input_names,
                     _not_fitted, _Regressor, _responses, _stack_blocks, _stack_names, _tags_of,
-                    _Transformer, _transform_names)
+                    _transform_names)
+from ._members import _ordered_map, _workers
+from ._row_types import _DenseOrCSR, _Rows
 from .preprocessing import FunctionTransformer
 from ._column_inverse import (ColumnLineage as ColumnLineage, PartialColumns as PartialColumns,
                               _ColumnInverse)
 
 
 _ColumnT = TypeVar("_ColumnT", bound="ColumnTransformer")
+_TargetT = TypeVar("_TargetT", bound="TransformedTargetRegressor")
 
 
-def _stack_columns(blocks, rows, sparse, passthrough):
-    result = _stack_blocks(blocks, rows, sparse=sparse)
+def _check_precision(name, block, dtype):
     # Joining e.g. integer IDs to indicators can promote both to float.
     # A rounded ID cannot be diagnosed later from the output alone.
-    if result.dtype.kind in "fc":
-        bits = np.finfo(result.dtype).nmant + 1
-        for name, block in passthrough:
-            if block.dtype.kind not in "iu" or block.dtype.itemsize * 8 <= bits:
-                continue
-            if block.size and (int(block.max()) > 2**bits or int(block.min()) < -(2**bits)):
-                # Comparing arrays directly would promote both sides again.
-                original = block.astype(object)
-                promoted = block.astype(result.dtype).astype(object)
-                if not np.array_equal(original, promoted):
-                    raise ValueError(f"Branch {name!r} would lose integer precision in {result.dtype}")
+    if dtype.kind not in "fc" or block.dtype.kind not in "iu":
+        return
+    bits = np.finfo(dtype).nmant + 1
+    values = block.data if hasattr(block, "tocsr") else block
+    if values.dtype.itemsize * 8 <= bits or not values.size:
+        return
+    if int(values.max()) > 2**bits or int(values.min()) < -(2**bits):
+        # Comparing arrays directly would promote both sides again.
+        if not np.array_equal(values.astype(object), values.astype(dtype).astype(object)):
+            raise ValueError(f"Branch {name!r} would lose integer precision in {dtype}")
+
+
+def _stack_columns(blocks, rows, sparse, active):
+    result = _stack_blocks(blocks, rows, sparse=sparse)
+    for (name, trans, _), block in zip(active, blocks):
+        if trans == "passthrough":
+            _check_precision(name, block, result.dtype)
     return result
 
 
-class ColumnTransformer(_ColumnInverse, _Transformer):
+class ColumnTransformer(_ColumnInverse, _Estimator):
     """Fit each column branch independently, even when templates are shared.
 
     Inspect ``transformers_`` for the fitted branches, including any
@@ -44,16 +53,51 @@ class ColumnTransformer(_ColumnInverse, _Transformer):
     from ``transform(X)``.
     With a sparse branch, training density strictly below ``sparse_threshold``
     selects CSR for training and later queries. Dense branches count as full.
+    ``n_jobs`` bounds independent branch fits and transformations. Apply a
+    numeric multiplier to a branch by name with ``transformer_weights``.
     """
-    _params = ("transformers", "remainder", "sparse_threshold", "verbose_feature_names_out")
-    verbose_feature_names_out = True
+    n_jobs: int | np.integer[Any] | None = None
+    transformer_weights: dict[str, float] | None = None
+    sparse_output_: bool
+    verbose = False
+    verbose_feature_names_out: bool | str | Callable[[str, str], str] = True
 
-    def __init__(self, transformers, *, remainder="drop", sparse_threshold=0.3,
-                 verbose_feature_names_out=True):
+    def __init__(self, transformers: list[tuple[str, Any, Any]], *, remainder: Any = "drop",
+                 sparse_threshold: float = 0.3, n_jobs: int | np.integer[Any] | None = None,
+                 transformer_weights: dict[str, float] | None = None, verbose: bool = False,
+                 verbose_feature_names_out: bool | str | Callable[[str, str], str] = True) -> None:
         self.transformers = transformers
         self.remainder = remainder
         self.sparse_threshold = sparse_threshold
+        self.n_jobs = n_jobs
+        self.transformer_weights = transformer_weights
+        self.verbose = verbose
         self.verbose_feature_names_out = verbose_feature_names_out
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        try:
+            branches = [step for _, step, _ in self.transformers] + [self.remainder]
+            tags.input_tags.sparse = all(step in ("drop", "passthrough") or _tags_of(step).input_tags.sparse
+                                         for step in branches)
+        except (AttributeError, TypeError, ValueError):
+            tags.input_tags.sparse = False
+        return tags
+
+    def _weight_block(self, name, trans, block):
+        weight = self._branch_weight(name)
+        if weight is None:
+            return block
+        result = block * weight
+        if trans == "passthrough" and weight and block.dtype.kind in "iu":
+            _check_precision(name, block, result.dtype)
+            if result.dtype.kind in "iu" and block.size:
+                values = block.data if hasattr(block, "tocsr") else block
+                info = np.iinfo(result.dtype)
+                for bound in (values.min(), values.max()):
+                    if not info.min <= int(bound) * int(weight) <= info.max:
+                        raise ValueError(f"Branch {name!r} would overflow in {result.dtype}")
+        return result
 
     @staticmethod
     def _col_indices(arr, cols):
@@ -98,39 +142,47 @@ class ColumnTransformer(_ColumnInverse, _Transformer):
         if remaining:
             yield "remainder", remainder, remaining
 
-    # Column branches do not accept arbitrary fit keywords from the generic estimator.
-    def fit(self: _ColumnT, X: Any, y: Any = None) -> _ColumnT:  # type: ignore[override]
+    def fit(self: _ColumnT, X: _Rows, y: Any = None) -> _ColumnT:
         self.fit_transform(X, y)
         return self
 
-    def fit_transform(self, X, y=None):
+    def fit_transform(self, X: _Rows, y: Any = None) -> _DenseOrCSR:
+        workers = _workers(self.n_jobs)
+        if not isinstance(self.verbose, (bool, np.bool_)):
+            raise ValueError("verbose must be a Boolean")
         if not isinstance(self.sparse_threshold, numbers.Real) or not 0 <= self.sparse_threshold <= 1:
             raise ValueError("sparse_threshold must be between 0 and 1")
         verbose = self.verbose_feature_names_out
         if not isinstance(verbose, (bool, np.bool_, str)) and not callable(verbose):
             raise ValueError("verbose_feature_names_out must be a Boolean, format string or callable")
-        arr = np.asarray(X)
+        arr = _csr_rows(X) if hasattr(X, "tocsr") else np.asarray(X)
         if arr.ndim != 2:
             raise ValueError("Expected a feature matrix")
+        fitted = list(self._branches(arr))
+        indices = [i for i, (_, trans, idx) in enumerate(fitted) if idx and trans != "drop"]
+
+        def train(i):
+            name, trans, idx = fitted[i]
+            start = perf_counter()
+            block = arr[:, idx]
+            if trans != "passthrough":
+                trans = _fresh_estimator(trans)
+                block = _feature_block(_fit_transform(trans, block, y))
+            block = self._weight_block(name, trans, block)
+            if self.verbose:
+                print(f"[ColumnTransformer] Processing {name}, total={perf_counter() - start:.3f}s")
+            return (name, trans, idx), block
+
         blocks = []
-        fitted = []
-        passthrough = []
-        for name, trans, idx in self._branches(arr):
-            if idx and trans != "drop":
-                sub = arr[:, idx]
-                if trans == "passthrough":
-                    passthrough.append((name, sub))
-                else:
-                    trans = _fresh_estimator(trans)
-                    sub = _feature_block(_fit_transform(trans, sub, y))
-                blocks.append(sub)
-            fitted.append((name, trans, idx))
+        for i, (branch, block) in zip(indices, _ordered_map(train, indices, workers)):
+            fitted[i] = branch
+            blocks.append(block)
         sparse = False
         if any(hasattr(b, "tocsr") for b in blocks):
             stored = sum(b.nnz if hasattr(b, "tocsr") else b.size for b in blocks)
             total = sum(b.shape[0] * b.shape[1] for b in blocks)
             sparse = total > 0 and stored / total < self.sparse_threshold
-        result = _stack_columns(blocks, len(arr), sparse, passthrough)
+        result = _stack_columns(blocks, arr.shape[0], sparse, (fitted[i] for i in indices))
         self.lineage_ = self._column_lineage(fitted, blocks)
         self.sparse_output_ = sparse
         self.transformers_ = fitted
@@ -162,23 +214,21 @@ class ColumnTransformer(_ColumnInverse, _Transformer):
             blocks.append((name, out))
         return _stack_names(blocks, self.verbose_feature_names_out)
 
-    def transform(self, X):
-        branches = self._active_branches()
-        arr = np.asarray(X)
+    def transform(self, X: _Rows) -> _DenseOrCSR:
+        branches = list(self._active_branches())
+        arr = _csr_rows(X) if hasattr(X, "tocsr") else np.asarray(X)
         if arr.ndim != 2 or arr.shape[1] != self.n_features_in_:
             raise ValueError("Expected a matrix with matching feature count")
-        blocks = []
-        passthrough = []
-        for i, name, trans, idx in branches:
+
+        def apply(branch):
+            i, name, trans, idx = branch
             sub = arr[:, idx]
-            if trans == "passthrough":
-                block = sub
-                passthrough.append((name, block))
-            else:
-                block = _feature_block(trans.transform(sub))
+            block = sub if trans == "passthrough" else _feature_block(trans.transform(sub))
             self._check_width(i, name, block.shape[1])
-            blocks.append(block)
-        return _stack_columns(blocks, len(arr), self.sparse_output_, passthrough)
+            return self._weight_block(name, trans, block)
+
+        blocks = _ordered_map(apply, branches, _workers(self.n_jobs))
+        return _stack_columns(blocks, arr.shape[0], self.sparse_output_, (b[1:] for b in branches))
 
 
 class TransformedTargetRegressor(_Regressor, _Estimator):
@@ -189,7 +239,9 @@ class TransformedTargetRegressor(_Regressor, _Estimator):
     """
     _params = ("regressor", "transformer", "func", "inverse_func")
 
-    def __init__(self, regressor=None, *, transformer=None, func=None, inverse_func=None):
+    def __init__(self, regressor: Any = None, *, transformer: Any = None,
+                 func: Callable[[NDArray[np.float64]], Any] | None = None,
+                 inverse_func: Callable[[NDArray[np.float64]], Any] | None = None) -> None:
         self.regressor = regressor
         self.transformer = transformer
         self.func = func
@@ -209,7 +261,7 @@ class TransformedTargetRegressor(_Regressor, _Estimator):
         tags.regressor_tags.poor_score = True
         return tags
 
-    def fit(self, X, y):
+    def fit(self: _TargetT, X: _Rows, y: ArrayLike) -> _TargetT:
         targets, vector = _responses(y)
         if self.transformer is None:
             if (self.func is None) != (self.inverse_func is None):
@@ -231,9 +283,12 @@ class TransformedTargetRegressor(_Regressor, _Estimator):
         self._vector_target, self.n_features_in_ = vector, width
         return self
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[Any]:
         if not hasattr(self, "regressor_"):
             raise _not_fitted()
         pred, _ = _responses(self.regressor_.predict(X))
         out = self.transformer_.inverse_transform(pred)
         return out[:, 0] if self._vector_target and out.ndim == 2 and out.shape[1] == 1 else out
+
+    if TYPE_CHECKING:
+        def score(self, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> float: ...

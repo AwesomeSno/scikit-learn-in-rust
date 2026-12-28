@@ -205,6 +205,9 @@ def test_local_outlier_factor_and_novelty_are_distinct(fraction):
     args = dict(n_neighbors=13, contamination=fraction)
     model = rust.LocalOutlierFactor(**args)
     ref = neighbors.LocalOutlierFactor(**args)
+    responses = ("fit_predict", "score_samples", "decision_function", "predict")
+    assert [hasattr(model, name) for name in responses] == [True, False, False, False]
+    assert [hasattr(model, name) for name in responses] == [hasattr(ref, name) for name in responses]
     assert_array_equal(model.fit_predict(x), ref.fit_predict(x))
     assert_allclose(model.negative_outlier_factor_, ref.negative_outlier_factor_, atol=1e-12)
     assert_allclose(model.offset_, ref.offset_, atol=1e-12)
@@ -212,6 +215,8 @@ def test_local_outlier_factor_and_novelty_are_distinct(fraction):
         model.predict(query)
     model = clone(model).set_params(novelty=True).fit(x)
     ref = clone(ref).set_params(novelty=True).fit(x)
+    assert [hasattr(model, name) for name in responses] == [False, True, True, True]
+    assert [hasattr(model, name) for name in responses] == [hasattr(ref, name) for name in responses]
     with pytest.raises(AttributeError):
         model.fit_predict(x)
     assert_allclose(model.score_samples(query), ref.score_samples(query), atol=1e-12)
