@@ -1,6 +1,6 @@
 //! Keep one dense split in flight for estimators taking owned-array references.
 use super::{Folds, validation_range};
-use crate::{Array1, Axis, Labels, Matrix, Result};
+use crate::{Array1, Axis, Labels, Matrix, Result, model_selection::Split};
 use ndarray::{Zip, concatenate, s};
 use std::ops::Range;
 
@@ -8,11 +8,20 @@ pub(crate) struct Fold<T> {
     pub train: Matrix,
     pub targets: Array1<T>,
     pub test: Matrix,
-    /// Original positions of the test rows, in input order.
+    /// Original positions of the test rows, in prediction order.
     pub indices: Vec<usize>,
 }
 
 impl<T: Clone> Fold<T> {
+    pub(crate) fn indexed(x: &Matrix, y: &Array1<T>, split: &Split) -> Self {
+        Self {
+            train: x.select(Axis(0), &split.train),
+            targets: y.select(Axis(0), &split.train),
+            test: x.select(Axis(0), &split.test),
+            indices: split.test.clone(),
+        }
+    }
+
     // Stratification assigns one fold ID per row. Append directly to the two
     // output buffers: selecting via ndarray would allocate a view per row.
     fn stratified(x: &Matrix, y: &Array1<T>, ids: &Labels, fold: usize, held: usize) -> Self {

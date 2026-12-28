@@ -4,11 +4,12 @@ use crate::{
     Array1, Axis, Labels, Matrix, Result, Vector, check, classes,
     folds::{Fold, Folds},
     kfold,
+    model_selection::{Split, validate_partitions},
     parallel::try_map_bounded,
     stratified_kfold, supervised,
 };
 use ndarray::s;
-use std::num::NonZeroUsize;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 /// Each base regressor supplies one column to the final estimator.
 pub struct StackingRegressor {
@@ -110,10 +111,80 @@ enum Members<'a, T> {
     Bounded(&'a [SyncTrainer<T>], NonZeroUsize),
 }
 
+enum Cv<'a> {
+    Count(usize),
+    Splits(&'a [Split], Option<&'a [usize]>),
+}
+
+enum Plan<'a> {
+    Generated(Folds),
+    Explicit(&'a [Split]),
+}
+
+impl<'a> Cv<'a> {
+    fn plan(self, rows: usize, labels: Option<&Labels>) -> Result<Plan<'a>> {
+        let (splits, groups) = match self {
+            Self::Count(k) => {
+                return Ok(Plan::Generated(match labels {
+                    Some(y) => stratified_kfold(y, k)?,
+                    None => kfold(rows, k)?,
+                }));
+            }
+            Self::Splits(splits, groups) => (splits, groups),
+        };
+        validate_partitions(rows, splits)?;
+        if groups.is_some_and(|keys| keys.len() != rows) {
+            return Err("expected one group per row");
+        }
+        // With complementary training sets, group isolation is equivalent
+        // to every row of a group belonging to the same test fold.
+        let mut held = vec![false; rows];
+        let mut owner = BTreeMap::new();
+        for (fold, split) in splits.iter().enumerate() {
+            if split.train.len() + split.test.len() != rows {
+                return Err("stacking requires complementary training and test rows");
+            }
+            for &i in &split.test {
+                if std::mem::replace(&mut held[i], true) {
+                    return Err("repeated held-out row in stacking splits");
+                }
+                if let Some(keys) = groups
+                    && *owner.entry(keys[i]).or_insert(fold) != fold
+                {
+                    return Err("group appears in both training and test rows");
+                }
+            }
+        }
+        if held.contains(&false) {
+            return Err("missing held-out row in stacking splits");
+        }
+        Ok(Plan::Explicit(splits))
+    }
+}
+
+impl Plan<'_> {
+    fn visit<T: Clone>(
+        &self,
+        x: &Matrix,
+        y: &Array1<T>,
+        mut visit: impl FnMut(&Fold<T>) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Generated(folds) => folds.visit(x, y, visit),
+            Self::Explicit(splits) => {
+                for split in *splits {
+                    visit(&Fold::indexed(x, y, split))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 fn stack<T: Clone + Sync>(
     x: &Matrix,
     y: &Array1<T>,
-    splits: Folds,
+    splits: Plan<'_>,
     members: Members<'_, T>,
     meta: &Trainer<T>,
     encoding: Encoding<T>,
@@ -172,7 +243,45 @@ fn stack<T: Clone + Sync>(
 impl StackingRegressor {
     pub fn fit(&self, x: &Matrix, y: &Vector) -> Result<Stack<f64>> {
         Self::train(
-            self.folds,
+            Cv::Count(self.folds),
+            Members::Serial(&self.base),
+            &self.final_estimator,
+            x,
+            y,
+        )
+    }
+
+    /// Use explicit folds instead of `self.folds`. Each split must partition
+    /// all rows, and each row must be held out exactly once. With `groups`,
+    /// each group must be held out together. All checks precede training.
+    /// Trainers see the supplied index order; the final estimator sees input
+    /// order. For nested validation build new splits on each outer training set.
+    ///
+    /// ```
+    /// use sklearn_rust::{array, ensemble::{StackingRegressor, regressor_trainer},
+    ///     linear_model::Ridge, model_selection::group_k_fold};
+    /// let groups = [7, 8, 9, 7, 8, 9];
+    /// let x = array![[0.], [1.], [2.], [0.], [1.], [2.]];
+    /// let y = array![0., 1., 4., 0., 1., 4.];
+    /// let stack = StackingRegressor {
+    ///     folds: 5,
+    ///     base: vec![regressor_trainer(Ridge::new(1.))],
+    ///     final_estimator: regressor_trainer(Ridge::new(1.)),
+    /// };
+    /// let splits = group_k_fold(&groups, 3, 71)?;
+    /// let model = stack.fit_with_splits(&x, &y, &splits, Some(&groups))?;
+    /// assert_eq!(model.predict(&array![[3.]])?.len(), 1);
+    /// # Ok::<(), sklearn_rust::Error>(())
+    /// ```
+    pub fn fit_with_splits(
+        &self,
+        x: &Matrix,
+        y: &Vector,
+        splits: &[Split],
+        groups: Option<&[usize]>,
+    ) -> Result<Stack<f64>> {
+        Self::train(
+            Cv::Splits(splits, groups),
             Members::Serial(&self.base),
             &self.final_estimator,
             x,
@@ -193,7 +302,27 @@ impl StackingRegressor {
         y: &Vector,
     ) -> Result<Stack<f64>> {
         Self::train(
-            folds,
+            Cv::Count(folds),
+            Members::Bounded(base, parallel_fits),
+            final_estimator,
+            x,
+            y,
+        )
+    }
+
+    /// Combine the partition checks of [`Self::fit_with_splits`] with the
+    /// shared fold buffers and ordered errors of [`Self::fit_bounded`].
+    pub fn fit_bounded_with_splits(
+        splits: &[Split],
+        groups: Option<&[usize]>,
+        base: &[SyncTrainer<f64>],
+        final_estimator: &Trainer<f64>,
+        parallel_fits: NonZeroUsize,
+        x: &Matrix,
+        y: &Vector,
+    ) -> Result<Stack<f64>> {
+        Self::train(
+            Cv::Splits(splits, groups),
             Members::Bounded(base, parallel_fits),
             final_estimator,
             x,
@@ -202,7 +331,7 @@ impl StackingRegressor {
     }
 
     fn train(
-        folds: usize,
+        cv: Cv<'_>,
         members: Members<'_, f64>,
         meta: &Trainer<f64>,
         x: &Matrix,
@@ -213,14 +342,34 @@ impl StackingRegressor {
             columns: 1,
             block: Box::new(|pred: Vector| Ok(pred.insert_axis(Axis(1)))),
         };
-        stack(x, y, kfold(x.nrows(), folds)?, members, meta, encoding)
+        stack(x, y, cv.plan(x.nrows(), None)?, members, meta, encoding)
     }
 }
 
 impl StackingClassifier {
     pub fn fit(&self, x: &Matrix, y: &Labels) -> Result<Stack<usize>> {
         Self::train(
-            self.folds,
+            Cv::Count(self.folds),
+            Members::Serial(&self.base),
+            &self.final_estimator,
+            x,
+            y,
+        )
+    }
+
+    /// Override `self.folds` as in [`StackingRegressor::fit_with_splits`].
+    /// Hard votes always use the sorted classes of the entire input. A class
+    /// absent from a training fold keeps its column. Base estimators unable
+    /// to fit the remaining classes return their usual error.
+    pub fn fit_with_splits(
+        &self,
+        x: &Matrix,
+        y: &Labels,
+        splits: &[Split],
+        groups: Option<&[usize]>,
+    ) -> Result<Stack<usize>> {
+        Self::train(
+            Cv::Splits(splits, groups),
             Members::Serial(&self.base),
             &self.final_estimator,
             x,
@@ -239,7 +388,27 @@ impl StackingClassifier {
         y: &Labels,
     ) -> Result<Stack<usize>> {
         Self::train(
-            folds,
+            Cv::Count(folds),
+            Members::Bounded(base, parallel_fits),
+            final_estimator,
+            x,
+            y,
+        )
+    }
+
+    /// Fit on [`Self::fit_with_splits`] partitions with the same member cap
+    /// and error order as [`Self::fit_bounded`].
+    pub fn fit_bounded_with_splits(
+        splits: &[Split],
+        groups: Option<&[usize]>,
+        base: &[SyncTrainer<usize>],
+        final_estimator: &Trainer<usize>,
+        parallel_fits: NonZeroUsize,
+        x: &Matrix,
+        y: &Labels,
+    ) -> Result<Stack<usize>> {
+        Self::train(
+            Cv::Splits(splits, groups),
             Members::Bounded(base, parallel_fits),
             final_estimator,
             x,
@@ -248,7 +417,7 @@ impl StackingClassifier {
     }
 
     fn train(
-        folds: usize,
+        cv: Cv<'_>,
         members: Members<'_, usize>,
         meta: &Trainer<usize>,
         x: &Matrix,
@@ -268,6 +437,6 @@ impl StackingClassifier {
                 Ok(block)
             }),
         };
-        stack(x, y, stratified_kfold(y, folds)?, members, meta, encoding)
+        stack(x, y, cv.plan(x.nrows(), Some(y))?, members, meta, encoding)
     }
 }
