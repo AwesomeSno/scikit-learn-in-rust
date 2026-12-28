@@ -1,11 +1,13 @@
 """Forward sparse feature matrices through wrappers, subsets and chain steps."""
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy import sparse
 from sklearn import feature_selection, linear_model, multiclass, multioutput
 from sklearn.utils import get_tags
-from sklearn.utils.estimator_checks import check_estimator_sparse_tag
 
 import sklearn_rust as rust
 
@@ -25,15 +27,19 @@ def data():
     return x[:72], x[72:], rng.normal(size=72)
 
 
+def _wrapper(name):
+    inner = rust.Ridge() if name in SELECTORS or "Regressor" in name else rust.LogisticRegression()
+    opts = dict(random_state=0) if name == "OutputCodeClassifier" else {}
+    return getattr(rust, name)(inner, **opts)
+
+
 @pytest.mark.parametrize("name", CLASSIFIERS + OUTPUTS + SELECTORS)
 def test_sparse_support_tracks_the_current_estimator(name):
-    model = getattr(rust, name)(rust.Ridge() if name in SELECTORS or "Regressor" in name
-                                else rust.LogisticRegression())
+    model = _wrapper(name)
     tags = get_tags(model)
     assert tags.input_tags.sparse
     if name in OUTPUTS:
         assert tags.target_tags.multi_output and not tags.target_tags.single_output
-    check_estimator_sparse_tag(name, model)
     key = "base_estimator" if name.endswith("Chain") else "estimator"
     model.set_params(**{key: rust.GaussianNB()})
     assert not get_tags(model).input_tags.sparse
@@ -214,3 +220,16 @@ def test_empty_storage_is_a_valid_matrix_and_stays_sparse(monkeypatch):
     reg = rust.RegressorChain(rust.Ridge()).fit(train, targets)
     assert_allclose(reg.predict(test), np.ones((3, 2)))
     assert sparse.issparse(rust.RFE(rust.Ridge()).fit(train, labels).transform(test))
+
+
+def test_upstream_sparse_tags_in_a_clean_process():
+    # Importing estimator_checks enables experimental halving searches in
+    # scikit-learn 1.10, changing the inventory seen by unrelated tests.
+    subprocess.run([sys.executable, __file__], check=True, timeout=90)
+
+
+if __name__ == "__main__":
+    from sklearn.utils.estimator_checks import check_estimator_sparse_tag
+
+    for name in CLASSIFIERS + OUTPUTS + SELECTORS:
+        check_estimator_sparse_tag(name, _wrapper(name))
