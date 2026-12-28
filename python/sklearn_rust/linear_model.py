@@ -1036,8 +1036,10 @@ class LogisticRegression(_LinearClassifier):
     _params: tuple[str, ...] = ("alpha", "C", "l1_ratio", "fit_intercept", "max_iter", "tol",
                                 "class_weight", "solver", "warm_start")
 
-    def __init__(self, *, alpha=1.0, C="deprecated", l1_ratio=0., fit_intercept=True,
-                 max_iter=100, tol=1e-4, class_weight=None, solver="auto", warm_start=False):
+    def __init__(self, *, alpha: float = 1.0, C: float | Literal["deprecated"] = "deprecated",
+                 l1_ratio: float = 0., fit_intercept: bool = True, max_iter: int = 100,
+                 tol: float = 1e-4, class_weight: dict[Any, float] | Literal["balanced"] | None = None,
+                 solver: Literal["auto", "lbfgs"] = "auto", warm_start: bool = False) -> None:
         self.alpha = alpha
         self.C = C
         self.l1_ratio = l1_ratio
