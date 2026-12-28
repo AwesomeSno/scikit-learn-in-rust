@@ -1,7 +1,7 @@
 """Exact neighborhoods. Only the graph methods require SciPy."""
 import warnings
 from numbers import Real
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, TypeVar, cast, overload
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -24,6 +24,7 @@ _Centroid = TypeVar("_Centroid", bound="NearestCentroid")
 _VoteModel = TypeVar("_VoteModel", bound="_Votes")
 _MeanModel = TypeVar("_MeanModel", bound="_Mean")
 _OutlierModel = TypeVar("_OutlierModel", bound="LocalOutlierFactor")
+_OutlierMethod = TypeVar("_OutlierMethod", bound=Callable[..., Any])
 _Mode = Literal["connectivity", "distance"]
 _Algorithm = Literal["auto", "brute", "kd_tree"]
 _Offsets = NDArray[np.int32] | NDArray[np.int64]
@@ -417,6 +418,21 @@ class RadiusNeighborsRegressor(_Mean, _RadiusNeighbors):
         return values
 
 
+def _outlier_response(method: _OutlierMethod) -> _OutlierMethod:
+    """Expose each response only in its configured outlier or novelty mode."""
+    novelty = method.__name__ != "fit_predict"
+
+    class Available:
+        def __get__(self, model, owner=None):
+            if model is None:
+                return method
+            if bool(model.novelty) != novelty:
+                raise AttributeError(f"{method.__name__} requires novelty={novelty}")
+            return method.__get__(model, owner)
+
+    return cast(_OutlierMethod, Available())
+
+
 class LocalOutlierFactor(_KQuery):
     """Detect outliers in training data or score new observations with novelty=True."""
     _estimator_type = "outlier_detector"
@@ -444,21 +460,25 @@ class LocalOutlierFactor(_KQuery):
         self.n_neighbors_, self.offset_, self.negative_outlier_factor_ = model.outlier_stats()
         return self._store(model, x)
 
+    @_outlier_response
     def fit_predict(self, X: _Rows, y: ArrayLike | None = None) -> NDArray[np.int_]:
         if self.novelty:
             raise AttributeError("fit_predict requires novelty=False")
         self.fit(X)
         return np.where(self.negative_outlier_factor_ < self.offset_, -1, 1)
 
+    @_outlier_response
     def score_samples(self, X: _Rows) -> NDArray[np.float64]:
         if not self.novelty:
             raise AttributeError("Set novelty=True to score new observations")
         model = self._fitted()
         return model.score_samples(_search_rows(X, self._sparse_input))
 
+    @_outlier_response
     def decision_function(self, X: _Rows) -> NDArray[np.float64]:
         return self.score_samples(X) - self.offset_
 
+    @_outlier_response
     def predict(self, X: _Rows) -> NDArray[np.int_]:
         return np.where(self.decision_function(X) < 0, -1, 1)
 
