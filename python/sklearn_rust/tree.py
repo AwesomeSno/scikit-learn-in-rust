@@ -1,10 +1,20 @@
 """Weighted dense decision trees. Missing feature values follow learned branches."""
 import math
+from typing import TYPE_CHECKING, Any, TypeVar, cast
+
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from . import _native
 from ._base import (_array, _class_multipliers, _Classifier, _Estimator, _integer, _Regressor,
                     _seed, _weight_vector)
+
+_Count = int | np.integer[Any]
+_CountOrFraction = _Count | float | np.floating[Any]
+_Features = _CountOrFraction | str | None
+_Seed = _Count | np.random.RandomState | None
+_TreeClassT = TypeVar("_TreeClassT", bound="_TreeClassification")
+_TreeRegT = TypeVar("_TreeRegT", bound="_TreeRegression")
 
 
 def _feature_count(value, p):
@@ -36,15 +46,19 @@ def _class_weights(classes, codes, class_weight, sample_weight):
 
 
 class _TreeSettings(_Estimator):
+    _criterion: str
     _params: tuple[str, ...] = (
         "criterion", "splitter", "max_depth", "min_samples_split", "min_samples_leaf",
         "max_features", "random_state", "min_impurity_decrease",
     )
     _splitter = "best"
     _features: str | float | None = None
+    feature_importances_: NDArray[np.float64]
 
-    def __init__(self, *, criterion="squared_error", splitter="best", max_depth=None, min_samples_split=2,
-                 min_samples_leaf=1, max_features=None, random_state=None, min_impurity_decrease=0.0):
+    def __init__(self, *, criterion: str | None = "squared_error", splitter: str | None = "best",
+                 max_depth: _Count | None = None, min_samples_split: _CountOrFraction = 2,
+                 min_samples_leaf: _CountOrFraction = 1, max_features: _Features = None,
+                 random_state: _Seed = None, min_impurity_decrease: float = 0.0) -> None:
         self.criterion = self._criterion if criterion is None else criterion
         self.splitter = self._splitter if splitter is None else splitter
         self.max_depth = max_depth
@@ -70,13 +84,17 @@ class _TreeSettings(_Estimator):
                 self.min_impurity_decrease, _feature_count(self.max_features, x.shape[1]),
                 _seed(self.random_state))
 
-    def apply(self, X):
+    def apply(self, X: ArrayLike) -> NDArray[np.intp]:
         return self._fitted().apply(_array(X)).astype(np.intp, copy=False)
 
 
 class _Tree(_TreeSettings):
     _allow_nan = True
     _factory = _native.Branches
+    _depth: int
+    _leaves: int
+    max_features_: int
+    n_outputs_: int
 
     def _finish(self, model, x, settings):
         self._depth, self._leaves, importance = model.stats()
@@ -84,23 +102,35 @@ class _Tree(_TreeSettings):
         self.max_features_, self.n_outputs_ = settings[4], 1
         return self._store(model, x)
 
-    def get_depth(self):
+    def get_depth(self) -> int:
         self._fitted()
         return self._depth
 
-    def get_n_leaves(self):
+    def get_n_leaves(self) -> int:
         self._fitted()
         return self._leaves
 
 
 class _TreeClassification(_Classifier):
     _criterion = "gini"
+    classes_: NDArray[Any]
+    n_classes_: int
+
+    if TYPE_CHECKING:
+        class_weight: Any
+        splitter: str
+        criterion: str
+        _factory: Any
+        def _training_matrix(self, X: ArrayLike) -> NDArray[np.float64]: ...
+        def _settings(self, x: NDArray[np.float64]) -> Any: ...
+        def _finish(self, model: Any, x: NDArray[np.float64], settings: Any) -> Any: ...
 
     def _training_settings(self, x, classes, codes, sample_weight):
         w = _class_weights(classes, codes, self.class_weight, sample_weight)
         return self._settings(x), w
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _TreeClassT, X: ArrayLike, y: ArrayLike,
+            sample_weight: ArrayLike | None = None) -> _TreeClassT:
         x = self._training_matrix(X)
         classes, codes = self._labels(y)
         settings, w = self._training_settings(x, classes, codes, sample_weight)
@@ -110,33 +140,44 @@ class _TreeClassification(_Classifier):
         self.classes_, self.n_classes_ = classes, len(classes)
         return self
 
-    def predict_proba(self, X):
+    def predict_proba(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().probabilities(_array(X), False)
 
-    def predict_log_proba(self, X):
+    def predict_log_proba(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().probabilities(_array(X), True)
 
 
 class _TreeRegression(_Regressor):
     _criterion = "squared_error"
 
-    def fit(self, X, y, sample_weight=None):
+    if TYPE_CHECKING:
+        criterion: str
+        splitter: str
+        _factory: Any
+        def _training_matrix(self, X: ArrayLike) -> NDArray[np.float64]: ...
+        def _settings(self, x: NDArray[np.float64]) -> Any: ...
+        def _finish(self, model: Any, x: NDArray[np.float64], settings: Any) -> Any: ...
+
+    def fit(self: _TreeRegT, X: ArrayLike, y: ArrayLike,
+            sample_weight: ArrayLike | None = None) -> _TreeRegT:
         if self.criterion != "squared_error":
             raise ValueError("Expected criterion='squared_error'")
         x = self._training_matrix(X)
         w = _weight_vector(sample_weight, len(x))
         settings = self._settings(x)
         model = self._factory.regressor(x, _array(y), settings, self.splitter == "random", w)
-        return self._finish(model, x, settings)
+        return cast(_TreeRegT, self._finish(model, x, settings))
 
 
 class DecisionTreeClassifier(_TreeClassification, _Tree):
     """Class probabilities from weighted leaf frequencies. Ties favor the smallest label."""
     _params = _Tree._params + ("class_weight",)
 
-    def __init__(self, *, criterion="gini", splitter="best", max_depth=None, min_samples_split=2,
-                 min_samples_leaf=1, max_features=None, random_state=None, min_impurity_decrease=0.0,
-                 class_weight=None):
+    def __init__(self, *, criterion: str | None = "gini", splitter: str | None = "best",
+                 max_depth: _Count | None = None, min_samples_split: _CountOrFraction = 2,
+                 min_samples_leaf: _CountOrFraction = 1, max_features: _Features = None,
+                 random_state: _Seed = None, min_impurity_decrease: float = 0.0,
+                 class_weight: Any = None) -> None:
         super().__init__(criterion=criterion, splitter=splitter, max_depth=max_depth,
                          min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
                          max_features=max_features, random_state=random_state,
@@ -153,9 +194,11 @@ class ExtraTreeClassifier(DecisionTreeClassifier):
     _splitter = "random"
     _features = "sqrt"
 
-    def __init__(self, *, criterion="gini", splitter="random", max_depth=None, min_samples_split=2,
-                 min_samples_leaf=1, max_features="sqrt", random_state=None, min_impurity_decrease=0.0,
-                 class_weight=None):
+    def __init__(self, *, criterion: str | None = "gini", splitter: str | None = "random",
+                 max_depth: _Count | None = None, min_samples_split: _CountOrFraction = 2,
+                 min_samples_leaf: _CountOrFraction = 1, max_features: _Features = "sqrt",
+                 random_state: _Seed = None, min_impurity_decrease: float = 0.0,
+                 class_weight: Any = None) -> None:
         super().__init__(criterion=criterion, splitter=splitter, max_depth=max_depth,
                          min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
                          max_features=max_features, random_state=random_state,
@@ -167,9 +210,10 @@ class ExtraTreeRegressor(DecisionTreeRegressor):
     _splitter = "random"
     _features = 1.0
 
-    def __init__(self, *, criterion="squared_error", splitter="random", max_depth=None,
-                 min_samples_split=2, min_samples_leaf=1, max_features=1.0, random_state=None,
-                 min_impurity_decrease=0.0):
+    def __init__(self, *, criterion: str | None = "squared_error", splitter: str | None = "random",
+                 max_depth: _Count | None = None, min_samples_split: _CountOrFraction = 2,
+                 min_samples_leaf: _CountOrFraction = 1, max_features: _Features = 1.0,
+                 random_state: _Seed = None, min_impurity_decrease: float = 0.0) -> None:
         super().__init__(criterion=criterion, splitter=splitter, max_depth=max_depth,
                          min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
                          max_features=max_features, random_state=random_state,

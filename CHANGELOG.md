@@ -60,6 +60,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python decision trees, extra trees, random forests and extra forests
+  expose typed constructors, subclass-preserving fits, predictions and
+  leaf indices for downstream callers (#166).
 - Python `FeatureUnion` supports bounded branch workers (`n_jobs`) and
   fit progress (`verbose`). It advertises sparse input only when all
   active branches accept it and retains branch order. Parallel fits publish
