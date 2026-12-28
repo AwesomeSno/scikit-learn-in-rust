@@ -1,6 +1,32 @@
 use super::binary_ranking::{auc_positive, concordance};
 use crate::{Labels, Result, Vector, mt19937::Mt19937};
 
+pub(super) fn validate_counts(counts: &[usize], groups: usize) -> Result<()> {
+    if counts.len() != groups
+        || counts.iter().try_fold(0usize, |a, &b| a.checked_add(b)) != Some(groups)
+    {
+        return Err("expected one multiplicity per group, summing to the number of groups");
+    }
+    Ok(())
+}
+
+pub(super) fn sampled<T>(
+    groups: usize,
+    draws: usize,
+    seed: u32,
+    evaluate: impl Fn(&[usize]) -> T,
+) -> impl Iterator<Item = T> {
+    let mut rng = Mt19937::new(seed);
+    let mut counts = vec![0; groups];
+    (0..draws).map(move |_| {
+        counts.fill(0);
+        for _ in 0..groups {
+            counts[rng.interval(groups - 1)] += 1;
+        }
+        evaluate(&counts)
+    })
+}
+
 /// Sensitivity of first minus second AUC to sampling whole groups. This
 /// conditions on fixed predictions and omits fitting and selection uncertainty.
 /// The win fraction is descriptive; it is not a significance test.
@@ -134,11 +160,7 @@ impl PairedAucBootstrap {
 
     /// Exactly G draws from G groups. A single-class draw is undefined.
     pub fn difference(&self, counts: &[usize]) -> Result<Option<f64>> {
-        if counts.len() != self.keys.len()
-            || counts.iter().try_fold(0usize, |a, &b| a.checked_add(b)) != Some(self.keys.len())
-        {
-            return Err("expected one multiplicity per group, summing to the number of groups");
-        }
+        validate_counts(counts, self.keys.len())?;
         let n: usize = self.sizes.iter().zip(counts).map(|(s, c)| s * c).sum();
         let (a, neg) = self.first.count(counts);
         if neg == 0 || neg == n {
@@ -168,15 +190,8 @@ impl PairedAucBootstrap {
         if draws > isize::MAX as usize / size_of::<f64>() {
             return Err("too many bootstrap draws");
         }
-        let mut rng = Mt19937::new(seed);
-        let g = self.keys.len();
-        let mut counts = vec![0; g];
-        self.summarize((0..draws).map(|_| {
-            counts.fill(0);
-            for _ in 0..g {
-                counts[rng.interval(g - 1)] += 1;
-            }
-            self.difference(&counts)
+        self.summarize(sampled(self.keys.len(), draws, seed, |counts| {
+            self.difference(counts)
         }))
     }
 

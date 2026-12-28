@@ -87,6 +87,109 @@ sensitivity to group composition with **fixed predictions**. It excludes
 training and model-selection uncertainty and has no significance-test
 or competition-win interpretation.
 
+## Two errors on the same items
+
+One item can change both conclusions. In the [ten-reading
+example](../../src/metrics/regression_bootstrap/tests.rs), the candidate
+reduces MAE by 0.350000 and RMSE by 0.598665. Exclude the one reading
+from item 2 and the changes become −0.055556 and −0.249339. Keeping
+each item's readings together makes this sensitivity visible.
+
+```rust
+use sklearn_rust::{array, metrics::PairedRegressionBootstrap};
+
+let y = array![-5., -4., -3., -2., -1., 0., 1., 2., 3., 4.];
+let incumbent = array![1., -5., -2., -3., 1., -3., 2., 1., 4., 3.];
+let candidate = array![-7., -2., -5., 0., -2.5, 2., 1., 2., 3., 7.];
+let keys = [2, 17, 17, 17, 42000, 42000, 97, 97, 97, 97];
+let plan = PairedRegressionBootstrap::new(&y, &incumbent, &candidate, &keys)?;
+assert_eq!(plan.groups(), [2, 17, 97, 42000]);
+assert!(plan.observed().mae > 0.);
+assert!(plan.leave_one_out(2)?.rmse < 0.);
+let report = plan.sample(2_000, 42)?;
+assert_eq!((report.items, report.attempted, report.defined), (4, 2_000, 2_000));
+assert_eq!(report.joint[2][2], 1_294);
+```
+
+The sampling unit is an item. For `G` items, sample `G` keys independently
+and uniformly with replacement. Each occurrence contributes all the
+item's rows to **both** models and **both** losses. An explicit draw
+`[2, 1, 0, 1]` in ascending key order pools seven readings: two from
+item 2, three from item 17 and two from item 42000. Divide by seven in
+this draw, then take each square root. Averaging the four item RMSEs
+would give a different result. A positive change means lower candidate
+loss: **incumbent minus candidate**.
+
+All 256 ordered draws from these four keys are defined. The rows and
+columns below follow `report.joint`. The test expands every selected
+item into its original rows and checks each paired result.
+
+| Candidate MAE | RMSE worse | RMSE tied | RMSE better |
+|---|---:|---:|---:|
+| Worse | 33 | 0 | 28 |
+| Tied | 4 | 0 | 0 |
+| Better | 29 | 0 | 162 |
+
+MAE improved in 191 draws, RMSE in 190, and both in 162. The central
+95% empirical ranges across these 256 draws are [−0.615385, 1.857143]
+for MAE and [−0.732051, 2.301163] for RMSE. `quantile(p)` uses the
+inverse empirical CDF separately for each loss: select the value at
+one-based rank `max(1, ceil(p × defined))`. At a jump we compare `p`
+directly with `rank / defined` in `f64`. The two endpoints in a
+returned pair may come from different draws. Use `draws()` to keep
+the original pairing. `sample` uses the same MT19937 group sampler
+as AUC. The 2,000 seeded draws above give 1,294 joint improvements.
+
+With one item, all draws repeat the observed changes. Omitting the
+only item or an unknown key is an error. Nonfinite data, incomplete
+keys, invalid multiplicities, zero draws and unrepresentable changes
+fail the operation. No draw is discarded. With only four observed
+items these figures describe sensitivity to item composition for
+two fixed prediction vectors. They cannot establish a population
+win rate or capture uncertainty from fitting or choosing a model.
+
+The [implementation](../../src/metrics/regression_bootstrap.rs)
+converts finite inputs to a common binary unit and pools row counts,
+absolute-error differences and two squared-error sums per key.
+`num-bigint` totals preserve small residuals alongside large offsets
+and make row permutations reproducible. For squared-error totals
+`A` and `B` and `n` sampled rows, the RMSE reduction is
+`((A − B) / n) / (sqrt(A / n) + sqrt(B / n))`, or zero for equal
+totals. The final divisions and roots
+round in `f64`. Sign counts use these returned changes. A change
+below the representable range can round to zero.
+
+For `N` readings, `G` items and `B` draws, construction takes two
+passes and `O(N log(G + 1))` work. The plan retains `O(G)` totals.
+Integer widths depend on the range of input exponents and the number
+of readings. Sampling takes `O(BG)` work, one `G`-entry count buffer
+and `B` pairs of changes. A quantile query uses a temporary copy of
+the pairs so the original draw order survives.
+
+### Measure unequal items
+
+The [example](../../examples/regression_bootstrap.rs) gives half of
+the items one reading each and divides the remaining rows equally
+among the other half. Each call constructs the plan and makes 2,000
+paired draws with seed 42. The [driver](../../benchmarks/regression_bootstrap.py)
+starts six fresh one-thread processes per size, reversing order on
+alternate rounds. Each process times three calls without a warm-up.
+Elapsed time is the median of those round medians, with their range.
+CPU and peak RSS are medians over whole processes, including input
+creation, all three calls and exit.
+
+```sh
+cargo test --locked --release --lib metrics::regression_bootstrap
+cargo test --locked --release --test cluster_bootstrap
+cargo build --locked --release --example regression_bootstrap
+python3 -SB benchmarks/regression_bootstrap.py "$OUT" --binary target/release/examples/regression_bootstrap
+python3 -SB benchmarks/regression_bootstrap.py docs/research/regression-bootstrap.jsonl
+```
+
+Use macOS or Linux, set `OUT` to a fresh private file and adjust the
+executable path for a custom Cargo target directory. The last command
+checks the [published recording](regression-bootstrap.jsonl) offline.
+
 ## Rank a reference sample against an unlabeled mixture
 
 `semi_supervised::SourceRanking::cross_fit` uses `Source::Reference` and

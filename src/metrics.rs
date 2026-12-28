@@ -16,6 +16,7 @@ mod log_error;
 mod matthews;
 pub mod pairwise;
 mod probability;
+mod regression_bootstrap;
 mod regression_stats;
 mod rolling_error_rank;
 mod top_k;
@@ -52,6 +53,9 @@ pub mod native {
     };
     pub use super::matthews::matthews_corrcoef;
     pub use super::probability::{ProbabilityLoss, probability_loss};
+    pub use super::regression_bootstrap::{
+        PairedRegressionBootstrap, RegressionBootstrapReport, RegressionChange,
+    };
     pub use super::regression_stats::{
         RegressionMetric, RegressionStats, explained_variance_score,
         mean_absolute_percentage_error, mean_pinball_loss, r2_score,
