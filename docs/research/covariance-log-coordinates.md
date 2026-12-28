@@ -103,7 +103,11 @@ The [recording](covariance-log-profile-v1.json) and
 [source-pinned manifest](covariance-log-profile-v1-manifest.json) retain the
 individual samples, thread limits, compiler versions and load averages. The
 invented matrix recipe is pinned by its source hash; the matrices themselves
-are not saved as a dataset.
+are not saved as a dataset. The source snapshot used for the recording is
+commit `39c5611abacc0fd5c845343cf888a468aefe6a11`: its parent is the manifest's
+base revision, and the commit contains the measured, then-uncommitted source
+bytes. Verify source pins against that snapshot, not against a later working
+tree whose source files may legitimately have changed.
 The independent release checker matched 120 invented cases against NumPy
 2.3.5, with maximum coordinate error `8.72e-15`; the deliberately incorrect
 log-difference shortcut missed by `0.115` on the noncommuting control.
@@ -118,12 +122,22 @@ cargo build --locked --release --example covariance_log_probe
 python benchmarks/check_covariance_log.py --exe target/release/examples/covariance_log_probe
 cargo run --locked --release --example covariance_log_folds
 python -m pytest -q tests/test_covariance_log_profile.py
-python benchmarks/verify_covariance_log_profile.py \
-  docs/research/covariance-log-profile-v1.json docs/research/covariance-log-profile-v1-manifest.json
 
 # Choose fresh paths in an approved evidence directory; existing files are not overwritten.
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   python benchmarks/record_covariance_log_profile.py \
   --recording "$EVIDENCE_DIR/covariance-log-profile.json" \
   --manifest "$EVIDENCE_DIR/covariance-log-manifest.json"
+```
+
+To check the published recording and its original source hashes after later
+source changes, choose a fresh path for `PROFILE_SOURCE_DIR` and run:
+
+```sh
+git worktree add --detach "$PROFILE_SOURCE_DIR" 39c5611abacc0fd5c845343cf888a468aefe6a11
+(
+  cd "$PROFILE_SOURCE_DIR"
+  python benchmarks/verify_covariance_log_profile.py \
+    docs/research/covariance-log-profile-v1.json docs/research/covariance-log-profile-v1-manifest.json
+)
 ```
