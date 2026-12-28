@@ -69,6 +69,8 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `SparseCoder`, `DictionaryLearning` and `MiniBatchDictionaryLearning`
+  expose typed constructors, fitted state and transforms (#166).
 - Python `SparsePCA` and `MiniBatchSparsePCA` expose typed constructors,
   fitted arrays and transforms; `fit` preserves subclasses (#166).
 - Python `FastICA` and `FactorAnalysis` expose typed constructors, fitted
