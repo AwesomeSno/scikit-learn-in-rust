@@ -1,0 +1,82 @@
+"""Check the installed multiclass and multi-output API on Python 3.10 and later."""
+from typing import TYPE_CHECKING, Any, Protocol
+
+import numpy as np
+from numpy.typing import NDArray
+from typing_extensions import assert_type
+
+from sklearn_rust import (
+    ClassifierChain, LogisticRegression, MultiOutputClassifier, MultiOutputRegressor,
+    OneVsOneClassifier, OneVsRestClassifier, OutputCodeClassifier, RegressorChain, Ridge,
+)
+
+
+class Pairs(OneVsOneClassifier):
+    pass
+
+
+class Forecasts(MultiOutputRegressor):
+    pass
+
+
+class Labels(ClassifierChain):
+    pass
+
+
+class Sparse(Protocol):
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+
+    def tocsr(self) -> object: ...
+
+
+def check_sparse(x: Sparse, y: NDArray[np.intp]) -> None:
+    assert_type(Pairs(LogisticRegression()).fit(x, y).predict(x), NDArray[Any])
+    assert_type(Forecasts(Ridge()).fit(x, y).predict(x), NDArray[Any])
+    assert_type(Labels(LogisticRegression()).fit(x, y).predict(x), NDArray[np.float64])
+
+
+def check() -> None:
+    x = np.random.default_rng(166).normal(size=(60, 4))
+    y = np.arange(len(x)) % 3
+    targets = np.column_stack([y, y == 0])
+    binary = targets > 0
+    q = x[:8]
+    inner = LogisticRegression(max_iter=500)
+
+    rest = assert_type(OneVsRestClassifier(inner, verbose=0, n_jobs=2).fit(x, y), OneVsRestClassifier)
+    assert_type(rest.classes_, NDArray[Any])
+    assert_type(rest.predict(q), NDArray[Any])
+    assert_type(rest.predict_proba(q), NDArray[Any])
+    pairs = assert_type(Pairs(inner, n_jobs=np.int64(2)).set_params(n_jobs=1).fit(x, y), Pairs)
+    assert_type(pairs.decision_function(q), NDArray[np.float64])
+    assert_type(pairs.predict(q), NDArray[Any])
+    code = assert_type(OutputCodeClassifier(inner, random_state=2).fit(x, y), OutputCodeClassifier)
+    assert_type(code.code_book_, NDArray[np.float64])
+    assert_type(code.predict(q), NDArray[Any])
+
+    joint = assert_type(MultiOutputClassifier(inner, n_jobs=2).fit(x, targets), MultiOutputClassifier)
+    assert_type(joint.classes_, list[NDArray[Any]])
+    assert_type(joint.predict(q), NDArray[Any])
+    probabilities = assert_type(joint.predict_proba(q), list[NDArray[Any]])
+    assert [p.shape for p in probabilities] == [(8, 3), (8, 2)]
+    assert_type(joint.score(x, targets), float)
+    regress = assert_type(Forecasts(Ridge()).fit(x, targets), Forecasts)
+    assert_type(regress.predict(q), NDArray[Any])
+    chain = assert_type(Labels(inner, order=[1, 0]).fit(x, binary), Labels)
+    assert_type(chain.order_, NDArray[np.intp])
+    assert_type(chain.predict(q), NDArray[np.float64])
+    assert_type(chain.score(x, binary), float)
+    other = assert_type(RegressorChain(Ridge(), order="random", random_state=5).fit(x, targets), RegressorChain)
+    assert_type(other.predict(q), NDArray[np.float64])
+
+    if TYPE_CHECKING:
+        joint.fit(x)  # type: ignore[call-arg]
+        pairs.fit(x, y, y)  # type: ignore[call-arg]
+        joint.predict_proba(q).shape  # type: ignore[attr-defined]
+        chain.predict(q).nonexistent()  # type: ignore[attr-defined]
+        OneVsRestClassifier(inner, n_jobs="two")  # type: ignore[arg-type]
+
+
+if __name__ == "__main__":
+    check()
