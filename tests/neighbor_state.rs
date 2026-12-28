@@ -185,6 +185,61 @@ fn outlier_statistics_have_one_entry_per_training_row() -> Result<(), Box<dyn st
 }
 
 #[test]
+fn sparse_response_checkpoints_keep_their_statistics_and_validate_the_index()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sklearn_rust::csr::Features;
+
+    let x = array![[0.], [0.], [2.], [5.]];
+    let q = array![[0.], [1.], [6.]];
+    let sx = Features::from(&x).to_csr()?;
+    let sq = Features::from(&q).to_csr()?;
+    let y = array![7, 2, 2, 7];
+    let config = KNeighborsClassifier::new()
+        .with_n_neighbors(2)
+        .with_weights(Weights::Distance);
+    let dense = config.fit(&x, &y)?;
+    let state = to_value(config.fit_sparse(&sx, &y)?)?;
+    let saved: FittedKNeighborsClassifier<SparseIndex> = from_value(state.clone())?;
+    assert_eq!(saved.predict_rows((&sq).into())?, dense.predict(&q)?);
+    assert_eq!(
+        dense.predict_proba_rows((&sq).into())?,
+        saved.predict_proba(&q)?
+    );
+    for (path, value) in [
+        ("/index/defaults/n_neighbors", json!(5)),
+        ("/index/metric", json!("Manhattan")),
+        ("/index/train/2/0", json!(4)),
+        ("/encoded/data/0", json!(2)),
+    ] {
+        let mut bad = state.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(
+            from_value::<FittedKNeighborsClassifier<SparseIndex>>(bad).is_err(),
+            "{path}"
+        );
+    }
+
+    let ball = RadiusNeighborsRegressor::new().with_radius(0.);
+    let state = to_value(ball.fit_sparse(&sx, &array![7., 2., 2., 7.])?)?;
+    assert_eq!(state["index"]["by_radius"], json!(true));
+    let saved: FittedRadiusNeighborsRegressor<SparseIndex> = from_value(state)?;
+    let values = saved.predict_rows((&sq).into())?;
+    assert_eq!(values[0], 4.5);
+    assert!(values[1].is_nan() && values[2].is_nan());
+
+    let lof = LocalOutlierFactor::new().with_n_neighbors(2);
+    let state = to_value(lof.fit_sparse(&sx)?)?;
+    let saved: FittedLocalOutlierFactor<SparseIndex> = from_value(state.clone())?;
+    let dense = lof.fit(&x)?;
+    assert_eq!(saved.negative_outlier_factor, dense.negative_outlier_factor);
+    assert_eq!(saved.score_rows((&sq).into())?, dense.score_samples(&q)?);
+    let mut bad = state;
+    bad["index"]["by_radius"] = json!(true);
+    assert!(from_value::<FittedLocalOutlierFactor<SparseIndex>>(bad).is_err());
+    Ok(())
+}
+
+#[test]
 fn compressed_training_keeps_the_dense_centroid_checkpoint()
 -> Result<(), Box<dyn std::error::Error>> {
     use sklearn_rust::csr::Features;
