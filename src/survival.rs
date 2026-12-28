@@ -42,7 +42,10 @@ pub struct IntervalCounts {
 impl IntervalCounts {
     /// Empty intervals have no observed conditional failure rate.
     pub fn hazard(&self) -> Option<f64> {
-        (self.usable > 0).then(|| self.failures as f64 / self.usable as f64)
+        if self.usable == 0 {
+            return None;
+        }
+        Some(self.failures as f64 / self.usable as f64)
     }
 }
 
