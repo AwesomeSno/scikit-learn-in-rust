@@ -139,11 +139,14 @@ installing the default build and before switching to `full`:
 uv pip install 'mypy==2.4.1'
 uv run --no-project python -I -m mypy -p sklearn_rust
 uv run --no-project python -I -m mypy --follow-imports=silent benchmarks/*_types.py
+uv run --no-project python -I -m mypy --strict --follow-imports=silent --python-version 3.10 benchmarks/ridge_types.py
 ```
 
 The first check reports errors inside the package. The second checks
 what callers see: an example using `assert_type` can catch a return
 type that became `Any` even when the package check passes.
+The last command checks the `Ridge` example at the minimum supported Python
+version. It also catches a missing target that mistakenly becomes optional.
 
 Use `cargo xtask api-gaps` for the offline summary or, for example,
 `cargo xtask api-gaps ensemble` to see the missing names on each estimator.
@@ -393,6 +396,24 @@ On HTTP 502, 503 or 504 it reports the affected file and retries that
 download once after one second. A `Retry-After` header, another HTTP error
 or a digest mismatch stops the check. Run the local recovery exercise with
 `cargo test --locked -p xtask --bin xtask playbook::published_file_recovery -- --ignored --exact`.
+
+For a **partial verification** after a failed download, keep the checkout
+clean at the deployed commit. Record the deployment ID and SHA before the
+audit and check them again after the recheck. In the repository root:
+
+```sh
+git rev-parse HEAD
+gh api 'repos/{owner}/{repo}/deployments?environment=github-pages&per_page=1' --jq '.[0] | [.id, .sha]'
+cargo xtask live --file streams/timing-constant.txt
+```
+
+Use the published path from the error, for example
+`research/lloyd-products-resident.jsonl`. The command checks one file from
+the live inventory, including the manifest hash for raw timing logs. Match
+the printed SHA-256 to the expected value in the failure. A rejected browser
+fetch has no HTTP status. Honor any `Retry-After` before trying again.
+If the deployment changed, check its status and start a new audit at its
+commit. A single download leaves the other files and browser flows unchecked.
 
 Notebook charts use the same one-retry rule for their frame files.
 `cargo xtask lessons` simulates temporary and persistent failures on

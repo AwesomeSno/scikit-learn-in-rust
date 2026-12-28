@@ -38,6 +38,15 @@ fn sources(dir: &Path, manifest: &[u8]) -> Result<Vec<Source>> {
     Ok(sources)
 }
 
+pub(super) fn expected(dir: &Path, file: &str) -> Result<String> {
+    let manifest = fs::read(dir.join("timings.json"))?;
+    sources(dir, &manifest)?
+        .into_iter()
+        .find(|source| source.file == file)
+        .map(|source| source.sha256)
+        .with_context(|| format!("unknown timing source: {file}"))
+}
+
 pub(super) fn check(browser: &mut Browser, dir: &Path) -> Result<String> {
     let manifest = fs::read(dir.join("timings.json"))?;
     let sources = sources(dir, &manifest)?;

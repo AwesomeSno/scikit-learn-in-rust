@@ -14,6 +14,8 @@ from ._row_types import _Rows
 from ._stochastic import Perceptron, SGDClassifier, SGDOneClassSVM, SGDRegressor
 from .model_selection import _native_cv, _PROBABILITY_LOSSES, _ranking_score, _RANKING_METRICS
 
+_L = TypeVar("_L", bound="_Linear")
+_R = TypeVar("_R", bound="Ridge")
 _Margin = TypeVar("_Margin", bound="RidgeClassifier")
 _MarginCV = TypeVar("_MarginCV", bound="RidgeClassifierCV")
 _Logit = TypeVar("_Logit", bound="LogisticRegression")
@@ -24,15 +26,15 @@ _QUERY_VALUES = 1 << 19
 
 
 class _Linear(_Regressor, _Estimator):
-    def _linear(self, model, x):
+    def _linear(self: _L, model: Any, x: Any) -> _L:
         weights, self.intercept_ = model.parameters()
         self.coef_ = np.asarray(weights)
         return self._store(model, x)
 
-    def predict(self, X):
+    def predict(self, X: Any) -> NDArray[np.float64]:
         model = self._fitted()
         x = _prepared_input(X, self.n_features_in_) if isinstance(X, _native.Input) else _features(X)
-        return model.predict(x)
+        return cast(NDArray[np.float64], model.predict(x))
 
 
 class LinearRegression(_Linear):
@@ -181,10 +183,10 @@ class Ridge(_Linear):
     _sparse_input = True
     _params = ("alpha", "fit_intercept")
 
-    def __init__(self, alpha=1.0, *, fit_intercept=True):
+    def __init__(self, alpha: float = 1.0, *, fit_intercept: bool = True) -> None:
         self.alpha, self.fit_intercept = alpha, fit_intercept
 
-    def fit(self, X, y, sample_weight=None):
+    def fit(self: _R, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> _R:
         targets, single = _responses(y)
         if single and self.fit_intercept and self.alpha > 0 and sample_weight is None and not hasattr(X, "tocsr"):
             x = _array(X)
@@ -196,24 +198,24 @@ class Ridge(_Linear):
         self._stats = None
         return self._linear(model, x)
 
-    def _start(self, x, y):
+    def _start(self: _R, x: NDArray[np.float64], y: NDArray[np.float64]) -> _R:
         stats = _native.NormalEquations(x, y)
         model = stats.solve(self.alpha)
         self._stats = stats
         return self._linear(model, x)
 
-    def partial_fit(self, X, y):
+    def partial_fit(self: _R, X: ArrayLike, y: ArrayLike) -> _R:
         if not np.isfinite(self.alpha) or self.alpha <= 0 or not self.fit_intercept:
             raise ValueError("Streaming ridge requires positive finite alpha and an intercept")
-        y = _array(y)
-        if hasattr(X, "tocsr") or y.ndim != 1:
+        target = _array(y)
+        if hasattr(X, "tocsr") or target.ndim != 1:
             raise ValueError("Streaming ridge requires dense data and a target vector")
         x = _array(X)
         if not hasattr(self, "_model"):
-            return self._start(x, y)
+            return self._start(x, target)
         if self._stats is None:
             raise ValueError("Start a new estimator with partial_fit to retain streaming statistics")
-        self._stats.update(x, y)
+        self._stats.update(x, target)
         return self._linear(self._stats.solve(self.alpha), x)
 
 
