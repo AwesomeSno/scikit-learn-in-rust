@@ -17,6 +17,13 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   count-based naive Bayes. Rebuild after editing the source. For one
   prediction, [prefer the original array](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/iteration-parity.md#when-does-reuse-help)
   ([#749](https://github.com/dmoliveira/scikit-learn-in-rust/issues/749)).
+- Rust `GroupedRidge` fits a trend with a shared error per bench. The
+  `survival` module builds discrete risk sets and converts hazards to
+  survival curves (#766, #767).
+- Rust callers can resample paired AUC differences by group, rank
+  reference and pool rows out of fold, and keep query items fixed across
+  support masks. See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md)
+  (#768, #769, #770).
 - Rust histogram classifiers can select a fitted prefix by validation ROC
   AUC on an explicit split. The default loss monitor is unchanged (#754).
 - Rust model selection adds seeded stratified group folds with coverage
