@@ -800,6 +800,29 @@ def time_controls(path):
                   "CPU / elapsed ms", m["cpu_ms"], m["elapsed_ms"])
 
 
+def legacy_histogram_phases(path):
+    """Validate the earlier binning-only format without treating it as a search profile."""
+    head, *rows = records(path.read_bytes())
+    prior, frozen = reference()
+    require(head["cpu"] == prior["cpu"] and head["threads"] == head["warmup"] == 1
+            and head["rounds"] == 6 and head["runner"] ==
+            sha256(Path(__file__).with_name("benchatlas_phases.py").read_bytes()).hexdigest(),
+            "unexpected legacy phase protocol")
+    check_digest(head["test"])
+    require([r["name"] for r in rows] == ["har", "fraud"], "incomplete legacy profile")
+    controls = FROZEN.parent.parent / "histogram-prior-phases.jsonl"
+    states = {r["name"]: r["state"] for r in records(controls.read_bytes())[1:]}
+    for row in rows:
+        ref, = [r for r in frozen if r["name"] == row["name"] and r["model"] == "hist"]
+        require(row["inputs"] == ref["sha256"] and row["options"] == ref["options"]
+                and row["state"] == states[row["name"]], "changed legacy profile control")
+        pairs = row["bins_and_fit_ms"]
+        require(len(pairs) == 6 and all(
+            len(pair) == 2 and all(type(x) in (int, float) and isfinite(x) for x in pair)
+            and 0 < pair[0] < pair[1] for pair in pairs), "invalid legacy phase times")
+        print(row["name"], "binning (% of fit)", spread([100 * b / total for b, total in pairs]))
+
+
 def phases(path):
     head, *rows = records(path.read_bytes())
     require(head["threads"] == head["warmup"] == 1 and head["runner"] ==
@@ -1020,7 +1043,8 @@ def binding_costs(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     studies = dict(screen=screen, cluster=short_products, batches=lloyd_batches, prepared=prepared, forest=forest,
-                   phases=phases, roots=roots, time=time_controls, costs=binding_costs,
+                   phases=phases, legacy_hist_phases=legacy_histogram_phases,
+                   roots=roots, time=time_controls, costs=binding_costs,
                    hist=lambda path: wheel_comparison(path, "hist"),
                    linear=lambda path: wheel_comparison(path, "linear"))
     parser.add_argument("study", choices=(*studies, "replays"))
