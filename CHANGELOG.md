@@ -60,6 +60,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- A matched-wheel [histogram study](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/histogram-matched.md)
+  records seven frozen cases and native phase controls. The sampled-cut
+  pilot remains experimental after a response regression (#667).
 - Python decision trees, extra trees, random forests and extra forests
   expose typed constructors, subclass-preserving fits, predictions and
   leaf indices for downstream callers (#166).

@@ -1,5 +1,6 @@
 """Standard-library checks of the replay and two-clock decision rule."""
 from copy import deepcopy
+from hashlib import sha256
 from contextlib import redirect_stdout
 from io import StringIO
 import json
@@ -882,6 +883,64 @@ class ParityTests(unittest.TestCase):
         flags = [(r["name"], phase) for r in rows for phase in ("fit", "predict")
                  if audit.paired(r["trials"], phase, "rust", "baseline")[-1]]
         self.assertEqual(flags, [("fraud", "fit")])
+
+    def test_matched_histogram_replay_and_both_phase_formats(self):
+        path = DATA / "parity-hist-matched.jsonl"
+        self.assertEqual(sha256(path.read_bytes()).hexdigest(),
+                         "99380c5dd2de07253162c9353d250791c0c31c30313502d3ea00198395fbc5c4")
+        head, rows, refs, _, builds = audit.comparison(path, "hist")
+        self.assertEqual(head["baseline_revision"], "85c6de7da7fe2351bf449a6364030f04fe6334f9")
+        self.assertEqual(head["candidate_revision"], "3de8f2acc4b4a3d444b59891bf4ef8f23dc63fee")
+        self.assertEqual([r["name"] for r in rows], list(audit.PILOTS["hist"]))
+        self.assertEqual([r["quality"]["rust"] for r in rows], [r["quality"]["rust"] for r in refs])
+        self.assertEqual([r["quality"]["rust"] for r in rows], [r["quality"]["baseline"] for r in rows])
+        self.assertEqual(builds["baseline"][1], builds["rust"][1])
+        self.assertEqual(builds["baseline"][1], "1be78f864d4564c12eed315a364ded56154ef2e2325e17ae5a77bf1f8ececd8b")
+        self.assertEqual(builds["baseline"][0], "3b84ae8a6acde2b837a3a35ae6b0f042191baff0ed3a7342aa29e134b5188f67")
+        self.assertEqual(builds["rust"][0], "7850ffaeb78b007e64d614800cdb68dcfa50a1cca36aa649b886640fb7ee2599")
+        flags = [(r["name"], phase) for r in rows for phase in ("fit", "predict")
+                 if audit.paired(r["trials"], phase, "rust", "baseline")[-1]]
+        self.assertEqual(flags, [("bank", "predict")])
+        for name, digest in (
+                ("parity-hist-matched-phases.jsonl", "aa2ab52e563956f1a78c28c322a2909d40ce804f241a04935718177abb060183"),
+                ("parity-hist-matched-legacy-phases.jsonl", "c98adb84bae3cae2c5e0e2509b5dfdfff798850d0e3d9d7f0b40d2963c8388da")):
+            self.assertEqual(sha256((DATA / name).read_bytes()).hexdigest(), digest)
+        with redirect_stdout(StringIO()):
+            audit.phases(DATA / "parity-hist-matched-phases.jsonl")
+            audit.legacy_histogram_phases(DATA / "parity-hist-matched-legacy-phases.jsonl")
+        search_head, *search = audit.records((DATA / "parity-hist-matched-phases.jsonl").read_bytes())
+        old_head, *legacy = audit.records((DATA / "parity-hist-matched-legacy-phases.jsonl").read_bytes())
+        self.assertEqual(search_head["test"], old_head["test"])
+        self.assertEqual(search_head["test"], "6fc178f0a97fdf55ac72c7905beca78a8940179960e4706afc82daca17e454b3")
+        self.assertEqual([(r["name"], r["inputs"], r["options"], r["state"]) for r in search],
+                         [(r["name"], r["inputs"], r["options"], r["state"]) for r in legacy])
+
+    def test_matched_histogram_rejects_corrupted_records(self):
+        head, *rows = audit.records((DATA / "parity-hist-matched.jsonl").read_bytes())
+        def check(path):
+            return audit.comparison(path, "hist")
+
+        self.validate(check, head, rows[:-1], "complete hist")
+        self.validate(check, dict(head, threads=2), rows, "threads")
+        for edit in (
+                lambda r: r[-1]["source"]["hashes"].update({"train.csv": "a" * 64}),
+                lambda r: r[-1]["options"].update(max_bins=32),
+                lambda r: r[-1]["quality"]["baseline"].update(score=0.),
+                lambda r: r[-1]["quality"]["rust"].update(score=0.),
+                lambda r: r[-1]["trials"].reverse(),
+                lambda r: r[-1]["trials"][0]["rust"].update(extension_sha256="e" * 64),
+                lambda r: r[-1]["trials"][0]["rust"]["fit"].update(cpu_median_ms=-1.)):
+            bad = deepcopy(rows)
+            edit(bad)
+            self.validate(check, head, bad, "")
+        for filename, fn, edit in (
+                ("parity-hist-matched-phases.jsonl", audit.phases,
+                 lambda r: r[0].update(state="0" * 64)),
+                ("parity-hist-matched-legacy-phases.jsonl", audit.legacy_histogram_phases,
+                 lambda r: r[0].update(inputs="0" * 64))):
+            h, *data = audit.records((DATA / filename).read_bytes())
+            edit(data)
+            self.validate(fn, h, data, "")
 
     def test_risk_study_keeps_probabilities_steps_and_pilot_builds(self):
         host, rows, refs, _, builds = audit.comparison(DATA / "parity-linear.jsonl", "linear")
