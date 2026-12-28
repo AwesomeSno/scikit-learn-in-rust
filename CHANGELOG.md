@@ -9,6 +9,11 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust `CovarianceLogTransform` fits an arithmetic covariance reference and
+  returns symmetric log coordinates, with strict SPD validation and an
+  explicit optional eigenvalue floor. See the
+  [method and limits](https://dmoliveira.github.io/scikit-learn-in-rust/research/covariance-log-coordinates.md)
+  (#810).
 - Rust `PairedAveragePrecisionBootstrap` compares fixed binary rankings over
   whole-group draws, retaining exact win/tie/loss signs and undefined draws.
   See the [matched study](docs/research/paired-ap-matched.md) (#802).

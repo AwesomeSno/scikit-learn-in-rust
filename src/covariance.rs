@@ -8,9 +8,13 @@ use std::borrow::Cow;
 #[cfg(feature = "serde")]
 mod checkpoint;
 mod graphical;
+mod log_coordinates;
 mod robust;
 pub use graphical::{
     AlphaGrid, GraphicalFit, GraphicalLasso, GraphicalLassoCV, GraphicalSelection,
+};
+pub use log_coordinates::{
+    CovarianceLogTransform, CovarianceLogWorkspace, FittedCovarianceLogTransform,
 };
 pub use robust::{EllipticEnvelope, FittedEllipticEnvelope, MinCovDet, RobustFit};
 
