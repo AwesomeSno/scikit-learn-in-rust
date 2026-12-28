@@ -9,6 +9,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust `PairedStratifiedRateBootstrap` compares pooled rates using paired
+  whole-group draws within strata, retaining undefined draws. See the
+  [method and limits](https://dmoliveira.github.io/scikit-learn-in-rust/research/paired-stratified-rates.md)
+  (#811).
 - Rust `GroupKernelCenterer` produces within-group training contrasts and
   independently centered query kernels. See the
   [method and limits](https://dmoliveira.github.io/scikit-learn-in-rust/research/group-kernel-centering.md)

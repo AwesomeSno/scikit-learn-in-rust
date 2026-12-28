@@ -118,6 +118,12 @@ jobs:
       - run: cargo clippy --locked --package sklearn-rust-python --all-targets --features full -- -D warnings
       - run: uv venv --python 3.12
       - run: uv pip install . pytest -r benchmarks/requirements.txt 'maturin>=1.12,<2' 'pandas==3.1.2'
+      - name: Check out paired-AP profile source snapshot
+        uses: actions/checkout@v7
+        with:
+          ref: 40a1f9f27eebfc45fb7d54ee5c2b30d8cf79a4c6
+          path: .paired-ap-profile-source
+          persist-credentials: false
       - name: Test the installed default wheel
         run: |
           uv run --no-project python -c 'from sklearn_rust import _native; assert not hasattr(_native, "FerroSvc")'
@@ -134,6 +140,18 @@ jobs:
           uv run --no-project python -B benchmarks/check_covariance_log.py --exe target/debug/examples/covariance_log_probe
           uv run --no-project python -B .covariance-log-profile-source/benchmarks/verify_covariance_log_profile.py \
             docs/research/covariance-log-profile-v1.json docs/research/covariance-log-profile-v1-manifest.json
+      - name: Check out paired stratified-rate profile source snapshot
+        uses: actions/checkout@v7
+        with:
+          ref: 1e90cadaa0e7273f962df0a995d5883f481629a9
+          path: .paired-stratified-rate-profile-source
+          persist-credentials: false
+      - name: Check paired stratified rates against exact fractions
+        run: |
+          cargo build --locked --example paired_stratified_rate_probe
+          uv run --no-project python -B benchmarks/check_paired_stratified_rates.py --exe target/debug/examples/paired_stratified_rate_probe
+          uv run --no-project python -B .paired-stratified-rate-profile-source/benchmarks/verify_paired_stratified_rate_profile.py \
+            docs/research/paired-stratified-rates-profile-v1.json docs/research/paired-stratified-rates-profile-v1-manifest.json
       - name: Check operation fixtures, snapshots and rejection stages
         run: uv run --no-project python benchmarks/test_operations.py
       - name: Check all three forecast pilots, answer logs and frozen thresholds offline
