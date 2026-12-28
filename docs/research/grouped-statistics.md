@@ -33,6 +33,47 @@ estimating their offsets. Choose variance settings using training groups
 only. The [Ridge tests](../../tests/grouped_ridge.rs) also compare the
 coefficients against explicit Cholesky whitening with an intercept column.
 
+### Future readings from known devices
+
+At `x = 4` the population forecast above is 6.25. If device A is still
+in service, its two training residuals sum to −2.4. The conditional
+forecast adds `u * sum(residuals) / (v + m * u)`, here −0.80. Device B
+gets +0.80. A new device has no observations to condition on.
+
+```rust
+use sklearn_rust::{array, linear_model::GroupedRidge};
+
+fn main() -> sklearn_rust::Result<()> {
+    let gls = GroupedRidge { alpha: 1., residual_variance: 1., shared_variance: 1. };
+    // A time split: only the first four readings are available at fit time.
+    let fit = gls.fit_conditional(&array![[0.], [1.], [2.], [3.]],
+                                  &array![0., 1., 5., 6.], &[19, 19, 81, 81])?;
+    let (later, seen) = fit.predict_conditional(&array![[4.], [4.]], &[19, 81])?;
+    assert_eq!(seen, [true, true]);
+    assert!((later[0] - 5.45).abs() < 1e-12 && (later[1] - 7.05).abs() < 1e-12);
+
+    // Whole-device holdout: every reading of device 22 was excluded.
+    let q = array![[4.], [5.]];
+    let (new, seen) = fit.predict_conditional(&q, &[22, 22])?;
+    assert_eq!(seen, [false, false]);
+    assert_eq!(new, fit.predict_population(&q)?);
+    Ok(())
+}
+```
+
+Split first and fit again inside each fold. Estimating adjustments on
+the full table leaks future targets. Queries never update the offsets.
+`offsets()` lists the key, training count and offset for each observed
+device in ascending order. With zero shared variance the mask still
+distinguishes known devices and all predictions use the population trend.
+
+The fitted state adds one record per group. The adjustment uses exact
+binary sums of the training targets and fitted population predictions,
+then rounds the ratio to `f64`. This avoids overflowing either `m * u`
+or the residual sum. The population fit and forecasts must themselves
+be finite. The [joint fit checks](../../tests/conditional_grouped_ridge.rs)
+use a separate indicator column per device in a small reference solve.
+
 ## A device disappears during observation
 
 `survival::RiskSet::new` takes aligned durations, failure flags and strictly

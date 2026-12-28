@@ -1,5 +1,7 @@
 use super::{LinearModel, Ridge};
+use crate::binary_units::{common_unit, integer};
 use crate::{Axis, Matrix, Result, Vector, supervised};
+use num_bigint::{BigInt, Sign};
 use std::collections::BTreeMap;
 
 /// Generalized least squares with known, independent group intercept errors.
@@ -7,8 +9,9 @@ use std::collections::BTreeMap;
 /// Within a group the covariance is `residual_variance * I + shared_variance * 11ᵀ`.
 /// Minimize the sum of precision-weighted squared residuals plus `alpha * ||coef||²`
 /// once, with a free population intercept. At zero penalty the dense SVD returns
-/// the minimum-norm slopes at its numerical rank. No variance estimation or
-/// group-specific prediction offsets are performed.
+/// the minimum-norm slopes at its numerical rank. Supply the variances.
+/// [`Self::fit`] predicts the population trend. Use [`Self::fit_conditional`]
+/// for future readings of groups observed during training.
 ///
 /// ```
 /// use sklearn_rust::{array, linear_model::GroupedRidge};
@@ -97,5 +100,151 @@ impl GroupedRidge {
             return Err("grouped ridge solution overflow");
         }
         Ok(model)
+    }
+
+    /// Fit the same population model as [`Self::fit`], then estimate offsets
+    /// from training residuals only. For `n` readings in one group, residual
+    /// variance `R` and shared variance `S`, the offset is
+    /// `S * sum(y - population(X)) / (R + n * S)`.
+    ///
+    /// Split before fitting. For a time split, include only earlier readings
+    /// of each device. For a whole-device split all test keys will be unseen.
+    ///
+    /// ```
+    /// use sklearn_rust::{array, linear_model::GroupedRidge};
+    /// let gls = GroupedRidge { alpha: 1., residual_variance: 1., shared_variance: 1. };
+    /// let fit = gls.fit_conditional(&array![[0.], [1.], [2.], [3.]],
+    ///                               &array![0., 1., 5., 6.], &[19, 19, 81, 81])?;
+    /// let query = array![[4.], [4.], [4.]];
+    /// let (values, seen) = fit.predict_conditional(&query, &[19, 81, 22])?;
+    /// assert_eq!(seen, [true, true, false]);
+    /// assert!((values[0] - 5.45).abs() < 1e-12);
+    /// assert!((values[1] - 7.05).abs() < 1e-12);
+    /// assert_eq!(values[2], fit.predict_population(&query)?[2]);
+    /// # Ok::<(), sklearn_rust::Error>(())
+    /// ```
+    pub fn fit_conditional(
+        &self,
+        x: &Matrix,
+        y: &Vector,
+        groups: &[usize],
+    ) -> Result<ConditionalGroupedRidge> {
+        let population = self.fit(x, y, groups)?;
+        let fitted = population.predict(x)?;
+        let unit = common_unit(y.iter().chain(&fitted).copied())
+            .ok_or("nonfinite population prediction")?;
+        // Subtract in integer units as well: a finite adjustment may have
+        // an unrepresentable intermediate residual or sum of residuals.
+        let mut totals = BTreeMap::<usize, (usize, BigInt)>::new();
+        for (i, &key) in groups.iter().enumerate() {
+            let (count, sum) = totals.entry(key).or_default();
+            *count += 1;
+            if self.shared_variance > 0. {
+                *sum += integer(y[i], unit) - integer(fitted[i], unit);
+            }
+        }
+        // The common variance unit cancels from the numerator and denominator.
+        let scale = common_unit([self.residual_variance, self.shared_variance]).unwrap();
+        let residual = integer(self.residual_variance, scale);
+        let shared = integer(self.shared_variance, scale);
+        let mut offsets = Vec::with_capacity(totals.len());
+        for (key, (count, sum)) in totals {
+            let offset = shrink(sum * &shared, &residual + &shared * count, unit)?;
+            offsets.push(GroupOffset { key, count, offset });
+        }
+        Ok(ConditionalGroupedRidge {
+            population,
+            offsets,
+        })
+    }
+}
+
+// Round numerator * 2^unit / denominator once, including for subnormals.
+// The difference in bit lengths gives the binary exponent to within one.
+fn shrink(numerator: BigInt, denominator: BigInt, unit: i32) -> Result<f64> {
+    if numerator.sign() == Sign::NoSign {
+        return Ok(0.);
+    }
+    let bits = numerator.bits() as i32 - denominator.bits() as i32;
+    let mut shift = (bits - 53).max(-1074 - unit);
+    let n = numerator.magnitude() << (-shift).max(0) as usize;
+    let mut d = denominator.magnitude() << shift.max(0) as usize;
+    if n >= &d << 53 {
+        d <<= 1;
+        shift += 1;
+    }
+    let mut q = u64::try_from(&n / &d).unwrap();
+    let twice = (n - &d * q) << 1;
+    if twice > d || (twice == d && q & 1 != 0) {
+        q += 1;
+    }
+    let value = libm::scalbn(q as f64, unit + shift);
+    if !value.is_finite() {
+        return Err("group offset overflow");
+    }
+    Ok(if numerator.sign() == Sign::Minus {
+        -value
+    } else {
+        value
+    })
+}
+
+/// Shrunk intercept adjustment and number of training readings for one group.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupOffset {
+    pub key: usize,
+    pub count: usize,
+    pub offset: f64,
+}
+
+/// Population model and one immutable adjustment per observed training group.
+/// Prediction never updates the model or requires training targets.
+#[derive(Clone, Debug)]
+pub struct ConditionalGroupedRidge {
+    population: LinearModel,
+    offsets: Vec<GroupOffset>,
+}
+
+impl ConditionalGroupedRidge {
+    /// The unadjusted linear model fitted on the same rows.
+    pub fn population(&self) -> &LinearModel {
+        &self.population
+    }
+
+    /// One entry per training group in ascending key order, including zero offsets.
+    pub fn offsets(&self) -> &[GroupOffset] {
+        &self.offsets
+    }
+
+    /// Predict the population trend without using group membership.
+    pub fn predict_population(&self, x: &Matrix) -> Result<Vector> {
+        let values = self.population.predict(x)?;
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err("nonfinite population prediction");
+        }
+        Ok(values)
+    }
+
+    /// Return forecasts and a seen mask in query order. Unseen keys use the
+    /// population prediction. A known key with zero offset still counts as seen.
+    pub fn predict_conditional(&self, x: &Matrix, groups: &[usize]) -> Result<(Vector, Vec<bool>)> {
+        if x.nrows() != groups.len() {
+            return Err("expected one group per query");
+        }
+        let mut values = self.predict_population(x)?;
+        let mut seen = Vec::with_capacity(groups.len());
+        for (value, &key) in values.iter_mut().zip(groups) {
+            let found = self.offsets.binary_search_by_key(&key, |g| g.key);
+            seen.push(found.is_ok());
+            if let Ok(i) = found
+                && self.offsets[i].offset != 0.
+            {
+                *value += self.offsets[i].offset;
+                if !value.is_finite() {
+                    return Err("conditional prediction overflow");
+                }
+            }
+        }
+        Ok((values, seen))
     }
 }
