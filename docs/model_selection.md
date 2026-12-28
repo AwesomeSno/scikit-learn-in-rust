@@ -702,6 +702,19 @@ such as `KMeans`, call `search.fit(X)` and `search.score(X)` without a
 target. The [sparse and grouped examples](../tests/test_native_cv.py)
 check the individual fold scores against a dense reference.
 
+Set `n_jobs=2` to run at most two candidate/fold evaluations concurrently.
+The default, or `n_jobs=1`, is serial; negative values count back from the
+number of detected CPUs. Results retain candidate and fold order; with
+`refit=True`, the winning estimator is refitted serially afterward. Parallel
+jobs use threads, not a joblib process backend. They deep-copy fold inputs and
+fit arguments, which must therefore support deep copying. This includes
+mutable Python objects in pandas cells encountered directly or inside
+dictionaries, lists, tuples, or NumPy object arrays. Copies can increase
+memory use, and nested native or BLAS threads can oversubscribe CPUs. Custom
+containers, estimator clone or copy hooks, or global state may still share
+objects, so custom estimators and scorers must be thread-safe.
+[Check overlap, bounds and isolation](../tests/test_search_parallel.py).
+
 For a precomputed kernel, pass the square training matrix to `fit`.
 For `KernelRidge(kernel="precomputed")` or a pipeline starting with
 `KernelCenterer`, each fold trains on
