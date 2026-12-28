@@ -17,6 +17,10 @@ separate calls in one worker per case. Only the paired studies compare
 versions within rounds. We report both clocks and keep this evidence
 separate from the earlier paper measurements.
 
+The [follow-up profiles](component-profiles.md) separate rejected
+logistic trials, tree split scans and sparse text normalization on
+the same v9 inputs. They also include all nine Extra Trees holdouts.
+
 ## Logistic regression
 
 The [native profile](parity-logistic-phases.jsonl) covers six complete
@@ -25,8 +29,9 @@ splits, with a warm-up and three timed fits each. The
 objective and gradient together, including the penalty. In
 [L-BFGS](../../src/lbfgs.rs) one call establishes the initial objective
 and each accepted step takes one more. Subtract these from the call
-count to get the number of extra line-search evaluations. Their
-individual durations were not recorded.
+count to get the number of extra line-search evaluations. This first
+recording omitted individual durations. The [second profile](component-profiles.md#logistic-line-search)
+records each trial on both clocks.
 
 Times below are elapsed milliseconds. Each share is the median of
 three within-fit fractions. Query means one native probability matrix
@@ -320,8 +325,8 @@ training leaf assignments together with every depth and leaf count.
 The copy control was small compared with fitting. MolHIV took more
 CPU to train than Bike despite having fewer than a tenth as many nodes.
 Split scans and node allocation remain combined in the public timings.
-These results cover four cases; a change to tree construction would
-need comparisons across all nine. [Measurements](parity-costs-trees.jsonl)
+These results cover four cases. The [native follow-up](component-profiles.md#extra-trees)
+times both operations across all nine. [Measurements](parity-costs-trees.jsonl)
 
 ### Sparse text
 
@@ -338,7 +343,8 @@ training and query transfer both warrant attention. Newsgroups had
 log probabilities and predictions matched between input modes. Rust
 and scikit-learn tied on macro F1 (0.671604) and accuracy (0.818960),
 respectively. [Measurements](parity-costs-text.jsonl) ·
-[Duplicate and incremental tests](../../tests/test_prepared_input.py)
+[Duplicate and incremental tests](../../tests/test_prepared_input.py) ·
+[Rust accumulation and normalization](component-profiles.md#sparse-text)
 
 ### What the memory sampler can resolve
 

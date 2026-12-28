@@ -81,6 +81,8 @@ pub(super) fn minimize_l1(
 ) -> Result<Solution> {
     let width = if l1 == 0. { 0 } else { width };
     let mut objective = |w: &[f64], g: &mut [f64]| {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let _timer = crate::profile::logistic::evaluation();
         evaluate(w, g) + l1 * w[..width].iter().map(|v| v.abs()).sum::<f64>()
     };
     let mut gradient = vec![0.; params.len()];
@@ -128,6 +130,8 @@ pub(super) fn minimize_l1(
             1.
         };
         let mut accepted = false;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let search = crate::profile::logistic::start();
         for _ in 0..50 {
             trial.copy_from_slice(&params);
             add(&mut trial, rate, &d);
@@ -171,6 +175,8 @@ pub(super) fn minimize_l1(
             }
             rate *= 0.5;
         }
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        crate::profile::logistic::finish(search, accepted);
         if !accepted {
             break norm;
         }

@@ -1,6 +1,8 @@
 use super::{
     ClassificationCriterion as Criterion, Node, Tree, TreeOptions, check_features, goes_left,
 };
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+use crate::profile::trees;
 use crate::{
     Labels, Matrix, Result, Vector,
     sample_weight::{self, Rules},
@@ -162,6 +164,8 @@ fn count_losses(
 
 impl Search<'_> {
     fn best_split(&mut self, rows: &[usize], parent: &Stats, loss: f64) -> Option<Split> {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let (started, mut scans) = (std::time::Instant::now(), 0);
         let mut best: Option<Split> = None;
         let budget = self.options.max_features.resolve(self.x.ncols());
         let mut examined = 0;
@@ -179,6 +183,10 @@ impl Search<'_> {
                 // have consumed neither the feature budget nor a threshold.
                 if self.constant[feature] {
                     continue;
+                }
+                #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                {
+                    scans += 1;
                 }
                 for &i in rows {
                     let v = column[i] as f32 as f64;
@@ -304,6 +312,8 @@ impl Search<'_> {
                 }
             }
         }
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        trees::search(started, rows.len(), scans, examined);
         best
     }
 }
@@ -409,7 +419,11 @@ pub(super) fn grow(
             *right = id;
         }
         tree.depth = tree.depth.max(depth);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let started = std::time::Instant::now();
         let mut stats = Stats::new(y, rows[0]);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        trees::stats(started);
         if let Some(codes) = search.unit_gini {
             unit_stats(codes, rows, &mut stats);
         } else {
@@ -430,6 +444,8 @@ pub(super) fn grow(
             .then(|| search.best_split(rows, &stats, loss))
             .flatten()
             .filter(|s| s.gain / mass + f64::EPSILON >= options.min_impurity_decrease);
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let storage = trees::Storage::start(tree.nodes.capacity());
         let Some(Split {
             feature,
             threshold,
@@ -438,6 +454,8 @@ pub(super) fn grow(
         }) = split
         else {
             tree.nodes.push(Node::Leaf(stats.prediction()));
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            storage.record(tree.nodes.capacity());
             continue;
         };
         tree.importance[feature] += gain.max(0.);
@@ -447,6 +465,8 @@ pub(super) fn grow(
             missing_left,
             right: 0,
         });
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        storage.record(tree.nodes.capacity());
         let mut cut = 0;
         for j in 0..rows.len() {
             let v = x[[rows[j], feature]] as f32 as f64;

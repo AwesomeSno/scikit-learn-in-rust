@@ -4,6 +4,8 @@ use rayon::prelude::*;
 #[cfg(feature = "serde")]
 mod checkpoint;
 mod likelihood;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod profile;
 
 /// Presence/absence likelihood. `None` requires binary input. A threshold
 /// maps strictly larger values to one; sparse inputs require a nonnegative cutoff.
@@ -363,7 +365,11 @@ impl DiscreteModel {
         }
         super::check_prior(class_prior.as_deref(), labels.len())?;
         sample_weight::check(weights, nrows, sample_weight::Rules::FINITE_MASS)?;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let validation = profile::start();
         kind.validate(x)?;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let counts = profile::next(validation);
         let weighted = weights.is_some() || previous.as_ref().is_some_and(|m| m.weighted);
         let (mut class_count, mut feature_count) = match previous.as_ref() {
             Some(m) => (m.class_count.clone(), m.feature_count.clone()),
@@ -395,6 +401,8 @@ impl DiscreteModel {
         if weighted && !class_count.sum().is_finite() {
             return Err("cumulative sample weight overflow");
         }
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let _tables = profile::Tables(profile::next(counts));
         Self::from_counts(
             options,
             labels,
