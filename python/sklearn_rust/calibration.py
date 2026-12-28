@@ -29,6 +29,16 @@ def _use_ensemble(option, base):
     return not isinstance(base, SklearnFrozen)
 
 
+def _class_order(model, classes):
+    labels = np.asarray(model.classes_)
+    if np.array_equal(labels, classes):
+        return None
+    order = np.argsort(labels)
+    if labels.ndim != 1 or not np.array_equal(labels[order], classes):
+        raise ValueError("Expected the fitted classifier to expose every class")
+    return order
+
+
 def _responses(model, x, classes):
     # scikit-learn 1.10 prefers probabilities. The native calibration map
     # converts them to clipped log-odds only for sigmoid calibration.
@@ -38,11 +48,8 @@ def _responses(model, x, classes):
         scores = scores[:, None]
     if scores.ndim != 2 or len(scores) != x.shape[0]:
         raise ValueError("Expected one row of classifier responses per sample")
-    labels = np.asarray(model.classes_)
-    if not np.array_equal(labels, classes):
-        order = np.argsort(labels)
-        if not np.array_equal(labels[order], classes):
-            raise ValueError("Expected the fitted classifier to expose every class")
+    order = _class_order(model, classes)
+    if order is not None:
         if len(classes) == 2 and scores.shape[1] == 1:
             scores = 1. - scores if probabilities else -scores
         elif scores.shape[1] == len(classes):
@@ -135,7 +142,9 @@ class CalibratedClassifierCV(_Classifier):
                 pooled[test] = scores
             calibration = _native.CalibrationMap(pooled, codes, class_ids, self.method, probabilities)
             model = _fresh_estimator(base).fit(x, y_arr)
-            if hasattr(model, "predict_proba") != probabilities:
+            _class_order(model, classes)
+            if (hasattr(model, "predict_proba") != probabilities
+                    or not probabilities and not hasattr(model, "decision_function")):
                 raise ValueError("The refitted classifier changed its response method")
             calibrated = [(model, calibration)]
         self.classes_, self.calibrated_classifiers_ = classes, calibrated

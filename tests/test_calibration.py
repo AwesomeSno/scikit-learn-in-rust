@@ -218,3 +218,29 @@ def test_calibration_parameters_sparse_default_and_invalid_refits():
         model.set_params(cv=[(a, ~a), (~a, a)]).fit(x, y)
     assert model.calibrated_classifiers_ is state
     assert_array_equal(model.predict_proba(x), before)
+
+
+def test_only_publish_a_compatible_full_refit_after_pooling():
+    x = np.array([.3, .9, .1, .7] * 4)[:, None]
+    y = np.array(["a", "b"] * 8)
+    model = rust.CalibratedClassifierCV(_ReportedProbability(), ensemble=False, cv=2).fit(x, y)
+    before = model.predict_proba(x)
+
+    class Shift(_ReportedProbability):
+        def fit(self, X, y):
+            super().fit(X, y)
+            if len(y) == len(x):
+                if self.reverse:
+                    self.classes_ = self.classes_[:1]
+                else:
+                    self.classes_ = self.classes_[::-1]
+                    self.reverse = True
+            return self
+
+    model.set_params(estimator=Shift()).fit(x, y)
+    assert_array_equal(model.predict_proba(x), before)
+    state = model.calibrated_classifiers_
+    with pytest.raises(ValueError, match="every class"):
+        model.set_params(estimator=Shift(reverse=True)).fit(x, y)
+    assert state is model.calibrated_classifiers_
+    assert_array_equal(model.predict_proba(x), before)
