@@ -498,6 +498,12 @@ uses the saved ridge encoder to score new rows and the loadings to
 reconstruct them. `KernelPCA` only has an inverse if it learned one;
 that reconstruction is approximate.
 
+Python `SparsePCA` and `MiniBatchSparsePCA` expose typed constructors,
+fitted state and transforms; `fit` preserves subclasses. Their training
+inputs are dense, while transforms also accept sparse queries. The
+[downstream caller](../benchmarks/sparse_pca_types.py) checks these
+types for Python 3.10 and 3.12.
+
 The [restart checks](../tests/test_decomposition_state.py) require exact
 coordinates on the same build. For independent fits, the small kernel
 examples allow `1e-10` absolute error for rounding and sparse PCA allows

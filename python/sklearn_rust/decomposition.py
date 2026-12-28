@@ -15,6 +15,8 @@ _Kernel = TypeVar("_Kernel", bound="KernelPCA")
 _SVD = TypeVar("_SVD", bound="TruncatedSVD")
 _FastICA = TypeVar("_FastICA", bound="FastICA")
 _Factor = TypeVar("_Factor", bound="FactorAnalysis")
+_SparsePCA = TypeVar("_SparsePCA", bound="SparsePCA")
+_MiniSparsePCA = TypeVar("_MiniSparsePCA", bound="MiniBatchSparsePCA")
 _RandomState = int | np.integer[Any] | np.random.RandomState | None
 _Contrast = Callable[..., tuple[ArrayLike, ArrayLike]]
 
@@ -267,14 +269,24 @@ class SparsePCA(_Components):
     """Learn sparse loadings and project new rows with a cached ridge encoder."""
     _params = ("n_components", "alpha", "ridge_alpha", "max_iter", "tol", "method",
                "U_init", "V_init", "random_state")
+    mean_: NDArray[np.float64]
+    error_: list[float]
+    n_iter_: int
+    n_components_: int
 
-    def __init__(self, n_components=None, *, alpha=1., ridge_alpha=.01, max_iter=1000,
-                 tol=1e-8, method="lars", U_init=None, V_init=None, random_state=None):
+    if TYPE_CHECKING:
+        # Fitting requires dense inputs and accepts no additional fit parameters.
+        def fit_transform(self, X: ArrayLike, y: object = None) -> NDArray[np.float64]: ...  # type: ignore[override]
+
+    def __init__(self, n_components: int | np.integer[Any] | None = None, *, alpha: float = 1.,
+                 ridge_alpha: float = .01, max_iter: int | np.integer[Any] = 1000, tol: float = 1e-8,
+                 method: Literal["lars", "cd"] = "lars", U_init: ArrayLike | None = None,
+                 V_init: ArrayLike | None = None, random_state: _RandomState = None) -> None:
         self.n_components, self.alpha, self.ridge_alpha = n_components, alpha, ridge_alpha
         self.max_iter, self.tol, self.method = max_iter, tol, method
         self.U_init, self.V_init, self.random_state = U_init, V_init, random_state
 
-    def fit(self, X, y=None):
+    def fit(self: _SparsePCA, X: ArrayLike, y: object = None) -> _SparsePCA:
         x = _array(X)
         settings, pair = _dictionary_options(self, self.method, self.U_init, self.V_init)
         model = _native.SparseAxes(x, settings, self.ridge_alpha, pair)
@@ -311,15 +323,23 @@ class MiniBatchDictionaryLearning(_ComponentNames):
 class MiniBatchSparsePCA(_Components):
     """Mini-batch sparse principal components analysis."""
     _params = ("n_components", "alpha", "batch_size", "max_iter", "random_state")
+    mean_: NDArray[np.float64]
+    n_components_: int
 
-    def __init__(self, n_components=None, *, alpha=1.0, batch_size=3, max_iter=1000, random_state=None):
+    if TYPE_CHECKING:
+        # Fitting requires dense inputs and accepts no additional fit parameters.
+        def fit_transform(self, X: ArrayLike, y: object = None) -> NDArray[np.float64]: ...  # type: ignore[override]
+
+    def __init__(self, n_components: int | np.integer[Any] | None = None, *, alpha: float = 1.0,
+                 batch_size: int | np.integer[Any] = 3, max_iter: int | np.integer[Any] = 1000,
+                 random_state: _RandomState = None) -> None:
         self.n_components = n_components
         self.alpha = alpha
         self.batch_size = batch_size
         self.max_iter = max_iter
         self.random_state = random_state
 
-    def fit(self, X, y=None):
+    def fit(self: _MiniSparsePCA, X: ArrayLike, y: object = None) -> _MiniSparsePCA:
         x = _array(X)
         k = x.shape[1] if self.n_components is None else _integer(self.n_components, "n_components", 1)
         model = _native.MiniBatchSparseAxes(
