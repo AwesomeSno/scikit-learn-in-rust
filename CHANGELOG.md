@@ -69,6 +69,8 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `SparsePCA` and `MiniBatchSparsePCA` expose typed constructors,
+  fitted arrays and transforms; `fit` preserves subclasses (#166).
 - Python `FastICA` and `FactorAnalysis` expose typed constructors, fitted
   arrays, transforms and scores; `fit` preserves subclasses (#166).
 - Python `GridSearchCV` and `RandomizedSearchCV` accept `n_jobs` for bounded,
