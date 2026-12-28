@@ -3,6 +3,7 @@
 [Issue #667](https://github.com/dmoliveira/scikit-learn-in-rust/issues/667)
 · [Protocol](model-search.md#protocol) · [Earlier attempt](histogram-bins.md)
 · [Seven paired cases](histogram-sample.jsonl)
+· [Matched-wheel follow-up](histogram-matched.md)
 
 **Keep the current binning code.** On Fraud, estimating the cuts and
 assigning bins took a median 18.30% of the original native fit. Changing

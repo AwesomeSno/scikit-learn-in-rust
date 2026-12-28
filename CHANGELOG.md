@@ -60,6 +60,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- A matched-wheel [histogram study](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/histogram-matched.md)
+  records seven frozen cases and native phase controls. The sampled-cut
+  pilot remains experimental after a response regression (#667).
 - Python `FeatureUnion` supports bounded branch workers (`n_jobs`) and
   fit progress (`verbose`). It advertises sparse input only when all
   active branches accept it, retains branch order, and publishes fitted
