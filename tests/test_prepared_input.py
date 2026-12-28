@@ -97,6 +97,35 @@ def test_sparse_ridge_sums_in_column_order_before_adding_the_intercept():
             assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("dtype", [np.int32, np.int64])
+def test_short_sparse_ridge_rows_keep_signed_zeros_order_and_owned_values(dtype):
+    x = np.vstack([np.eye(3), -np.eye(3)])
+    model = rust.Ridge(alpha=2.).fit(x, [9.] * 3 + [5.] * 3)
+    large = 2.**56
+    # Empty, two- and three-entry cancellation, signed zeros, then an
+    # unsorted row with duplicate entries and a stored zero.
+    q = sparse.csr_matrix((
+        [large, -large, large, 1., -large, large, -large, 1.,
+         -0., -0., -0., -0., -0., 3., 0., 2., -1.],
+        [0, 1, 0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 2, 0, 2, 1],
+        [0, 0, 2, 5, 8, 10, 13, 17],
+    ), shape=(7, 3))
+    q.indices, q.indptr = q.indices.astype(dtype), q.indptr.astype(dtype)
+    before = [a.tobytes() for a in (q.indices, q.indptr, q.data)]
+    expected = np.array([7., 7., 7., 8., 7., 7., 11.])
+    owned = rust.prepare_input(q)
+    assert model.predict(q).tobytes() == expected.tobytes()
+    assert [a.tobytes() for a in (q.indices, q.indptr, q.data)] == before
+    q.data.fill(np.inf)
+    with pytest.raises(ValueError, match="finite"):
+        model.predict(q)
+    q.indices.fill(-1)
+    del q
+    with ThreadPoolExecutor(4) as pool:
+        for result in pool.map(model.predict, [owned] * 16):
+            assert result.tobytes() == expected.tobytes()
+
+
 @pytest.mark.parametrize("cls", [rust.MultinomialNB, rust.BernoulliNB, rust.ComplementNB])
 @pytest.mark.parametrize("n_classes", [2, 20])
 def test_sparse_reuse_for_incremental_counts_with_empty_rows(cls, n_classes):
