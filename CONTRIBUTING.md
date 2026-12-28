@@ -139,11 +139,14 @@ installing the default build and before switching to `full`:
 uv pip install 'mypy==2.4.1'
 uv run --no-project python -I -m mypy -p sklearn_rust
 uv run --no-project python -I -m mypy --follow-imports=silent benchmarks/*_types.py
+uv run --no-project python -I -m mypy --strict --follow-imports=silent --python-version 3.10 benchmarks/ridge_types.py
 ```
 
 The first check reports errors inside the package. The second checks
 what callers see: an example using `assert_type` can catch a return
 type that became `Any` even when the package check passes.
+The last command checks the `Ridge` example at the minimum supported Python
+version. It also catches a missing target that mistakenly becomes optional.
 
 Use `cargo xtask api-gaps` for the offline summary or, for example,
 `cargo xtask api-gaps ensemble` to see the missing names on each estimator.
