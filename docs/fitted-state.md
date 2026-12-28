@@ -501,14 +501,15 @@ that reconstruction is approximate.
 Python `SparsePCA` and `MiniBatchSparsePCA` expose typed constructors,
 fitted state and transforms; `fit` preserves subclasses. Their training
 inputs are dense, while transforms also accept sparse queries. The
-[downstream caller](../benchmarks/sparse_pca_types.py) checks these
-types for Python 3.10 and 3.12.
+[downstream caller](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/benchmarks/sparse_pca_types.py)
+checks these types for Python 3.10 and 3.12.
 
 `SparseCoder`, `DictionaryLearning` and `MiniBatchDictionaryLearning`
 also expose typed constructors, fitted state and transforms. A fixed
 `SparseCoder` can transform before fitting, though feature names require
-a fit. The [dictionary caller](../benchmarks/dictionary_types.py) checks
-subclasses and both Python typing targets.
+a fit. The
+[dictionary caller](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/benchmarks/dictionary_types.py)
+checks subclasses and both Python typing targets.
 
 The [restart checks](../tests/test_decomposition_state.py) require exact
 coordinates on the same build. For independent fits, the small kernel
@@ -604,8 +605,8 @@ The Python `FastICA` and `FactorAnalysis` constructors, fitted arrays,
 transforms and scores are typed, and `fit` retains a subclass's type.
 `FastICA.mean_` and `whitening_` are available only when whitening is
 enabled; annotations do not change that runtime condition. The
-[downstream caller](../benchmarks/latent_types.py) checks callable
-contrasts, sparse queries and Python 3.10/3.12 types.
+[downstream caller](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/benchmarks/latent_types.py)
+checks callable contrasts, sparse queries and Python 3.10/3.12 types.
 
 ## Can one setting reverse the nearest neighbor?
 
