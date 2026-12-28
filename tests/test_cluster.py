@@ -264,6 +264,29 @@ def test_lloyd_wide_prediction_keeps_first_ties_and_layout_fallbacks():
         assert_array_equal(model.predict(q[:n]), expected[:n])
 
 
+def test_lloyd_short_wide_queries_match_reference_after_restore():
+    # Integer coordinates give exactly representable means and ties. The
+    # final feature occurs only at prediction time, including in row one.
+    initial = np.zeros((8, 784))
+    initial[:, 0] = np.arange(8) * 4
+    x = np.repeat(initial, 2, axis=0)
+    x[:, 1] = np.tile([-1., 1.], len(initial))
+    opts = dict(n_clusters=len(initial), init=initial, n_init=1, random_state=42)
+    ref = cluster.KMeans(**opts).fit(x)
+    model = pickle.loads(pickle.dumps(rust.KMeans(**opts).fit(x)))
+    assert_array_equal(model.cluster_centers_, ref.cluster_centers_)
+    assert_array_equal(model.labels_, ref.labels_)
+    assert model.inertia_ == ref.inertia_ == 16.
+    assert model.n_iter_ == ref.n_iter_
+    q = np.zeros((32, x.shape[1]))
+    q[:, 0] = np.arange(32)
+    q[:, -1] = np.arange(1, 33)
+    expected = np.minimum(7, (np.arange(32) + 1) // 4)
+    for n in (1, 32):
+        assert_array_equal(ref.predict(q[:n]), expected[:n])
+        assert_array_equal(model.predict(q[:n]), expected[:n])
+
+
 @pytest.mark.parametrize("name", ["KMeans", "MiniBatchKMeans"])
 @pytest.mark.parametrize("init", ["k-means++", "random", "explicit"])
 @pytest.mark.parametrize("compressed", [False, True])

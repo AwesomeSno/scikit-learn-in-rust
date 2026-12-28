@@ -9,6 +9,14 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Python `metrics` can count correct predictions and mistakes, build weighted
+  confusion matrices and compute one-vs-rest multiclass ROC AUC.
+  See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/iteration-parity.md#single-label-metrics).
+- `sklearn_rust.prepare_input` lets callers reuse an owned feature matrix
+  for logistic regression, Ridge and RidgeClassifier predictions, and
+  count-based naive Bayes. Rebuild after editing the source. For one
+  prediction, [prefer the original array](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/iteration-parity.md#when-does-reuse-help)
+  ([#749](https://github.com/dmoliveira/scikit-learn-in-rust/issues/749)).
 - Rust histogram classifiers can select a fitted prefix by validation ROC
   AUC on an explicit split. The default loss monitor is unchanged (#754).
 - Rust model selection adds seeded stratified group folds with coverage

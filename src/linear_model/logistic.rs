@@ -11,6 +11,8 @@ use crate::{
 use rayon::prelude::*;
 
 mod cv;
+#[cfg(test)]
+mod profile;
 pub use cv::{LogisticRegressionCV, LogisticScore, LogisticSelection};
 
 /// L2-regularized logistic regression. Binary models fit one logit; multiclass
@@ -452,7 +454,14 @@ impl Objective<'_> {
             self.options.tol,
             self.x.shape().1 * self.outputs,
             l1,
-            |w, g| self.evaluate(training, mass, l2, w, g),
+            |w, g| {
+                #[cfg(test)]
+                let start = std::time::Instant::now();
+                let value = self.evaluate(training, mass, l2, w, g);
+                #[cfg(test)]
+                profile::EVALUATIONS.with_borrow_mut(|times| times.push(start.elapsed()));
+                value
+            },
         )
     }
 

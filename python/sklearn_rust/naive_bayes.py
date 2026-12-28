@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from . import _native
-from ._base import _array, _Classifier, _features, _weight_vector
+from ._base import _array, _Classifier, _features, _prepared_input, _weight_vector
 from ._row_types import _Rows
 
 _Gaussian = TypeVar("_Gaussian", bound="GaussianNB")
@@ -113,6 +113,8 @@ class _IncrementalNB(_BaseNB):
         def _settings(self, alpha: float) -> tuple[object, ...]: ...
 
     def _input(self, X, *, reset=False):
+        if self._sparse_input and isinstance(X, _native.Input):
+            return _prepared_input(X, None if reset else self.n_features_in_)
         x = self._checked_matrix(X, None if reset else self.n_features_in_)
         if self._sparse_input:
             return _features(x)

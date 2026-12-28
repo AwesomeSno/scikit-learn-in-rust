@@ -8,6 +8,8 @@ use std::{
 
 thread_local! {
     pub(super) static BIN_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    pub(super) static BUILD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    pub(super) static SCORE: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 #[test]
@@ -40,6 +42,8 @@ fn profile_histogram_fit() -> Result<()> {
     )
     .unwrap();
     for _ in 0..6 {
+        BUILD.set(Duration::ZERO);
+        SCORE.set(Duration::ZERO);
         let start = Instant::now();
         let fitted = model.fit(&x, &y)?;
         let elapsed = start.elapsed().as_secs_f64() * 1000.;
@@ -51,6 +55,10 @@ fn profile_histogram_fit() -> Result<()> {
             assert_eq!(old.nodes(), new.nodes());
         }
         println!("phases={bins},{elapsed}");
+        let build = BUILD.get().as_secs_f64() * 1000.;
+        let score = SCORE.get().as_secs_f64() * 1000.;
+        assert!(build > 0. && score > 0. && bins + build + score < elapsed);
+        println!("search={build},{score}");
     }
     Ok(())
 }

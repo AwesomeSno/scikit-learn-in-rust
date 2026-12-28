@@ -3,7 +3,7 @@
 import numpy as np
 
 from . import _native, metrics
-from ._base import _array, _features, _unpack
+from ._base import _array, _features, _unpack, prepare_input as prepare_input
 from .calibration import CalibratedClassifierCV
 from .cluster import (
     AffinityPropagation, AgglomerativeClustering, Birch, BisectingKMeans, DBSCAN,
