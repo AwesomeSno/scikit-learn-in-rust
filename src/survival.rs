@@ -19,6 +19,12 @@
 //! ```
 use crate::Result;
 
+mod concordance;
+pub use concordance::{
+    Concordance, RiskDirection, StratumConcordance, WithinStratumConcordance, harrell_concordance,
+    within_stratum_concordance,
+};
+
 /// One binary training outcome in `(previous cut, cut]`, starting at zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RiskRow {
