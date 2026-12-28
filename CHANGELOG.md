@@ -9,6 +9,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Opt in to resumable frozen three-engine BenchAtlas recordings with
+  `--resumable` and recover verified prefixes with `--resume-from` into a fresh output.
+  [Resume a frozen run](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/benchatlas-resume.md) ([#694](https://github.com/dmoliveira/scikit-learn-in-rust/issues/694)).
 - Python `metrics` can count correct predictions and mistakes, build weighted
   confusion matrices and compute one-vs-rest multiclass ROC AUC.
   See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/iteration-parity.md#single-label-metrics).
