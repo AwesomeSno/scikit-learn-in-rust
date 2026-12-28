@@ -7,6 +7,8 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ## Unreleased
 
+### Added
+
 - Rust histogram classifiers can select a fitted prefix by validation ROC
   AUC on an explicit split. The default loss monitor is unchanged (#754).
 - Rust model selection adds seeded stratified group folds with coverage
@@ -18,6 +20,15 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 - Rust preprocessing adds group-aware time decay in batch and streaming
   form, including a strict lag for unavailable current readings (#763).
   See [validation examples](docs/model_selection.md).
+
+### Changed
+
+- Python `KMeans.predict` uses a bounded copy for wide contiguous `float64`
+  inputs while preserving label ties and whole-query inertia checks
+  ([#688](https://github.com/dmoliveira/scikit-learn-in-rust/issues/688)).
+
+### Fixed
+
 - `RegressionStats` keeps tiny squared errors and variances through weighted
   updates, merges and checkpoints. RMSE and R² can remain meaningful even
   when MSE rounds to zero (#756).
