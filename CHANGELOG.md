@@ -27,6 +27,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   reference and pool rows out of fold, and keep query items fixed across
   support masks. See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md)
   (#768, #769, #770).
+- Rust stacking estimators accept explicit train/test splits and can check
+  that each group stays in one test fold. See the [nested validation example](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/bounded-folds.md#keeping-repeated-readings-together)
+  (#774).
 - Rust histogram classifiers can select a fitted prefix by validation ROC
   AUC on an explicit split. The default loss monitor is unchanged (#754).
 - Rust model selection adds seeded stratified group folds with coverage

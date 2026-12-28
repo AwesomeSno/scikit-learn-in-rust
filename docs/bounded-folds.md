@@ -331,6 +331,98 @@ checks interval coverage, exclusion, placement and block exchange;
 [Rust tests](../tests/stacking.rs) exercise the trainers with strided
 inputs and uneven folds.
 
+### Keeping repeated readings together
+
+Suppose you measure four objects twice in the same order. A model that
+copies the label of an identical reading scores **zero error** in two
+consecutive folds. Every query has a twin in training. Hold out whole
+objects and the same model falls back to zero. For labels −1, 1, 1, −1,
+the held-out column now has RMSE 1. After refitting, `transform` on the
+training rows reproduces the labels again. These are checks on the
+**features** supplied to the final model. The stack's test error is a
+separate measurement.
+
+```rust
+let folds = group_k_fold(&groups, 2, 71)?;
+let model = stack.fit_with_splits(&x, &y, &folds, Some(&groups))?;
+```
+
+Both Rust stacking estimators accept `&[Split]` from
+`model_selection::group_k_fold` or a custom partition. These methods
+override the integer fold count. Every split needs two nonempty,
+complementary sets of distinct, in-range indices. Each row must appear
+in exactly one test set. `Some(&groups)` also requires one key per row
+and puts every reading of an object in the same test fold. `None`
+skips the key check. Validation finishes before the first trainer runs.
+The base models see each split in the supplied order. The final model
+gets the columns in original row order. Classifiers keep global sorted
+one-hot columns even when a fold lacks a class. A base model that needs
+more classes can still reject that fold.
+
+`fit_bounded_with_splits` takes the splits and optional keys in place of
+the first `fit_bounded` argument. It shares one pair of dense training
+and test matrices across members. The serial path gathers the current
+fold again for each member to preserve the order of stateful trainers.
+Both paths borrow the index plan and release one fold before the next.
+
+**Build the inner folds again for each outer fit.** Select only the
+outer training rows of `x`, `y` and `groups`, in the same order. Generate
+inner indices relative to these shorter arrays. Fit any preprocessing
+inside each trainer. Predict the outer test set with the refitted stack.
+In the [six-object check](../tests/stacking.rs), each object has two
+readings. A mean trained on five other objects shifts by `(10 + 10) / 5 = 4`
+when both outer test labels increase by 10. Slicing those precomputed
+features down to the four training objects still leaks the change.
+Recomputing inside the four-object training set gives means 2, 5/3, 4/3
+and 1 before and after the change, and 1.5 on the outer queries.
+
+### What does grouping by day cost?
+
+The [Bike Sharing calendar](../benchmarks/src/real/bike.rs) has 8,645
+training hours in 2011 and 8,734 query hours in 2012. We held each of
+the 365 training days together in five folds (seed 71). The 68 calendar
+columns exclude dates, weather and rental counts. This checks group
+isolation; inner training days can fall after an inner test day.
+The outer year stays in the future.
+
+Four Ridge members (penalties 1, 10, 100, 1,000) make 20 fold fits and
+four refits. A final Ridge with penalty 1 brings the total to **25 fits**.
+Across [24 fresh processes](research/stacking-splits.jsonl) the maximum
+absolute difference between serial and bounded runs was zero for all
+34,580 held-out features and 8,734 forecasts. Against scikit-learn 1.10.0
+on the same folds the largest differences were 6.31 × 10⁻¹¹ and
+2.90 × 10⁻⁹ respectively (absolute tolerance 10⁻⁷). Forecast MAE was
+108.146 rentals per hour. The experiment compares scheduling for a
+fixed model; it does not select penalties on 2012.
+
+| Rayon workers · path | Fit ms | Predict ms | Process CPU ms | Peak MiB |
+|---|---:|---:|---:|---:|
+| 1 · serial | 98.406 [85.349, 116.280] | 1.329 [1.203, 1.487] | 392.255 | 30.742 |
+| 1 · bounded | 86.318 [80.265, 89.705] | 1.416 [1.207, 1.580] | 358.341 | 29.945 |
+| 2 · serial | 92.222 [74.546, 95.563] | 1.401 [1.225, 1.527] | 405.003 | 31.047 |
+| 2 · bounded | 49.317 [45.794, 55.691] | 0.995 [0.846, 1.327] | 376.761 | 31.711 |
+
+On this busy Apple M5 Pro (rustc 1.100.1, release), the width-two
+path fit faster in all six pairs at both worker counts. With one worker
+its median prediction time increased. With two it used more peak memory
+in every pair. The table shows median [range] of six within-process
+elapsed medians, reversing order on alternate rounds. Each process
+warms up once and times three fits and full query batches. Fit includes
+split validation and recording the held-out matrix. Process CPU and peak
+RSS are medians across whole Rust processes including setup, warm-up
+and output. The [worker](../examples/stacking_splits.rs) receives no
+2012 labels. The [driver](../benchmarks/stacking_splits.py) checks the
+[UCI archive](https://archive.ics.uci.edu/dataset/275/bike+sharing+dataset)
+against the pinned digest. On macOS or Linux with the
+[benchmark dependencies](../benchmarks/requirements.txt), use a fresh output:
+
+```sh
+cargo test --locked --test stacking
+cargo build --locked --release --example stacking_splits
+python3 -B benchmarks/stacking_splits.py target/release/examples/stacking_splits \
+    "$BIKE_ZIP" "$OUT/stacking-splits.jsonl"
+```
+
 ### Does the extra work pay off on music data?
 
 ```sh
