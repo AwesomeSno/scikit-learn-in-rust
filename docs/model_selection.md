@@ -33,8 +33,10 @@ sparse. [Try the weighted, mixed and wide examples](../tests/test_full_coverage.
 it. Use `n_jobs=2` for two concurrent branch fits or transforms; the
 default is serial. Each parallel branch gets a private copy of the
 inputs and targets, so an in-place transformer cannot change another
-branch's data. Fitting a union prepares independent branch estimators and
-publishes them only after every fit succeeds. Weights are applied in the
+branch's data. Parallel fits copy branch estimators, respecting clone hooks
+so frozen steps can remain shared, and publish results only after every fit
+succeeds. The serial default fits supplied transformers in place, as before.
+Weights are applied in the
 original branch order. Use `verbose=True` to report completed fits.
 [Check ordered parallel and sparse branches](../tests/test_feature_union.py).
 

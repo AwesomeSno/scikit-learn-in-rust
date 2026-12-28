@@ -65,9 +65,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   pilot remains experimental after a response regression (#667).
 - Python `FeatureUnion` supports bounded branch workers (`n_jobs`) and
   fit progress (`verbose`). It advertises sparse input only when all
-  active branches accept it, retains branch order, and publishes fitted
-  branches after all succeed. Its fitted and transform methods are typed
-  for downstream callers (#162, #166, #167).
+  active branches accept it and retains branch order. Parallel fits publish
+  copied branches after all succeed, respecting frozen steps; serial fits retain
+  the original transformer objects. Its fitted and transform methods are typed for
+  downstream callers (#162, #166, #167, #795).
 - Python `ColumnTransformer` accepts sparse input with compatible branches,
   including the remainder. `n_jobs`, `verbose` and `transformer_weights`
   control [branch execution and weighting](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/model_selection.md).

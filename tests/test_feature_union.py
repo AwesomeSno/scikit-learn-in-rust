@@ -8,7 +8,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy import sparse
 from sklearn import preprocessing
-from sklearn.base import clone, get_tags
+from sklearn.base import BaseEstimator, clone, get_tags
 from sklearn.exceptions import NotFittedError
 from sklearn.pipeline import FeatureUnion as Reference
 from sklearn.utils.validation import check_is_fitted
@@ -112,6 +112,118 @@ def test_shared_template_is_fitted_independently(method):
     assert left is not right and left is not template and right is not template
     assert not hasattr(template, "mean_")
     assert_allclose(model.transform(x), np.hstack([left.transform(x), right.transform(x)]))
+
+
+@pytest.mark.parametrize("jobs", [None, 1])
+@pytest.mark.parametrize("method", ["fit", "fit_transform"])
+def test_serial_fit_preserves_the_supplied_transformer_identity(jobs, method):
+    x = np.arange(20.).reshape(10, 2)
+    template, reference = rust.StandardScaler(), preprocessing.StandardScaler()
+    model = rust.FeatureUnion([("left", template), ("right", template)], n_jobs=jobs)
+    expected = Reference([("left", reference), ("right", reference)], n_jobs=jobs)
+    getattr(model, method)(x)
+    getattr(expected, method)(x)
+    assert model.transformer_list[0][1] is model.transformer_list[1][1] is template
+    assert expected.transformer_list[0][1] is expected.transformer_list[1][1] is reference
+    assert_array_equal(template.mean_, reference.mean_)
+    assert_allclose(model.transform(x), expected.transform(x))
+
+
+@pytest.mark.parametrize("method", ["fit", "fit_transform"])
+def test_parallel_setting_copies_even_a_single_active_transformer(method):
+    template = rust.StandardScaler()
+    model = rust.FeatureUnion([("only", template)], n_jobs=2)
+    getattr(model, method)(np.arange(20.).reshape(10, 2))
+    assert model.transformer_list[0][1] is not template
+    assert not hasattr(template, "mean_")
+
+
+@pytest.mark.parametrize("jobs", [None, 1])
+@pytest.mark.parametrize("method", ["fit", "fit_transform"])
+def test_failed_serial_refit_retains_in_place_side_effects_like_reference(jobs, method):
+    class Branch(BaseEstimator):
+        def __init__(self):
+            self.fail = False
+
+        def fit(self, X, y=None):
+            if self.fail:
+                raise ValueError("branch failed")
+            self.value_ = float(np.mean(X))
+            return self
+
+        def transform(self, X):
+            return np.full((len(X), 1), self.value_)
+
+    x = np.arange(12.).reshape(6, 2)
+    for union in (rust.FeatureUnion, Reference):
+        first, second = Branch(), Branch()
+        model = union([("first", first), ("second", second)], n_jobs=jobs).fit(x)
+        original = first.value_
+        second.fail = True
+        with pytest.raises(ValueError, match="branch failed"):
+            getattr(model, method)(x + 100.)
+        assert model.transformer_list[0][1] is first
+        assert model.transformer_list[1][1] is second
+        assert first.value_ == original + 100.
+        assert second.value_ == original
+        check_is_fitted(model)
+        assert_array_equal(model.transform(x), [[original + 100., original]] * len(x))
+
+
+@pytest.mark.parametrize("method", ["fit", "fit_transform"])
+def test_single_parallel_branch_cannot_mutate_caller_inputs(method):
+    class Mutate:
+        def fit(self, X, y=None):
+            X[:] = -1
+            y[:] = -2
+            return self
+
+        def transform(self, X):
+            X[:] = -3
+            return X
+
+    x = np.arange(12.).reshape(6, 2)
+    y = np.arange(6.)
+    original_x, original_y = x.copy(), y.copy()
+    model = rust.FeatureUnion([("only", Mutate())], n_jobs=2)
+    getattr(model, method)(x, y)
+    assert_array_equal(x, original_x)
+    assert_array_equal(y, original_y)
+    model.transform(x)
+    assert_array_equal(x, original_x)
+
+
+@pytest.mark.parametrize("jobs", [None, 1, 2])
+@pytest.mark.parametrize("method", ["fit", "fit_transform"])
+def test_frozen_branch_preserves_original_model_and_identity(jobs, method):
+    x = np.arange(12.).reshape(6, 2)
+    inner = rust.StandardScaler().fit(x)
+    frozen = rust.FrozenEstimator(inner)
+    model = rust.FeatureUnion([("frozen", frozen)], n_jobs=jobs)
+    getattr(model, method)(x + 100.)
+    assert model.transformer_list[0][1] is frozen
+    assert frozen.estimator is inner
+    assert_array_equal(inner.mean_, [5., 6.])
+    assert_allclose(model.transform(x), inner.transform(x))
+    check_is_fitted(model)
+
+
+@pytest.mark.parametrize("jobs", [None, 1, 2])
+@pytest.mark.parametrize("method", ["fit", "fit_transform"])
+def test_fit_arguments_reach_each_branch(jobs, method):
+    class Branch:
+        def fit(self, X, y=None, *, marker):
+            self.marker = marker
+            return self
+
+        def transform(self, X):
+            return np.full((len(X), 1), self.marker)
+
+    x = np.arange(12.).reshape(6, 2)
+    for union in (rust.FeatureUnion, Reference):
+        model = union([("first", Branch()), ("second", Branch())], n_jobs=jobs)
+        getattr(model, method)(x, marker=7)
+        assert_array_equal(model.transform(x), [[7, 7]] * len(x))
 
 
 def test_parallel_jobs_overlap_and_keep_branch_order():
