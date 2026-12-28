@@ -50,6 +50,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python linear regressors retain the subclass type through `fit`.
+  Type checkers also distinguish the mean from the `(mean, std)` pair
+  returned by Bayesian regression with `return_std=True` (#166).
 - `RidgeCV` and `RidgeClassifierCV` reuse centered training products across
   penalties on eligible dense folds. Weak penalties keep the SVD solver.
   See the [model selection study](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/model-search.md).
