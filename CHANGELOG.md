@@ -81,6 +81,11 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 - Python linear regressors retain the subclass type through `fit`.
   Type checkers also distinguish the mean from the `(mean, std)` pair
   returned by Bayesian regression with `return_std=True` (#166).
+- Least-squares, Ridge, pursuit, least-angle, kernel and multi-task
+  regressors advertise their target matrix support. Poisson and Gamma
+  declare their target domain. `TransformedTargetRegressor` follows the
+  configured regressor for multi-output support. Its fitted methods and
+  those of `KernelRidge` are typed for callers (#162, #166).
 - `RidgeCV` and `RidgeClassifierCV` reuse centered training products across
   penalties on eligible dense folds. Weak penalties keep the SVD solver.
   See the [model selection study](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/model-search.md).
