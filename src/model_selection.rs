@@ -13,6 +13,7 @@ mod classification;
 pub mod panel;
 mod randomized;
 mod stratified_groups;
+pub mod support;
 #[path = "model_selection/threshold.rs"]
 mod thresholds;
 pub(crate) use classification::cross_fit;
