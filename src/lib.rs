@@ -21,6 +21,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(target_os = "macos")]
 mod accelerate;
+mod binary_units;
 pub mod calibration;
 pub mod cluster;
 pub mod compose;

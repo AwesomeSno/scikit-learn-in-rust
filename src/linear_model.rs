@@ -23,7 +23,7 @@ mod checkpoint;
 mod glm;
 pub use glm::{GammaRegressor, GlmFit, GlmOptions, Link, PoissonRegressor, TweedieRegressor};
 mod grouped_ridge;
-pub use grouped_ridge::GroupedRidge;
+pub use grouped_ridge::{ConditionalGroupedRidge, GroupOffset, GroupedRidge};
 mod logistic;
 pub use logistic::{
     LogisticModel, LogisticRegression, LogisticRegressionCV, LogisticScore, LogisticSelection,

@@ -1,4 +1,4 @@
-//! Exact signed sums of finite input values, including subnormals.
+//! Exact signed sums of finite inputs for grouped fits and paired metrics.
 use libm::{frexp, scalbn};
 use num_bigint::{BigInt, Sign};
 
