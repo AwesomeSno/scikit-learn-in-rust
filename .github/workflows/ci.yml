@@ -136,11 +136,16 @@ jobs:
             benchmarks/imputation_types.py benchmarks/linear_classifier_types.py \
             benchmarks/neighbor_types.py benchmarks/pipeline_types.py \
             benchmarks/projection_types.py benchmarks/search_types.py
+          for version in 3.10 3.12; do
+            uv run --no-project python -I -m mypy --strict --follow-imports=silent \
+              --python-version "$version" benchmarks/ridge_types.py
+          done
       - run: uv run --no-project maturin develop --locked --release --features full
       - name: Require full bindings before running parity tests
         run: |
           uv run --no-project python -c 'from sklearn_rust._native import FerroSvc'
           uv run --no-project pytest -q tests
+          uv run --no-project python -I -m mypy --strict --follow-imports=silent benchmarks/ridge_types.py
 
   benchmarks:
     needs: plan
