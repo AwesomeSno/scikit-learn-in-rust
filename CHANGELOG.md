@@ -40,6 +40,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Fixed
 
+- Python type checkers retain the `Ridge` subclass through `fit` and `partial_fit`
+  and infer NumPy `float64` predictions for single and multiple targets
+  ([#166](https://github.com/dmoliveira/scikit-learn-in-rust/issues/166)).
 - `RegressionStats` keeps tiny squared errors and variances through weighted
   updates, merges and checkpoints. RMSE and R² can remain meaningful even
   when MSE rounds to zero (#756).
