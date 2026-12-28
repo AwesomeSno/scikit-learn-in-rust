@@ -231,5 +231,5 @@ def test_upstream_sparse_tags_in_a_clean_process():
 if __name__ == "__main__":
     from sklearn.utils.estimator_checks import check_estimator_sparse_tag
 
-    for name in CLASSIFIERS + OUTPUTS + SELECTORS:
+    for name in CLASSIFIERS + OUTPUTS + SELECTORS + ["CalibratedClassifierCV"]:
         check_estimator_sparse_tag(name, _wrapper(name))

@@ -54,6 +54,11 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `CalibratedClassifierCV` accepts sparse features with a compatible
+  base classifier and supports `n_jobs` and `ensemble`. The default pools
+  held-out responses for frozen classifiers and averages fold models for
+  other classifiers. See the [calibration guide](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/model_selection.md#which-rows-teach-the-probability-curve)
+  (#162, #166, #167).
 - Python `OneVsRestClassifier`, `OneVsOneClassifier`, `OutputCodeClassifier`,
   `MultiOutputClassifier` and `MultiOutputRegressor` accept `n_jobs` for
   independent fits. Multi-output label and value predictions use the same
