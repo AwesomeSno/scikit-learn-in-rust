@@ -3,7 +3,7 @@
 //! Input is a finite dense or CSR matrix of samples by visible features. Values
 //! are conventionally binary or probabilities in [0, 1]; they are not clipped
 //! or range-checked, matching scikit-learn. The backend remains available via
-//! [`super::backend`] with the `full` feature.
+//! `neural_network::backend` with the `full` feature.
 //!
 //! Defaults: 256 hidden units, learning rate 0.1, batch size 10, 10 epochs,
 //! seed 0. `fit` starts afresh and uses ordered minibatches; `partial_fit`
