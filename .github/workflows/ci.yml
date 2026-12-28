@@ -140,10 +140,18 @@ jobs:
           uv run --no-project python -B benchmarks/check_covariance_log.py --exe target/debug/examples/covariance_log_probe
           uv run --no-project python -B .covariance-log-profile-source/benchmarks/verify_covariance_log_profile.py \
             docs/research/covariance-log-profile-v1.json docs/research/covariance-log-profile-v1-manifest.json
+      - name: Check out paired stratified-rate profile source snapshot
+        uses: actions/checkout@v7
+        with:
+          ref: 1e90cadaa0e7273f962df0a995d5883f481629a9
+          path: .paired-stratified-rate-profile-source
+          persist-credentials: false
       - name: Check paired stratified rates against exact fractions
         run: |
           cargo build --locked --example paired_stratified_rate_probe
           uv run --no-project python -B benchmarks/check_paired_stratified_rates.py --exe target/debug/examples/paired_stratified_rate_probe
+          uv run --no-project python -B .paired-stratified-rate-profile-source/benchmarks/verify_paired_stratified_rate_profile.py \
+            docs/research/paired-stratified-rates-profile-v1.json docs/research/paired-stratified-rates-profile-v1-manifest.json
       - name: Check operation fixtures, snapshots and rejection stages
         run: uv run --no-project python benchmarks/test_operations.py
       - name: Check all three forecast pilots, answer logs and frozen thresholds offline

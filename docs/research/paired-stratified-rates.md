@@ -88,6 +88,39 @@ This bootstrap describes sensitivity to resampling the specified groups
 within fixed strata, conditional on the supplied outcomes. It does **not**
 represent model-selection, fitting or data-collection uncertainty.
 
+## Resource sanity check
+
+On one Apple M5 Pro, a default-feature, one-thread release build processed
+10,000 invented groups in 10 strata and sampled 2,000 draws. These are six
+calls in one warmed process using the same seed, not independent fresh
+processes or a comparison with another implementation. The one-minute load
+average was about 55.60 before and after the run; contention especially limits
+interpretation of elapsed time.
+
+| Phase | Process CPU, median (range) | Elapsed, median (range) | Maximum tracked peak above baseline | Retained above baseline |
+|---|---:|---:|---:|---:|
+| Preprocessing | 0.275 ms (0.258–0.410) | 0.283 ms (0.258–1.323) | 562,584 B | 562,304 B |
+| Sampling 2,000 draws | 261.78 ms (248.10–307.13) | 515.19 ms (468.58–771.43) | 96,384 B | 16,384 B |
+
+The allocation tracker adds overhead and measures allocations through Rust's
+global allocator, not RSS or memory allocated outside it. Input group counts
+and the warm model are outside the baseline. The newly fitted model or
+returned draw report is included for the corresponding phase. No expanded
+trial rows or full draw table are allocated. These measurements are a
+contended single-host sanity check, not a speedup claim.
+
+The invented input recipe produced observed difference approximately
+`0.0005275` and, for the repeated seed, 1,246 wins, 754 losses, no ties and
+no undefined draws.
+These descriptive counts are not real-world performance evidence. The
+[recording](paired-stratified-rates-profile-v1.json) and
+[source-pinned manifest](paired-stratified-rates-profile-v1-manifest.json)
+retain individual samples, environment and hashes. The input group counts are
+generated in memory from the recorded source recipe, not saved as a dataset.
+The recording and manifest SHA-256 digests are
+`8a009495f7d14f4e72be53f923b0349c886b395cd7bc5edd231701fc100b077f`
+and `e27789f3bd748cc50c489b78b64f56ce4de578690c61f84f8f8fc0ddc407c366`.
+
 ## Reproduce the correctness checks
 
 ```sh
@@ -96,4 +129,26 @@ cargo test --locked --features full,serde --test paired_stratified_rate_bootstra
 cargo build --locked --example paired_stratified_rate_probe
 python benchmarks/check_paired_stratified_rates.py --exe target/debug/examples/paired_stratified_rate_probe
 python -m pytest -q tests/test_paired_stratified_rate_profile.py tests/test_paired_ap_manifest.py
+```
+
+The profile was recorded from clean source commit
+`1e90cadaa0e7273f962df0a995d5883f481629a9`. To verify the historical source
+hashes after later code changes, choose a fresh `PROFILE_SOURCE_DIR` and run
+from the repository root:
+
+```sh
+git worktree add --detach "$PROFILE_SOURCE_DIR" 1e90cadaa0e7273f962df0a995d5883f481629a9
+python "$PROFILE_SOURCE_DIR/benchmarks/verify_paired_stratified_rate_profile.py" \
+  docs/research/paired-stratified-rates-profile-v1.json \
+  docs/research/paired-stratified-rates-profile-v1-manifest.json
+```
+
+To make a new recording, use a clean source snapshot, fresh paths on an
+approved evidence directory and all four thread limits:
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAYON_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  python "$PROFILE_SOURCE_DIR/benchmarks/record_paired_stratified_rate_profile.py" \
+  --recording "$EVIDENCE_DIR/paired-rate-profile.json" \
+  --manifest "$EVIDENCE_DIR/paired-rate-manifest.json"
 ```

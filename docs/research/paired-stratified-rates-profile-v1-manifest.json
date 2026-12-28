@@ -1,0 +1,60 @@
+{
+  "environment": {
+    "build": "release/default",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+    "cpu_model": "Apple M5 Pro",
+    "load_average_after": [
+      55.60205078125,
+      61.15625,
+      56.96923828125
+    ],
+    "load_average_before": [
+      55.60205078125,
+      61.15625,
+      56.96923828125
+    ],
+    "recorded_utc": "2026-12-28T22:25:30Z",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "sampling": "six in-process calls after warm-up",
+    "target": "aarch64-apple-darwin",
+    "thread_limits": {
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "RAYON_NUM_THREADS": "1",
+      "VECLIB_MAXIMUM_THREADS": "1"
+    }
+  },
+  "recording_sha256": "8a009495f7d14f4e72be53f923b0349c886b395cd7bc5edd231701fc100b077f",
+  "schema": 1,
+  "source_revision": "1e90cadaa0e7273f962df0a995d5883f481629a9",
+  "source_sha256": {
+    ".cargo/config.toml": "fb26d99a1dd93a26788582a436bb33b5c8f51fe42ed0e03010fac52f1fd5b391",
+    "Cargo.lock": "2ae17be0083ffa1221d55ac70b17776848d84d51a4ff2f02d08027645cdb7c1e",
+    "Cargo.toml": "8bd270dd81548576065ad5891748bf48efebbfbf53223f3e57ff96f3b196e04e",
+    "benchmarks/check_paired_stratified_rates.py": "ce90e21304f84a4c0bd403f032d8e6cc428aea1b02ae8645e6119c3e5833e09e",
+    "benchmarks/record_paired_stratified_rate_profile.py": "4b6b55e06f0de75abc27bc40e9f5e7a7219a3ba00f0a14c6ca8758998860bd4d",
+    "benchmarks/verify_paired_stratified_rate_profile.py": "2aa67d15426d426cbad9ecf8450d04ed89ee4475bb0a750bd25f49074c892b2f",
+    "examples/paired_stratified_rate_probe.rs": "c63e13b2b432ea4997e6f98bd00d8cec34703c1d046ac1248adcd8a4bfd169ad",
+    "examples/paired_stratified_rate_profile.rs": "56aaf98f479d33f980cf82776325669e4ea0956db9dbb7da71a0b07c106788d4",
+    "src/lib.rs": "e04d12134b0aae916d8b270569ce46edb40f3ee9e6fd07c6b480cb373a1d83fb",
+    "src/metrics.rs": "8044a314624b2b1320c6b3e8c4159f14da2a928ac9a475ff3d7d9408dd9b6733",
+    "src/metrics/paired_rate_bootstrap.rs": "4e32c8111ca8caf7661806f2f4c4fb9c589cdfd78e3713dfd73669d583993a34",
+    "src/mt19937.rs": "51950ff4c63811806da942261deec002a767219db7bdfda8c2305973f9e6c889",
+    "tests/paired_stratified_rate_bootstrap.rs": "ed1445e1564246d54c29e1010a1c439ac850df22aad980fbcaa38017df4d7163",
+    "tests/test_paired_stratified_rate_profile.py": "fbd3374592df29f6386e13666593b3fdca75496469223820e77bea662f35e5a1"
+  },
+  "summary": {
+    "preprocessing": {
+      "cpu_median_ns": 274500.0,
+      "peak_max_bytes": 562584,
+      "retained_max_bytes": 562304,
+      "wall_median_ns": 283417.0
+    },
+    "sampling": {
+      "cpu_median_ns": 261776500.0,
+      "peak_max_bytes": 96384,
+      "retained_max_bytes": 16384,
+      "wall_median_ns": 515194958.5
+    }
+  }
+}
