@@ -160,6 +160,23 @@ uncertainty from training or choosing a checkpoint.
 
 ## Two rankings on the same groups
 
+For average precision, `metrics::PairedAveragePrecisionBootstrap` caches both
+descending score orders and resamples whole groups with the same
+multiplicities. Ties enter together, including signed zeros. It reports
+first minus second, exact rational win/tie/loss signs and undefined draws
+without positives; the scalar AP function retains its separate zero
+convention. The [worked example](../../examples/paired_average_precision.rs)
+replays 256 ordered draws. A [matched synthetic study](paired-ap-matched.md)
+reports both repeated-draw savings and the higher one-time setup cost.
+
+`groups()` gives the sorted key order for explicit multiplicities; every vector
+must sum to the number of groups. `sample(draws, seed)` instead draws that
+many group indices per attempt using seeded MT19937. `quantile(p)` interpolates
+the sorted valid `f64` differences; `is_degenerate()` also compares at `f64`
+precision. Both return `None` when no draw is valid. An exceptionally small
+nonzero exact difference may round to zero in those values while still
+counting as a win or loss. Neither method refits a model.
+
 `metrics::PairedAucBootstrap::new` accepts binary labels, two finite score
 vectors and group IDs. The larger label is positive. Ties earn half credit.
 The difference is **first minus second** over all pooled positive-negative

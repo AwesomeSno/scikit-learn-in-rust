@@ -9,6 +9,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust `PairedAveragePrecisionBootstrap` compares fixed binary rankings over
+  whole-group draws, retaining exact win/tie/loss signs and undefined draws.
+  See the [matched study](docs/research/paired-ap-matched.md) (#802).
 - Rust survival concordance reports comparable, concordant, discordant and
   tied pairs within strata, including supported-only and complete-coverage
   summaries. See the [worked example](docs/research/grouped-statistics.md#do-risks-rank-events-within-each-fleet) (#803).
