@@ -171,6 +171,12 @@ varied, especially for elapsed time. The 32-group single-draw case took
 longer with the table, and 512 groups exceeded the preparation limit.
 These timings compare two Rust execution paths on invented inputs.
 
+Repeating with the same release executable gave 11.639× CPU
+(10.822–12.193×) and 11.928× elapsed (8.309–21.282×) for 16 groups.
+All six CPU pairs and four of six elapsed pairs reached 10× in that
+repeat. At 128 groups the paired medians were 3.771× CPU and 4.446×
+elapsed. The single draw again favored the scan.
+
 Reproduce on Linux or macOS. The test prints one JSON record per call
 with preparation, draws and total in `[process_cpu_ns, elapsed_ns]` order.
 Take the median of three calls within each round, then the median across
