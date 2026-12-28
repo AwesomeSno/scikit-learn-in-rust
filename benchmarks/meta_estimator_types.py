@@ -6,8 +6,8 @@ from numpy.typing import NDArray
 from typing_extensions import assert_type
 
 from sklearn_rust import (
-    CalibratedClassifierCV, ClassifierChain, ColumnTransformer, FeatureUnion, KernelRidge, LogisticRegression,
-    MultiOutputClassifier, MultiOutputRegressor,
+    CalibratedClassifierCV, ClassifierChain, ColumnTransformer, FeatureUnion, GridSearchCV, KernelRidge,
+    LogisticRegression, MultiOutputClassifier, MultiOutputRegressor, RandomizedSearchCV,
     OneVsOneClassifier, OneVsRestClassifier, OutputCodeClassifier, RegressorChain, Ridge,
     TransformedTargetRegressor,
 )
@@ -42,6 +42,14 @@ class Dual(KernelRidge):
 
 
 class Target(TransformedTargetRegressor):
+    pass
+
+
+class Grid(GridSearchCV[Ridge]):
+    pass
+
+
+class Draws(RandomizedSearchCV[Ridge]):
     pass
 
 
@@ -88,6 +96,11 @@ def check() -> None:
     target = assert_type(Target(Dual(), check_inverse=False).fit(x, y), Target)
     assert_type(target.predict(q), NDArray[Any])
     assert_type(target.score(x, y), float)
+    grid = assert_type(Grid(Ridge(), {"alpha": [.5, 1.]}, cv=2, n_jobs=2).fit(x, y), Grid)
+    assert_type(grid.predict(q), NDArray[np.float64])
+    draws = assert_type(Draws(Ridge(), {"alpha": [.5, 1.]}, n_iter=1, cv=2,
+                              random_state=7, n_jobs=np.int64(2)).fit(x, y), Draws)
+    assert_type(draws.predict(q), NDArray[np.float64])
 
     cal = assert_type(Calibrated(inner, cv=3, n_jobs=2, ensemble=False).fit(x, y), Calibrated)
     assert_type(cal.predict(q), NDArray[Any])
@@ -146,6 +159,8 @@ def check() -> None:
         columns.transform()  # type: ignore[call-arg]
         Union([], n_jobs="two")  # type: ignore[arg-type]
         Target(check_inverse="yes")  # type: ignore[arg-type]
+        Grid(Ridge(), {}, n_jobs="two")  # type: ignore[arg-type]
+        Draws(Ridge(), {}, n_jobs=1.5)  # type: ignore[arg-type]
         union.transform()  # type: ignore[call-arg]
 
 

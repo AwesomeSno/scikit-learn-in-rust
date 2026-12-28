@@ -39,7 +39,7 @@ def check_search() -> None:
     weights = [1., 2., 2., 1.]
     query = csc_array([[-1.], [0.], [1.]])
     space = {"C": [.1, 1.]}
-    grid = BoundaryGrid(Separator(), space, scoring="accuracy", cv=GroupKFold(2), return_train_score=True)
+    grid = BoundaryGrid(Separator(), space, scoring="accuracy", cv=GroupKFold(2), return_train_score=True, n_jobs=2)
     fitted = grid.set_params(estimator__fit_intercept=False).fit(
         train, labels, sample_weight=weights, groups=[0, 1, 0, 1])
     assert_type(fitted, BoundaryGrid)
@@ -73,7 +73,7 @@ def check_search() -> None:
     assert_type(pairs.best_estimator_.decision_function(query), NDArray[np.float64])
     assert_type(pairs.best_estimator_.predict(query), NDArray[Any])
 
-    draws = PenaltyDraws(LinearSVR(), space, cv=2, n_iter=1, random_state=np.random.RandomState(3))
+    draws = PenaltyDraws(LinearSVR(), space, cv=2, n_iter=1, random_state=np.random.RandomState(3), n_jobs=np.int64(2))
     reg = draws.set_params(n_iter=2).fit(train, [-2., -1., 1., 2.], sample_weight=weights)
     assert_type(reg, PenaltyDraws)
     assert_type(reg.best_estimator_, LinearSVR)

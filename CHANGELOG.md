@@ -63,6 +63,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `GridSearchCV` and `RandomizedSearchCV` accept `n_jobs` for bounded,
+  ordered candidate/fold workers. Parallel folds copy inputs and fit arguments;
+  refitting remains serial (#167).
 - Python `TransformedTargetRegressor` accepts `check_inverse` and warns when
   a sampled target round trip fails. Disabling the outer check leaves a
   supplied transformer's own policy unchanged (#167).

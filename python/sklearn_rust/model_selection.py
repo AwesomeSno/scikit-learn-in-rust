@@ -1,9 +1,11 @@
 """Model selection, hyperparameter search, and decision threshold tuning."""
+import copy
 import itertools
 import math
 import numbers
 import warnings
 from bisect import bisect_right
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from time import perf_counter
@@ -15,6 +17,7 @@ from numpy.typing import ArrayLike, NDArray
 from . import _native, metrics
 from ._base import (_array, _Classifier, _csr_rows, _Estimator, _estimator_type_of, _fresh_estimator,
                     _integer, _label_array, _not_fitted, _pairwise_input_of, _seed, _tags_of)
+from ._members import _workers
 from ._row_types import _Rows
 from ._search_params import _row_count, _SearchParams, _take_rows
 
@@ -321,21 +324,99 @@ def _score_value(scorer, est, x, y, params):
     return float(result)
 
 
-def _fit_score(est, x, y, train, test, routed, scorer, return_train):
+def _private_search_copy(value: Any) -> Any:
+    """Deep-copy fold data, including mutable objects in pandas object cells."""
+    memo: dict[int, Any] = {}
+    result = copy.deepcopy(value, memo)
+    seen: set[int] = set()
+
+    def repair(item: Any) -> None:
+        # Structured array iteration produces transient np.void scalars; walk
+        # their object fields before tracking identities, which can be reused.
+        if isinstance(item, np.void) and item.dtype.hasobject:
+            for name in item.dtype.names or ():
+                repair(item[name])
+            return
+        if item is None or isinstance(item, (str, bytes, int, float, bool, np.generic)):
+            return
+        key = id(item)
+        if key in seen:
+            return
+        seen.add(key)
+        # pandas deliberately leaves nested Python objects shared in a deep
+        # frame/series copy. Copy object cells without importing pandas.
+        if (hasattr(item, "iat")
+                and any(cls.__module__.startswith("pandas.") for cls in type(item).__mro__)):
+            cloned = memo.get(key)
+            if cloned is None:
+                return
+            if item.ndim == 1 and item.dtype == np.dtype("O"):
+                for i in range(len(item)):
+                    cell = item.iat[i]
+                    cloned.iat[i] = copy.deepcopy(cell, memo)
+                    repair(cell)
+            elif item.ndim == 2:
+                for j, dtype in enumerate(item.dtypes):
+                    if dtype == np.dtype("O"):
+                        for i in range(len(item)):
+                            cell = item.iat[i, j]
+                            cloned.iat[i, j] = copy.deepcopy(cell, memo)
+                            repair(cell)
+            return
+        if isinstance(item, dict):
+            for key, val in item.items():
+                repair(key)
+                repair(val)
+        elif isinstance(item, (list, tuple)):
+            for val in item:
+                repair(val)
+        elif isinstance(item, np.ndarray) and item.dtype.hasobject:
+            for val in item.flat:
+                repair(val)
+
+    repair(value)
+    return result
+
+
+def _fit_score(est, x, y, train, test, routed, scorer, return_train, *, isolate=False):
     start = perf_counter()
     fit_idx, score_idx = _fold_indices(est, x, train, test)
-    x_train, y_train = _take_rows(x, fit_idx), _take_rows(y, train)
-    _with_target(est.fit, x_train, y_train, routed.fit(train))
+    x_train, y_train, fit_params = _take_rows(x, fit_idx), _take_rows(y, train), routed.fit(train)
+    if isolate:
+        x_train, y_train, fit_params = _private_search_copy((x_train, y_train, fit_params))
+    _with_target(est.fit, x_train, y_train, fit_params)
     if not return_train:
         del x_train, y_train  # By default the two feature copies need not coexist.
-    x_test, y_test = _take_rows(x, score_idx), _take_rows(y, test)
-    score_params = routed.score(test)
+    x_test, y_test, score_params = _take_rows(x, score_idx), _take_rows(y, test), routed.score(test)
+    if isolate:
+        x_test, y_test, score_params = _private_search_copy((x_test, y_test, score_params))
     fitted = perf_counter()
     score = _score_value(scorer, est, x_test, y_test, score_params)
     elapsed = perf_counter() - fitted
     # Match the reference: score_time covers only the held-out score.
-    training = _score_value(scorer, est, x_train, y_train, routed.score(train)) if return_train else None
+    train_params = routed.score(train) if return_train else None
+    if isolate and train_params is not None:
+        train_params = _private_search_copy(train_params)
+    training = _score_value(scorer, est, x_train, y_train, train_params) if return_train else None
     return score, training, fitted - start, elapsed
+
+
+def _search_ordered(func, tasks, workers):
+    """Keep a bounded window of jobs and yield results in declaration order."""
+    if workers <= 1:
+        yield from map(func, tasks)
+        return
+    from concurrent.futures import ThreadPoolExecutor
+
+    tasks = iter(tasks)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque(pool.submit(func, task) for task in itertools.islice(tasks, workers))
+        while pending:
+            result = pending.popleft().result()
+            task = next(tasks, None)
+            if task is not None:
+                pending.append(pool.submit(func, task))
+            yield result
 
 
 _Model = TypeVar("_Model")
@@ -382,6 +463,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
     estimator: _Model
     scoring: _Scoring = None  # Also the default for earlier pickles.
     return_train_score: bool = False
+    n_jobs: int | np.integer[Any] | None = None  # Also the default for earlier pickles.
     scorer_: Callable[..., float]
     multimetric_: bool
     refit: bool
@@ -403,21 +485,30 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         # objects in the results, but fit fresh steps in every fold and refit.
         return _fresh_estimator(self.estimator).set_params(**_fresh_estimator(params))
 
-    def _evaluate(self, x, y, candidates, splits, routed, scorer):
+    def _evaluate(self, x, y, candidates, splits, routed, scorer, workers):
         scores = np.empty((len(candidates), len(splits)))
         train_scores = np.empty_like(scores) if self.return_train_score else None
-        # Only scores need a column per fold. Reuse timing storage per row.
+        # Ordered results allow timing storage to be reused one candidate at a time.
         times = np.empty((2, len(splits)))
         means = np.empty((2, len(candidates)))
         stds = np.empty_like(means)
-        for i, params in enumerate(candidates):
-            for j, (train, test) in enumerate(splits):
-                scores[i, j], training, times[0, j], times[1, j] = _fit_score(
-                    self._candidate(params), x, y, train, test, routed, scorer, self.return_train_score)
-                if train_scores is not None:
-                    train_scores[i, j] = training
-            means[:, i] = times.mean(axis=1)
-            stds[:, i] = times.std(axis=1)
+
+        def evaluate(task):
+            i, j, params, train, test = task
+            result = _fit_score(self._candidate(params), x, y, train, test, routed, scorer,
+                                self.return_train_score, isolate=workers > 1)
+            return i, j, result
+
+        tasks = ((i, j, params, train, test) for i, params in enumerate(candidates)
+                 for j, (train, test) in enumerate(splits))
+        limit = min(workers, len(candidates) * len(splits))
+        for i, j, (score, training, fit_time, score_time) in _search_ordered(evaluate, tasks, limit):
+            scores[i, j], times[0, j], times[1, j] = score, fit_time, score_time
+            if train_scores is not None:
+                train_scores[i, j] = training
+            if j + 1 == len(splits):
+                means[:, i] = times.mean(axis=1)
+                stds[:, i] = times.std(axis=1)
         results = dict(_parameter_columns(candidates))
         results["params"] = candidates
         for i, key in enumerate(("fit_time", "score_time")):
@@ -441,6 +532,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
     def _run_search(self, X, y, candidates, groups, fit_params):
         if not isinstance(self.return_train_score, (bool, np.bool_)):
             raise ValueError("return_train_score must be a boolean")
+        workers = _workers(self.n_jobs)
         classifier = self._estimator_type == "classifier"
         y = None if y is None else _indexable(y)
         x = _search_input(X, y)
@@ -451,7 +543,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         if not params:
             raise ValueError("Expected at least one candidate")
         x, splits = _search_splits(self.cv, x, y, classifier=classifier, groups=groups)
-        results, count = self._evaluate(x, y, params, splits, routed, scorer)
+        results, count = self._evaluate(x, y, params, splits, routed, scorer, workers)
         del splits  # Release explicit fold snapshots before refitting.
         # Select from the reported ranks, including the all-undefined tie.
         best = int(results["rank_test_score"].argmin())
@@ -556,14 +648,21 @@ def _grid_candidates(space):
 
 
 class GridSearchCV(_BaseSearchCV[_Model]):
-    """Exhaustive search. Maximize one score, defaulting to estimator.score."""
-    _params = ("estimator", "param_grid", "scoring", "cv", "refit", "return_train_score")
+    """Exhaustive search, maximizing one score.
+
+    The default runs folds serially; ``n_jobs`` bounds concurrent thread jobs.
+    Parallel folds copy their inputs and fit arguments before calling a fresh
+    estimator. Custom copy hooks and global state may still share objects.
+    """
+    _params = ("estimator", "param_grid", "scoring", "cv", "refit", "return_train_score", "n_jobs")
 
     def __init__(self, estimator: _Model, param_grid: _Space, *, scoring: _Scoring = None,
-                 cv: Any = None, refit: bool = True, return_train_score: bool = False):
+                 cv: Any = None, refit: bool = True, return_train_score: bool = False,
+                 n_jobs: int | np.integer[Any] | None = None):
         self.estimator = estimator
         self.param_grid = param_grid
         self.scoring = scoring
+        self.n_jobs = n_jobs
         self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit
@@ -639,19 +738,24 @@ def _parameter_samples(space, n_iter, random_state):
 
 
 class RandomizedSearchCV(_BaseSearchCV[_Model]):
-    """Sample finite grid positions once each, or draw with replacement if any value has ``rvs``."""
+    """Sample finite grid positions once each, or draw with replacement for ``rvs`` values.
+
+    ``n_jobs`` bounds concurrent thread jobs. Parallel folds copy their inputs
+    and fit arguments; custom copy hooks and global state may still share objects.
+    """
     _params = ("estimator", "param_distributions", "n_iter", "scoring", "cv", "refit",
-               "random_state", "return_train_score")
+               "random_state", "return_train_score", "n_jobs")
 
     def __init__(self, estimator: _Model, param_distributions: _Space, *,
                  n_iter: int | np.integer[Any] = 10, scoring: _Scoring = None,
                  cv: Any = None, refit: bool = True,
                  random_state: int | np.integer[Any] | np.random.RandomState | None = None,
-                 return_train_score: bool = False):
+                 return_train_score: bool = False, n_jobs: int | np.integer[Any] | None = None):
         self.estimator = estimator
         self.param_distributions = param_distributions
         self.n_iter = n_iter
         self.scoring = scoring
+        self.n_jobs = n_jobs
         self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit
