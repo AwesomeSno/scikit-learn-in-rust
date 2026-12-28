@@ -60,6 +60,11 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `FeatureUnion` supports bounded branch workers (`n_jobs`) and
+  fit progress (`verbose`). It advertises sparse input only when all
+  active branches accept it, retains branch order, and publishes fitted
+  branches after all succeed. Its fitted and transform methods are typed
+  for downstream callers (#162, #166, #167).
 - Python `ColumnTransformer` accepts sparse input with compatible branches,
   including the remainder. `n_jobs`, `verbose` and `transformer_weights`
   control [branch execution and weighting](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/model_selection.md).

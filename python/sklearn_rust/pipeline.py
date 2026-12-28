@@ -1,16 +1,20 @@
 """Pipeline and FeatureUnion estimators."""
 import copy
+from time import perf_counter
 from typing import Any, TypeVar
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from ._base import (_Estimator, _estimator_type_of, _feature_block, _fit_transform,
+from ._base import (_Estimator, _estimator_type_of, _feature_block, _fit_transform, _fresh_estimator,
                     _input_names, _not_fitted, _pairwise_input_of, _stack_blocks, _stack_names,
-                    _tags_of, _Transformer, _transform_names, _wrapped_is_fitted)
+                    _tags_of, _transform_names, _wrapped_is_fitted)
+from ._members import _ordered_map, _workers
+from ._row_types import _DenseOrCSR
 
 
 _PipelineT = TypeVar("_PipelineT", bound="Pipeline")
+_FeatureUnionT = TypeVar("_FeatureUnionT", bound="FeatureUnion")
 
 
 def _final_method(method):
@@ -203,29 +207,95 @@ class Pipeline(_Estimator):
         return self.steps[-1][1].score(self._transform_prefix(X), y, **params)
 
 
-class FeatureUnion(_Transformer):
-    """Concatenate weighted branches, using CSR when any branch is sparse."""
-    _params = ("transformer_list", "transformer_weights", "verbose_feature_names_out")
-    verbose_feature_names_out = True
+class FeatureUnion(_Estimator):
+    """Concatenate weighted branches, using CSR when any branch is sparse.
 
-    def __init__(self, transformer_list, *, transformer_weights=None, verbose_feature_names_out=True):
+    Branches are fitted independently. The default is serial; ``n_jobs``
+    bounds concurrent branch fits and transforms. Parallel branches receive
+    independent input copies, so a mutating transformer cannot change another
+    branch's input. The fitted branches replace their templates only after
+    every branch succeeds.
+    """
+    _params = ("transformer_list", "n_jobs", "transformer_weights", "verbose",
+               "verbose_feature_names_out")
+    verbose_feature_names_out = True
+    n_jobs: int | np.integer[Any] | None = None
+    verbose = False
+
+    def __init__(self, transformer_list: list[tuple[str, Any]], *,
+                 n_jobs: int | np.integer[Any] | None = None,
+                 transformer_weights: dict[str, float] | None = None,
+                 verbose: bool = False, verbose_feature_names_out: bool = True) -> None:
         self.transformer_list = transformer_list
+        self.n_jobs = n_jobs
         self.transformer_weights = transformer_weights
+        self.verbose = verbose
         self.verbose_feature_names_out = verbose_feature_names_out
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        try:
+            tags.input_tags.sparse = all(
+                trans == "passthrough" or _tags_of(trans).input_tags.sparse
+                for _, trans in self._active_branches()
+            )
+        except (AttributeError, TypeError, ValueError):
+            tags.input_tags.sparse = False
+        return tags
+
+    def __sklearn_is_fitted__(self) -> bool:
+        return all(trans == "passthrough" or _wrapped_is_fitted(trans)
+                   for _, trans in self._active_branches())
 
     def _active_branches(self):
         return ((name, trans) for name, trans in self.transformer_list if trans not in (None, "drop"))
 
-    def _record_width(self, X):
+    def _plan(self):
+        workers = _workers(self.n_jobs)
+        if not isinstance(self.verbose, (bool, np.bool_)):
+            raise ValueError("verbose must be a Boolean")
+        if not isinstance(self.verbose_feature_names_out, (bool, np.bool_)):
+            raise ValueError("verbose_feature_names_out must be a Boolean")
+        if self.transformer_weights is not None and not isinstance(self.transformer_weights, dict):
+            raise ValueError("transformer_weights must be a dictionary or None")
+        branches = list(self.transformer_list)
+        names = set()
+        for item in branches:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise ValueError("Expected a (name, transformer) pair")
+            name, trans = item
+            if not isinstance(name, str) or not name or "__" in name or name in names or name in self._params:
+                raise ValueError(f"Duplicate or invalid transformer name: {name!r}")
+            names.add(name)
+            if trans in (None, "drop", "passthrough"):
+                continue
+            if not hasattr(trans, "transform") or not (hasattr(trans, "fit") or hasattr(trans, "fit_transform")):
+                raise TypeError(f"Transformer {name!r} must implement fit and transform")
+        if self.transformer_weights and self.transformer_weights.keys() - names:
+            raise ValueError("transformer_weights contains a name outside transformer_list")
+        active = [(i, name, trans) for i, (name, trans) in enumerate(branches)
+                  if trans not in (None, "drop")]
+        return branches, active, min(workers, len(active))
+
+    @staticmethod
+    def _width(X, branches):
         # A union of text or dictionary vectorizers may have no input width.
-        self.__dict__.pop("n_features_in_", None)
-        for _, trans in self._active_branches():
+        for _, trans in branches:
+            if trans in (None, "drop"):
+                continue
             if trans == "passthrough":
-                self.n_features_in_ = _feature_block(X).shape[1]
-                return
+                return _feature_block(X).shape[1]
             if hasattr(trans, "n_features_in_"):
-                self.n_features_in_ = trans.n_features_in_
-                return
+                return trans.n_features_in_
+        return None
+
+    def _publish(self, branches, X):
+        width = self._width(X, branches)
+        self.transformer_list = branches
+        if width is None:
+            self.__dict__.pop("n_features_in_", None)
+        else:
+            self.n_features_in_ = width
 
     def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
         """Concatenate branch names, prefixing each with its branch by default."""
@@ -245,25 +315,60 @@ class FeatureUnion(_Transformer):
             return arr * self.transformer_weights[name]
         return arr
 
-    def fit(self, X, y=None):
-        for _, trans in self._active_branches():
+    def fit(self: _FeatureUnionT, X: Any, y: Any = None, **fit_params: Any) -> _FeatureUnionT:
+        branches, active, workers = self._plan()
+
+        def train(item):
+            i, name, trans = item
+            start = perf_counter()
             if trans != "passthrough":
-                trans.fit(X, y)
-        self._record_width(X)
+                x, target = (copy.deepcopy(X), copy.deepcopy(y)) if workers > 1 else (X, y)
+                trans = _fresh_estimator(trans).fit(x, target, **fit_params)
+            if self.verbose:
+                print(f"[FeatureUnion] Processing {name}, total={perf_counter() - start:.3f}s")
+            return i, name, trans
+
+        for i, name, trans in _ordered_map(train, active, workers):
+            branches[i] = (name, trans)
+        self._publish(branches, X)
         return self
 
-    def _combine(self, X, apply):
-        blocks = []
-        for name, trans in self._active_branches():
-            out = X if trans == "passthrough" else apply(trans)
-            blocks.append(self._weighted(name, _feature_block(out)))
+    def _combine(self, X, active, workers, apply):
+        def transform(item):
+            _, name, trans = item
+            x = copy.deepcopy(X) if workers > 1 else X
+            out = x if trans == "passthrough" else apply(trans, x)
+            return self._weighted(name, _feature_block(out))
+
+        blocks = _ordered_map(transform, active, workers)
         rows = X.shape[0] if hasattr(X, "shape") else len(X)
         return _stack_blocks(blocks, rows)
 
-    def transform(self, X):
-        return self._combine(X, lambda trans: trans.transform(X))
+    def transform(self, X: Any) -> _DenseOrCSR:
+        _, active, workers = self._plan()
+        return self._combine(X, active, workers, lambda trans, x: trans.transform(x))
 
-    def fit_transform(self, X, y=None):
-        result = self._combine(X, lambda trans: _fit_transform(trans, X, y))
-        self._record_width(X)
+    def fit_transform(self, X: Any, y: Any = None, **fit_params: Any) -> _DenseOrCSR:
+        branches, active, workers = self._plan()
+
+        def train(item):
+            i, name, trans = item
+            start = perf_counter()
+            x, target = (copy.deepcopy(X), copy.deepcopy(y)) if workers > 1 else (X, y)
+            if trans == "passthrough":
+                out = x
+            else:
+                trans = _fresh_estimator(trans)
+                out = _fit_transform(trans, x, target, **fit_params)
+            block = self._weighted(name, _feature_block(out))
+            if self.verbose:
+                print(f"[FeatureUnion] Processing {name}, total={perf_counter() - start:.3f}s")
+            return i, name, trans, block
+
+        fitted = _ordered_map(train, active, workers)
+        for i, name, trans, _ in fitted:
+            branches[i] = (name, trans)
+        rows = X.shape[0] if hasattr(X, "shape") else len(X)
+        result = _stack_blocks([block for _, _, _, block in fitted], rows)
+        self._publish(branches, X)
         return result
