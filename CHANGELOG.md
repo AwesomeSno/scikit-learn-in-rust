@@ -31,6 +31,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   and RMSE together at fixed predictions. It reports paired draws, joint
   outcomes and [leave-one-item changes](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md#two-errors-on-the-same-items)
   (#776).
+- Rust `SignFlipReport` enumerates one shared sign per independent item
+  to compare several fixed candidates on the same loss. See the
+  [eight-item example](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md#one-sign-per-item)
+  for the assumptions and limits (#778).
 - Rust stacking estimators accept explicit train/test splits and can check
   that each group stays in one test fold. See the [nested validation example](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/bounded-folds.md#keeping-repeated-readings-together)
   (#774).
