@@ -32,6 +32,8 @@ mod polynomial;
 pub use polynomial::{PolynomialFeatures, PolynomialMap};
 mod function;
 pub use function::{FittedFunction, FunctionTransformer};
+mod group_kernel;
+pub use group_kernel::GroupKernelCenterer;
 
 #[cfg(feature = "full")]
 pub use ferrolearn_preprocess as backend;

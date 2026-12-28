@@ -102,6 +102,8 @@ The [round-trip tests](../tests/test_fitted_state.py) cover `pickle`,
 - `RBFSampler`, `SkewedChi2Sampler` and `PolynomialCountSketch` keep
   their sampled columns. `KernelCenterer` keeps the
   [training center](#where-is-zero-for-a-new-query).
+  Rust `GroupKernelCenterer` keeps group membership and a global reference for
+  [independent kernel queries](research/group-kernel-centering.md).
 - `EmpiricalCovariance`, `ShrunkCovariance`, `LedoitWolf` and `OAS`
   can [resume a stream](#what-can-a-covariance-matrix-hide). `MinCovDet`,
   `EllipticEnvelope`, `GraphicalLasso` and `GraphicalLassoCV` retain

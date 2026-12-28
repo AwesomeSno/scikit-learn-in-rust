@@ -9,6 +9,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust `GroupKernelCenterer` produces within-group training contrasts and
+  independently centered query kernels. See the
+  [method and limits](https://dmoliveira.github.io/scikit-learn-in-rust/research/group-kernel-centering.md)
+  (#812).
 - Rust `CovarianceLogTransform` fits an arithmetic covariance reference and
   returns symmetric log coordinates, with strict SPD validation and an
   explicit optional eigenvalue floor. See the
