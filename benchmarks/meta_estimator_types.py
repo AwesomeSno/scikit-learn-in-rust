@@ -6,9 +6,10 @@ from numpy.typing import NDArray
 from typing_extensions import assert_type
 
 from sklearn_rust import (
-    CalibratedClassifierCV, ClassifierChain, ColumnTransformer, LogisticRegression,
+    CalibratedClassifierCV, ClassifierChain, ColumnTransformer, KernelRidge, LogisticRegression,
     MultiOutputClassifier, MultiOutputRegressor,
     OneVsOneClassifier, OneVsRestClassifier, OutputCodeClassifier, RegressorChain, Ridge,
+    TransformedTargetRegressor,
 )
 
 
@@ -32,6 +33,14 @@ class Columns(ColumnTransformer):
     pass
 
 
+class Dual(KernelRidge):
+    pass
+
+
+class Target(TransformedTargetRegressor):
+    pass
+
+
 class Sparse(Protocol):
     @property
     def shape(self) -> tuple[int, ...]: ...
@@ -42,6 +51,8 @@ class Sparse(Protocol):
 def check_sparse(x: Sparse, y: NDArray[np.intp]) -> None:
     assert_type(Pairs(LogisticRegression()).fit(x, y).predict(x), NDArray[Any])
     assert_type(Forecasts(Ridge()).fit(x, y).predict(x), NDArray[Any])
+    assert_type(Dual().fit(x, y).predict(x), NDArray[np.float64])
+    assert_type(Target(Dual()).fit(x, y).predict(x), NDArray[Any])
     assert_type(Labels(LogisticRegression()).fit(x, y).predict(x), NDArray[np.float64])
     assert_type(Calibrated(cv=3).fit(x, y).predict_proba(x), NDArray[np.float64])
     block = Columns([], remainder="passthrough").fit_transform(x)
@@ -59,6 +70,14 @@ def check() -> None:
     binary = targets > 0
     q = x[:8]
     inner = LogisticRegression(max_iter=500)
+
+    dual = assert_type(Dual().fit(x, y), Dual)
+    assert_type(dual.dual_coef_, NDArray[np.float64])
+    assert_type(dual.predict(q), NDArray[np.float64])
+    assert_type(dual.score(x, y), float)
+    target = assert_type(Target(Dual()).fit(x, y), Target)
+    assert_type(target.predict(q), NDArray[Any])
+    assert_type(target.score(x, y), float)
 
     cal = assert_type(Calibrated(inner, cv=3, n_jobs=2, ensemble=False).fit(x, y), Calibrated)
     assert_type(cal.predict(q), NDArray[Any])

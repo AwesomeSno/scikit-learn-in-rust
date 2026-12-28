@@ -419,6 +419,9 @@ class _Estimator:
     _sklearn_output_config: dict[str, str]
     _estimator_type: str | None = None
     _requires_y: bool | None = None
+    _target_multi_output: bool = False
+    _target_single_output: bool = True
+    _target_positive_only: bool = False
     _requires_fit: bool = True
     _transformer: bool | None = None
     _sparse_input: bool = False
@@ -462,7 +465,12 @@ class _Estimator:
             transformer = hasattr(self, "fit_transform")
         tags = Tags(
             estimator_type=kind,
-            target_tags=TargetTags(required=required),
+            target_tags=TargetTags(
+                required=required,
+                multi_output=self._target_multi_output,
+                single_output=self._target_single_output,
+                positive_only=self._target_positive_only,
+            ),
             transformer_tags=TransformerTags() if transformer else None,
             classifier_tags=ClassifierTags() if kind == "classifier" else None,
             regressor_tags=RegressorTags() if kind == "regressor" else None,

@@ -1,7 +1,7 @@
 """Meta-estimators for column-wise transformations and target transformations."""
 import numbers
 from time import perf_counter
-from typing import Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
@@ -17,6 +17,7 @@ from ._column_inverse import (ColumnLineage as ColumnLineage, PartialColumns as 
 
 
 _ColumnT = TypeVar("_ColumnT", bound="ColumnTransformer")
+_TargetT = TypeVar("_TargetT", bound="TransformedTargetRegressor")
 
 
 def _check_precision(name, block, dtype):
@@ -238,7 +239,9 @@ class TransformedTargetRegressor(_Regressor, _Estimator):
     """
     _params = ("regressor", "transformer", "func", "inverse_func")
 
-    def __init__(self, regressor=None, *, transformer=None, func=None, inverse_func=None):
+    def __init__(self, regressor: Any = None, *, transformer: Any = None,
+                 func: Callable[[NDArray[np.float64]], Any] | None = None,
+                 inverse_func: Callable[[NDArray[np.float64]], Any] | None = None) -> None:
         self.regressor = regressor
         self.transformer = transformer
         self.func = func
@@ -258,7 +261,7 @@ class TransformedTargetRegressor(_Regressor, _Estimator):
         tags.regressor_tags.poor_score = True
         return tags
 
-    def fit(self, X, y):
+    def fit(self: _TargetT, X: _Rows, y: ArrayLike) -> _TargetT:
         targets, vector = _responses(y)
         if self.transformer is None:
             if (self.func is None) != (self.inverse_func is None):
@@ -280,9 +283,12 @@ class TransformedTargetRegressor(_Regressor, _Estimator):
         self._vector_target, self.n_features_in_ = vector, width
         return self
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[Any]:
         if not hasattr(self, "regressor_"):
             raise _not_fitted()
         pred, _ = _responses(self.regressor_.predict(X))
         out = self.transformer_.inverse_transform(pred)
         return out[:, 0] if self._vector_target and out.ndim == 2 and out.shape[1] == 1 else out
+
+    if TYPE_CHECKING:
+        def score(self, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> float: ...
