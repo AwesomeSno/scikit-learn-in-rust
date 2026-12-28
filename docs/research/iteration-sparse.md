@@ -2,6 +2,7 @@
 
 [Fit and transfer costs](iteration-costs.md#ridge-regression) ·
 [Paired measurements](parity-movie-pairs.jsonl) ·
+[Short-row prediction](#scoring-short-csr-rows) ·
 [Experiment](https://github.com/dmoliveira/scikit-learn-in-rust/commit/0015fda30989d7e204af8c7a4bf3103b3359099d)
 
 On the official MovieLens 100K `u1` split, the experimental Rust fit
@@ -391,6 +392,152 @@ paired regression threshold against the previous Rust wheel. The
 historical and default studies ran separately on a busy host. Use
 the range within each study; the change between studies cannot be
 attributed entirely to solver settings.
+
+## Scoring short CSR rows
+
+**Keep the current implementation.** The [short-row pilot](https://github.com/dmoliveira/scikit-learn-in-rust/commit/d0b634b278d6d13326d422494f8c65dbe7a461a3)
+reduced median prediction CPU by 10.72% on Taxi and 10.87% on Rossmann
+relative to the [previous wheel](https://github.com/dmoliveira/scikit-learn-in-rust/commit/85c6de7da7fe2351bf449a6364030f04fe6334f9).
+Even so, the pilot needed 2.548× and 2.005× as much prediction CPU as
+scikit-learn, respectively. On both inputs copying the query alone
+took more CPU than scikit-learn's entire prediction. A repeat also
+flagged a slowdown in the MovieLens conversion control.
+
+The [earlier profile](#what-does-a-sparse-prediction-cost) found
+substantial costs on both sides of the Python boundary. For
+[#700](https://github.com/dmoliveira/scikit-learn-in-rust/issues/700)
+we changed just the scoring loop. A row with two or three stored entries
+uses direct products, summed in stored order before adding the intercept.
+All other lengths use a loop over paired index and value slices. The
+pilot keeps the owned copy, index widening, canonicalization, validation
+and GIL release. [Boundary tests](../../tests/test_prepared_input.py)
+cover both signed index widths, cancellation, empty and duplicate rows,
+explicit zeros, invalid values and concurrent reuse after input mutation.
+The eight-entry Rossmann rows exercise the fallback.
+The experiment stays on `research/csr-traversal`.
+
+### Ordinary calls
+
+The [three-engine recording](csr-traversal-public.jsonl) used clean
+release wheels and scikit-learn 1.10.0 on one busy Apple M5 Pro, with
+one thread per engine. Each round used fresh processes. We reversed
+each shuffled order for the following round. Each phase had a warm-up
+and three timed calls. Times below are medians of six round medians
+in ms. Peak is the median of the larger of fit and prediction RSS in
+each worker. Increases use each phase's own starting RSS. The warm-up
+sampler can miss short allocations. Separate conversion probes are
+excluded from this peak.
+
+| Data · train / query rows | Engine | Fit CPU / elapsed | Predict CPU / elapsed | Peak MiB | Fit / query increase MiB |
+|---|---|---:|---:|---:|---:|
+| MovieLens · 80,000 / 20,000 | Previous | 143.562 / 151.665 | .2205 / .2445 | 77.91 | 7.48 / .17 |
+| | Pilot | 149.004 / 158.126 | .1965 / .1954 | 78.62 | 7.66 / .23 |
+| | scikit-learn | 44.215 / 45.343 | .1465 / .1615 | 131.20 | 7.19 / .03 |
+| Rossmann · 804,056 / 46,830 | Previous | 56.525 / 56.736 | .9550 / .9557 | 293.92 | 135.80 / 8.73 |
+| | Pilot | 59.460 / 61.594 | .9135 / .9098 | 294.38 | 136.06 / 8.72 |
+| | scikit-learn | 943.330 / 949.951 | .4345 / .4238 | 320.78 | 114.85 / .21 |
+| Taxi · 2,255,891 / 707,156 | Previous | 41.717 / 46.952 | 8.5005 / 9.4430 | 342.59 | 138.76 / 10.94 |
+| | Pilot | 41.355 / 44.359 | 7.5115 / 7.7097 | 342.52 | 138.67 / 10.92 |
+| | scikit-learn | 34,286.000 / 37,748.340 | 2.9580 / 3.0177 | 407.13 | 157.71 / .03 |
+
+Both Rust wheels reproduced the v7 and v9 Rust prediction hashes for
+all 773,986 query rows. scikit-learn reproduced its own hashes. At six
+decimals all three scored .953641 RMSE on MovieLens, .187606 RMSPE
+on Rossmann and 7.808419 MAE on Taxi (lower is better). The
+[independent solve](../../benchmarks/atlas/ridge.py) gave maximum
+absolute prediction differences of `1.99e-13` on Rossmann and
+`5.25e-10` on Taxi for both Rust wheels. The corresponding scikit-learn
+differences were `2.00e-8` and `3.75e-8`. The [MovieLens reference](#four-matched-fits)
+was a separate study. These timings retain LSQR at `tol=1e-10` on
+Rossmann and `sparse_cg` at `tol=1e-12`, `max_iter=2000` on Taxi.
+See the [default solver study](#default-ridge-solvers) for that comparison.
+
+For each clock we calculated `100 × (pilot / previous − 1)` within
+each round. Negative values mean lower cost. Ratios against scikit-learn
+also use paired rounds.
+
+| Case | Phase | CPU % [range] | Elapsed % [range] | Slower rounds, CPU / elapsed |
+|---|---|---:|---:|---:|
+| MovieLens | Fit | +4.34 [−11.95, +12.65] | +2.32 [−12.20, +14.82] | 3 / 3 |
+| | Prediction | −13.72 [−29.45, +5.33] | −14.21 [−34.12, −2.67] | 1 / 0 |
+| Rossmann | Fit | +5.49 [−1.01, +12.89] | +5.50 [−1.96, +17.66] | 4 / 4 |
+| | Prediction | −10.87 [−25.86, −.93] | −9.77 [−29.97, +3.16] | 0 / 1 |
+| Taxi | Fit | +.40 [−5.12, +26.12] | −.16 [−16.04, +42.93] | 3 / 3 |
+| | Prediction | −10.72 [−19.10, +16.26] | −18.19 [−32.37, +15.05] | 1 / 1 |
+
+On real inputs, the pilot's isolated query conversion took .0925 / .0917
+ms CPU / elapsed on MovieLens, .6420 / .6602 on Rossmann and
+3.8455 / 3.9912 on Taxi. Each public prediction includes conversion.
+We timed the components separately.
+
+### Checking the controls
+
+The [synthetic pilot](csr-traversal-synthetic.jsonl) fit once on 8,192
+one-hot rows per design. All six query index and prediction digests
+match the [previous synthetic study](parity-synthetic-queries.jsonl).
+Times are µs per call, CPU / elapsed. The native and prepared columns
+reuse one owned input. They exclude its construction.
+
+| Entries per row | Rows | Public | Conversion | Native | Prepared public |
+|---:|---:|---:|---:|---:|---:|
+| 3 | 1 | 7.44 / 8.62 | 2.48 / 3.14 | .25 / .24 | 4.06 / 4.97 |
+| 3 | 512 | 16.15 / 19.45 | 6.69 / 7.20 | 2.85 / 3.03 | 6.54 / 7.09 |
+| 3 | 707,156 | 7,426 / 8,160 | 3,969 / 4,284 | 3,486 / 3,699 | 3,574 / 3,744 |
+| 8 | 1 | 7.28 / 9.32 | 2.40 / 3.20 | .27 / .28 | 3.57 / 3.87 |
+| 8 | 512 | 20.67 / 22.11 | 10.64 / 11.19 | 4.31 / 4.46 | 8.64 / 9.07 |
+| 8 | 46,830 | 1,142 / 1,194 | 746 / 786 | 360 / 381 | 436 / 451 |
+
+We compared the Rust wheels again in [longer batches](csr-traversal-batches.jsonl)
+and [repeated the run](csr-traversal-repeat.jsonl) after Taxi elapsed
+time improved in only three of six pairs. Each run used six reversed-order
+rounds and three timed batches per phase. The table gives paired median
+changes in percent, CPU / elapsed. The [checker](../../benchmarks/benchatlas_traversal.py)
+prints both ranges, slower-round counts, timings and memory for each run.
+
+| Case · calls per batch | Run | Public prediction | Conversion | Native prediction |
+|---|---|---:|---:|---:|
+| MovieLens · 128 | First | −10.45 / −9.16 | −3.10 / −2.31 | −18.75 / −19.21 |
+| | Repeat | −9.23 / −3.01 | **+8.02 / +29.43** | −16.33 / +5.45 |
+| Rossmann · 32 | First | −9.23 / −10.99 | −5.24 / −6.48 | −20.69 / −22.14 |
+| | Repeat | −10.62 / −9.75 | +.80 / −8.97 | −18.96 / −26.32 |
+| Taxi · 8 | First | −12.59 / −4.24 | +4.14 / +13.20 | −14.28 / −4.75 |
+| | Repeat | −14.11 / −16.67 | −.74 / −5.43 | −22.55 / −26.78 |
+
+We flag a regression when both median costs increase by more than 5%
+and at least five of six pairs slow down on either clock. Rossmann fit
+missed the count threshold. MovieLens conversion crossed it in the
+repeat, with five slower pairs on each clock. The first batch run went
+the other way. The pilot leaves conversion code unchanged, so this
+variation limits how confidently we can attribute timing differences
+to the scoring loop. Replication on a quieter host is still needed.
+
+### Reproduce the short-row experiment
+
+The first command checks the recordings offline. For a fresh run use
+the [wheel instructions](benchatlas-v9/README.md#measure-the-wheels)
+and [private scratch and dataset settings](iteration-parity.md#reproducing-the-diagnostics).
+Set `OLD` and `NEW` to clean release installations of the two revisions
+below, respectively, and use an empty `OUT` directory. Both wheels used
+checked-hash bytecode and the same Python wrapper digest (`1be78f86…`).
+The recorded extensions begin `3b84ae8a` and `114e500d`.
+
+```sh
+python3 -SB benchmarks/benchatlas_traversal.py
+TMPDIR="$SCRATCH" PYTHONPATH="$NEW" python -B benchmarks/benchatlas.py "$ATLAS" \
+  --datasets movies rossmann taxi --tol 1e-4 --profile-csr --check-ridge --check-bytecode \
+  --rounds 6 --repeats 3 --three-way --baseline "$OLD" \
+  --old-revision 85c6de7da7fe2351bf449a6364030f04fe6334f9 \
+  --new-revision d0b634b278d6d13326d422494f8c65dbe7a461a3 \
+  --verify-screen docs/research/benchatlas-v7/screen.jsonl --output "$OUT/csr-traversal-public.jsonl"
+TMPDIR="$SCRATCH" PYTHONPATH="$NEW" python -B benchmarks/benchatlas_sparse_queries.py \
+  "$OUT/csr-traversal-synthetic.jsonl" --record --public "$OUT/csr-traversal-public.jsonl"
+for run in batches repeat; do
+  TMPDIR="$SCRATCH" python -B benchmarks/benchatlas_sparse_batches.py \
+    "$OUT/csr-traversal-$run.jsonl" --atlas "$ATLAS" --baseline "$OLD" --rust "$NEW" \
+    --public "$OUT/csr-traversal-public.jsonl"
+done
+python3 -SB benchmarks/benchatlas_traversal.py "$OUT"
+```
 
 ## Reproduction
 
