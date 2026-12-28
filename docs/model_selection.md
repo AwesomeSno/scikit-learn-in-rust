@@ -141,6 +141,44 @@ original full dataset. For custom data types implement `SelectRows` with owned
 row selection; its implementation is responsible for validating its own shape.
 With feature `full`, the upstream backend remains at `model_selection::backend`.
 
+### Can a depot appear in either role?
+
+A depot can appear as an origin in one row and a destination in another.
+Grouping only one column can put that depot in both training and validation.
+`endpoint_groups` treats every row as an undirected edge and returns the
+smallest entity ID in its connected component:
+
+```rust
+use sklearn_rust::model_selection::{endpoint_groups, group_k_fold};
+
+fn main() -> sklearn_rust::Result<()> {
+    let origin = [10, 20, 30, 50, 60, 80];
+    let destination = [20, 30, 40, 60, 70, 90];
+    let groups = endpoint_groups(&origin, &destination)?;
+    assert_eq!(groups, [10, 10, 10, 50, 50, 80]);
+    assert!(group_k_fold(&groups, 4, 17).is_err()); // Only three components.
+    let folds = group_k_fold(&groups, 3, 17)?;
+    assert_eq!(folds.len(), 3);
+    Ok(())
+}
+```
+
+Pass the same groups to `stratified_group_k_fold` when balancing labels.
+The helper accepts loops, repeated edges, sparse IDs and `usize::MAX`;
+the columns must be nonempty and equal length. Its observed-ID map and
+disjoint-set storage use space proportional to entities and rows, not the
+largest ID. Component IDs remain stable if rows are reordered or reversed.
+
+The shared namespace is deliberate: the same numeric ID means the same
+entity in either role. For distinct populations, first assign unique IDs to
+`(role, original_id)` pairs; do not use an unchecked numeric offset.
+Callers who only want to group one role can continue passing that column
+directly to the splitters. A late bridge or a large connected network can
+leave too few independent groups, so inspect component sizes before
+interpreting a score. This prevents observed endpoint overlap; it does not
+by itself establish generalization to future or otherwise dependent data.
+[The tests](../tests/endpoint_groups.rs) check both splitters and a traversal oracle.
+
 ### Can every held-out group contribute to an AUC?
 
 Suppose five of twenty sites have one positive each. A plain grouped split
