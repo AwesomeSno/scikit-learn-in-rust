@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod classification;
+mod endpoint_groups;
 pub mod panel;
 mod randomized;
 mod stratified_groups;
@@ -17,6 +18,7 @@ pub mod support;
 #[path = "model_selection/threshold.rs"]
 mod thresholds;
 pub(crate) use classification::cross_fit;
+pub use endpoint_groups::endpoint_groups;
 pub use randomized::{RandomizedSearchCV, RandomizedSearchResult, sample_parameter_indices};
 pub use stratified_groups::{
     FoldCoverage, GroupCoverageError, StratifiedGroupFolds, stratified_group_k_fold,
