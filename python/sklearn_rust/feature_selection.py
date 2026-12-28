@@ -365,8 +365,11 @@ class SequentialFeatureSelector(_MaskSelector):
         self.cv = cv
 
     def fit(self, X, y=None, *, groups=None):
+        from .model_selection import _with_target
         x = self._checked_matrix(X)
         y_arr = None if y is None else np.asarray(y)
+        if y_arr is not None and (y_arr.ndim == 0 or len(y_arr) != x.shape[0]):
+            raise ValueError("Expected one target per row")
         n_features = x.shape[1]
         target = n_features // 2 if self.n_features_to_select == "auto" else _integer(self.n_features_to_select, "n_features_to_select", 1)
         x, splits = self._folds(x, y_arr, groups)
@@ -380,8 +383,10 @@ class SequentialFeatureSelector(_MaskSelector):
                 cols = np.flatnonzero(trial)
                 scores = []
                 for train, test in splits:
-                    est = _fresh_estimator(self.estimator).fit(x[train][:, cols], y_arr[train])
-                    scores.append(float(est.score(x[test][:, cols], y_arr[test])))
+                    train_y = None if y_arr is None else y_arr[train]
+                    test_y = None if y_arr is None else y_arr[test]
+                    est = _with_target(_fresh_estimator(self.estimator).fit, x[train][:, cols], train_y)
+                    scores.append(float(_with_target(est.score, x[test][:, cols], test_y)))
                 m = float(np.mean(scores))
                 if m > best_score:
                     best_score, best_idx = m, c

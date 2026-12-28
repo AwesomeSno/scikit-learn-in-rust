@@ -149,6 +149,32 @@ def test_sparse_selector_passes_original_rows_and_groups_to_splitter(data, name)
     assert sparse.issparse(model.transform(features))
 
 
+@pytest.mark.parametrize("storage", [sparse.csr_array, sparse.csc_matrix, sparse.coo_array])
+def test_nested_models_keep_sparse_features(data, storage):
+    x, q, noise = data
+    y = np.c_[x[:, 2] + noise, x[:, 5] - noise]
+    inner = rust.RFE(rust.Ridge(), n_features_to_select=3)
+    model = rust.RegressorChain(inner, order=[1, 0])
+    assert get_tags(model).input_tags.sparse
+    model.fit(storage(x), y)
+    dense = rust.RegressorChain(inner, order=[1, 0]).fit(x, y)
+    assert_allclose(model.predict(storage(q)), dense.predict(q), atol=1e-11)
+    model.set_params(base_estimator__estimator=rust.LinearRegression(positive=True))
+    assert not get_tags(model).input_tags.sparse
+
+
+@pytest.mark.parametrize("storage", [np.asarray, sparse.csc_array])
+def test_unsupervised_sequential_folds_do_not_index_a_missing_target(data, storage):
+    x, q, noise = data
+    cluster = rust.KMeans(n_clusters=2, n_init=1, random_state=42)
+    ref = feature_selection.SequentialFeatureSelector(cluster, cv=3).fit(storage(x))
+    model = rust.SequentialFeatureSelector(cluster, cv=3).fit(storage(x))
+    assert_array_equal(model.get_support(), ref.get_support())
+    with pytest.raises(ValueError, match="one target"):
+        model.fit(storage(x), noise[:-1])
+    assert_array_equal(model.transform(q), ref.transform(q))
+
+
 def test_duplicate_integer_coordinates_are_widened_before_chain_and_row_slicing():
     x = sparse.coo_matrix((np.array([100, 100, -8, 4, 12, -2], dtype=np.int8),
                            ([0, 0, 1, 2, 3, 4], [1, 1, 0, 1, 0, 1])), shape=(6, 2))
