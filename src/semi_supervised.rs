@@ -14,6 +14,8 @@ pub mod backend {
 }
 mod self_training;
 pub use self_training::{Criterion, SelfTrained, SelfTrainingClassifier, Termination};
+mod source_ranking;
+pub use source_ranking::{Source, SourceFit, SourceRanking, SourceScores};
 
 pub const UNLABELED: usize = usize::MAX;
 
