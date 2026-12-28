@@ -5,6 +5,7 @@ use rayon::prelude::*;
 
 mod bytes;
 mod sparse;
+pub(super) use sparse::ResponseIndex;
 pub use sparse::SparseIndex;
 
 type Edge = (usize, f64);
@@ -609,19 +610,6 @@ impl Index {
         f: impl Fn(&[Edge]) -> T + Sync,
     ) -> Result<Vec<T>> {
         self.map(Some(x), self.limits(), |edges| Ok(f(edges)))
-    }
-    pub(super) fn try_map_neighbors<T: Send + Default>(
-        &self,
-        x: &Matrix,
-        f: impl Fn(&[Edge]) -> Result<T> + Sync,
-    ) -> Result<Vec<T>> {
-        self.map(Some(x), self.limits(), f)
-    }
-    pub(super) fn leave_one_out<T: Send + Default>(
-        &self,
-        f: impl Fn(&[Edge]) -> T + Sync,
-    ) -> Result<Vec<T>> {
-        self.map(None, self.limits(), |edges| Ok(f(edges)))
     }
     /// Pass `None` to query all training rows with their own IDs excluded.
     pub fn kneighbors(&self, x: Option<&Matrix>, k: Option<usize>) -> Result<Graph> {

@@ -4,7 +4,11 @@ from typing import Any, Literal, assert_type
 import numpy as np
 from numpy.typing import NDArray
 from scipy.sparse import csr_matrix  # type: ignore[import-untyped]
-from sklearn_rust import KNeighborsTransformer, NearestCentroid, NearestNeighbors, RadiusNeighborsTransformer
+from sklearn_rust import (
+    KNeighborsClassifier, KNeighborsRegressor, KNeighborsTransformer, LocalOutlierFactor,
+    NearestCentroid, NearestNeighbors, RadiusNeighborsClassifier, RadiusNeighborsRegressor,
+    RadiusNeighborsTransformer,
+)
 
 
 class Search(NearestNeighbors):
@@ -20,6 +24,14 @@ class Links(KNeighborsTransformer):
 
 
 class Neighborhood(RadiusNeighborsTransformer):
+    pass
+
+
+class Vote(KNeighborsClassifier):
+    pass
+
+
+class Outliers(LocalOutlierFactor):
     pass
 
 
@@ -74,6 +86,21 @@ def check_queries(distances: bool) -> None:
     assert_type(topics.predict(sparse), NDArray[Any])
     assert_type(topics.score(rows, ["red", "blue", "blue"]), float)
     assert_type(topics.score(sparse, ["red", "blue", "blue"], sample_weight=[1., 0., 2.]), float)
+    y = [2, 7, 7]
+    vote = assert_type(Vote(2).fit(sparse, y), Vote)
+    assert_type(vote.predict(rows), NDArray[Any])
+    assert_type(vote.predict_proba(sparse), NDArray[np.float64])
+    assert_type(vote.score(sparse, y), float)
+    assert_type(KNeighborsRegressor(2).fit(sparse, y).predict(rows), NDArray[np.float64])
+    assert_type(RadiusNeighborsClassifier(radius=2.).fit(rows, y).predict(sparse), NDArray[Any])
+    mean = assert_type(RadiusNeighborsRegressor(radius=2.).fit(rows, y), RadiusNeighborsRegressor)
+    assert_type(mean.predict(sparse), NDArray[np.float64])
+    assert_type(mean.score(sparse, y), float)
+    lof = assert_type(Outliers(2, novelty=True).fit(sparse), Outliers)
+    assert_type(lof.score_samples(sparse), NDArray[np.float64])
+    assert_type(lof.decision_function(rows), NDArray[np.float64])
+    assert_type(lof.predict(sparse), NDArray[np.int_])
+    assert_type(LocalOutlierFactor(2).fit_predict(sparse), NDArray[np.int_])
 
 
 if __name__ == "__main__":

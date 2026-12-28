@@ -1,10 +1,11 @@
 //! Exact search with at least one compressed operand. Do not expand a
 //! sparse row to walk a dense tree, or form the pairwise distance matrix.
 use super::{
-    DistanceMetric, Graph, Index, Metric, NearestNeighbors, finish_neighbors, push_neighbor,
+    DistanceMetric, Edge, Graph, Index, Metric, NearestNeighbors, check_points, finish_neighbors,
+    push_neighbor,
 };
 use crate::{
-    Result, check,
+    Result,
     csr::{CsrMatrix, Features},
     metrics::pairwise::{euclidean_distance, minkowski_distance, squared_distance},
 };
@@ -23,6 +24,11 @@ pub struct SparseIndex {
     #[cfg_attr(feature = "serde", serde(deserialize_with = "settings"))]
     defaults: NearestNeighbors,
     metric: Metric,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    by_radius: bool,
 }
 
 #[cfg(feature = "serde")]
@@ -51,11 +57,24 @@ impl NearestNeighbors {
             metric: Metric::resolve(metric)?,
             train: x.clone(),
             defaults: *self,
+            by_radius: false,
         })
     }
 }
 
 impl SparseIndex {
+    pub(in crate::neighbors) fn knn(x: &CsrMatrix, k: usize) -> Result<Self> {
+        let rule = NearestNeighbors::new().with_n_neighbors(k);
+        rule.count(None, x.shape().0)?;
+        rule.fit_sparse(x)
+    }
+
+    pub(in crate::neighbors) fn radius(x: &CsrMatrix, radius: f64) -> Result<Self> {
+        let mut index = NearestNeighbors::new().with_radius(radius).fit_sparse(x)?;
+        index.by_radius = true;
+        Ok(index)
+    }
+
     pub fn n_samples_fit(&self) -> usize {
         self.train.shape().0
     }
@@ -116,19 +135,41 @@ fn scan(
     k: usize,
     radius: f64,
 ) -> Result<Graph> {
-    let (rows, width) = train.shape();
-    let queries = x.unwrap_or(train);
-    match queries {
-        Features::Dense(q) => check(q, width)?,
-        Features::Sparse(q) if q.shape().1 != width => {
-            return Err("expected matching feature count");
-        }
-        Features::Sparse(_) => {}
+    if let Some(q) = x {
+        check_query(q, train.shape().1)?;
     }
-    (0..queries.shape().0)
-        .into_par_iter()
-        .map(|i| {
-            let mut edges = Vec::new();
+    let mut graph = vec![Vec::new(); x.unwrap_or(train).shape().0];
+    fill(train, metric, x, (k, radius), &mut graph, |edges, row| {
+        row[0] = std::mem::take(edges);
+        Ok(())
+    })?;
+    Ok(graph)
+}
+
+fn check_query(q: Features<'_>, width: usize) -> Result<()> {
+    match q {
+        Features::Dense(q) => check_points(q, width),
+        Features::Sparse(q) if q.shape().1 != width => Err("expected matching feature count"),
+        Features::Sparse(_) => Ok(()),
+    }
+}
+
+// A response consumes each neighborhood before the next row. Only graph
+// callers need to keep all edges, particularly for large closed balls.
+fn fill<T: Send>(
+    train: Features<'_>,
+    metric: Metric,
+    x: Option<Features<'_>>,
+    (k, radius): (usize, f64),
+    out: &mut [T],
+    write: impl Fn(&mut Vec<Edge>, &mut [T]) -> Result<()> + Sync,
+) -> Result<()> {
+    let (rows, _) = train.shape();
+    let queries = x.unwrap_or(train);
+    out.par_chunks_exact_mut(out.len() / queries.shape().0)
+        .enumerate()
+        .try_for_each_init(Vec::new, |edges, (i, row)| {
+            edges.clear();
             let mut cutoff = radius;
             for j in 0..rows {
                 if x.is_none() && i == j {
@@ -143,13 +184,124 @@ fn scan(
                     return Err("distance overflow; rescale input features");
                 }
                 if d <= cutoff
-                    && let Some(bound) = push_neighbor(&mut edges, (j, d), k)
+                    && let Some(bound) = push_neighbor(edges, (j, d), k)
                 {
                     cutoff = bound;
                 }
             }
-            finish_neighbors(&mut edges, k);
-            Ok(edges)
+            finish_neighbors(edges, k);
+            write(edges, row)
         })
-        .collect()
+}
+
+// Shared reduction interface for supervised models and LOF. The concrete
+// index stays visible to callers, and dense checkpoints keep their layout.
+pub trait ResponseIndex: Sync {
+    fn rows(&self) -> usize;
+    fn columns(&self) -> usize;
+    fn limits(&self) -> (usize, f64);
+    #[cfg(feature = "serde")]
+    fn euclidean(&self) -> bool;
+
+    // Callers validate the query and allocate one output slice per query row.
+    fn responses<T: Send>(
+        &self,
+        x: Option<Features<'_>>,
+        out: &mut [T],
+        write: impl Fn(&[Edge], &mut [T]) -> Result<()> + Sync,
+    ) -> Result<()>;
+
+    fn check_query(&self, x: Features<'_>) -> Result<()> {
+        check_query(x, self.columns())
+    }
+
+    fn reduce<T: Send + Default>(
+        &self,
+        x: Option<Features<'_>>,
+        f: impl Fn(&[Edge]) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        if let Some(q) = x {
+            self.check_query(q)?;
+        }
+        let mut out = Vec::new();
+        out.resize_with(x.map_or_else(|| self.rows(), |q| q.shape().0), T::default);
+        self.responses(x, &mut out, |edges, row| {
+            row[0] = f(edges)?;
+            Ok(())
+        })?;
+        Ok(out)
+    }
+}
+
+impl ResponseIndex for Index {
+    fn rows(&self) -> usize {
+        self.n_samples_fit()
+    }
+    fn columns(&self) -> usize {
+        self.train.ncols()
+    }
+    fn limits(&self) -> (usize, f64) {
+        self.limits()
+    }
+    #[cfg(feature = "serde")]
+    fn euclidean(&self) -> bool {
+        self.metric.is_euclidean()
+    }
+    fn responses<T: Send>(
+        &self,
+        x: Option<Features<'_>>,
+        out: &mut [T],
+        write: impl Fn(&[Edge], &mut [T]) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let q = match x {
+            Some(Features::Sparse(_)) => {
+                return fill(
+                    (&self.train).into(),
+                    self.metric,
+                    x,
+                    self.limits(),
+                    out,
+                    |edges, row| write(edges, row),
+                );
+            }
+            Some(Features::Dense(q)) => Some(q),
+            None => None,
+        };
+        self.fill(q, self.limits(), out, write)
+    }
+}
+
+impl ResponseIndex for SparseIndex {
+    fn rows(&self) -> usize {
+        self.n_samples_fit()
+    }
+    fn columns(&self) -> usize {
+        self.train.shape().1
+    }
+    fn limits(&self) -> (usize, f64) {
+        if self.by_radius {
+            (self.rows(), self.defaults.radius)
+        } else {
+            (self.defaults.n_neighbors, f64::INFINITY)
+        }
+    }
+    #[cfg(feature = "serde")]
+    fn euclidean(&self) -> bool {
+        self.metric.is_euclidean()
+    }
+    fn responses<T: Send>(
+        &self,
+        x: Option<Features<'_>>,
+        out: &mut [T],
+        write: impl Fn(&[Edge], &mut [T]) -> Result<()> + Sync,
+    ) -> Result<()> {
+        fill(
+            (&self.train).into(),
+            self.metric,
+            x,
+            self.limits(),
+            out,
+            |edges, row| write(edges, row),
+        )
+    }
 }

@@ -174,10 +174,7 @@ PORT_GAPS = {
         CalibratedClassifierCV ColumnTransformer DecisionTreeClassifier
         DecisionTreeRegressor ExtraTreeClassifier ExtraTreeRegressor
         ExtraTreesClassifier ExtraTreesRegressor GradientBoostingClassifier GradientBoostingRegressor
-        KNeighborsClassifier KNeighborsRegressor LocalOutlierFactor
-        NuSVC RadiusNeighborsClassifier
-        RadiusNeighborsRegressor RandomForestClassifier RandomForestRegressor
-        RandomTreesEmbedding
+        NuSVC RandomForestClassifier RandomForestRegressor RandomTreesEmbedding
     """.split()),
 }
 

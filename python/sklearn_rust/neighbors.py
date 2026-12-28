@@ -21,6 +21,9 @@ _Index = TypeVar("_Index", bound="NearestNeighbors")
 _KGraph = TypeVar("_KGraph", bound="KNeighborsTransformer")
 _RadiusGraph = TypeVar("_RadiusGraph", bound="RadiusNeighborsTransformer")
 _Centroid = TypeVar("_Centroid", bound="NearestCentroid")
+_VoteModel = TypeVar("_VoteModel", bound="_Votes")
+_MeanModel = TypeVar("_MeanModel", bound="_Mean")
+_OutlierModel = TypeVar("_OutlierModel", bound="LocalOutlierFactor")
 _Mode = Literal["connectivity", "distance"]
 _Algorithm = Literal["auto", "brute", "kd_tree"]
 _Offsets = NDArray[np.int32] | NDArray[np.int64]
@@ -302,8 +305,9 @@ class RadiusNeighborsTransformer(_RadiusQuery, _GraphTransformer):
 
 class _KNeighbors(_KQuery):
     _params = ("n_neighbors", "weights")
+    _sparse_input = True
 
-    def __init__(self, n_neighbors=5, *, weights="uniform"):
+    def __init__(self, n_neighbors: _Count = 5, *, weights: str = "uniform") -> None:
         self.n_neighbors = n_neighbors
         self.weights = weights
 
@@ -313,8 +317,9 @@ class _KNeighbors(_KQuery):
 
 class _RadiusNeighbors(_RadiusQuery):
     _params: tuple[str, ...] = ("radius", "weights")
+    _sparse_input = True
 
-    def __init__(self, radius=1., *, weights="uniform"):
+    def __init__(self, radius: _Radius = 1., *, weights: str = "uniform") -> None:
         self.radius = radius
         self.weights = weights
 
@@ -323,10 +328,12 @@ class _RadiusNeighbors(_RadiusQuery):
 
 
 class _Votes(_Classifier):
-    outlier_label = None
+    outlier_label: Any = None
+    classes_: NDArray[Any]
+    _labels_with_outlier: NDArray[Any]
 
-    def fit(self, X, y):
-        x = _array(X)
+    def fit(self: _VoteModel, X: _Rows, y: ArrayLike) -> _VoteModel:
+        x = _search_rows(X, self._sparse_input)
         classes, encoded = self._labels(y)
         labels = classes
         outlier = self.outlier_label
@@ -347,27 +354,43 @@ class _Votes(_Classifier):
             self.outlier_label_ = None if outlier is None else [outlier]
         return self._store(model, x)
 
-    def predict(self, X):
-        codes = self._fitted().predict(_array(X))
+    def predict(self, X: _Rows) -> NDArray[Any]:
+        model = self._fitted()
+        codes = model.predict(_search_rows(X, self._sparse_input))
         return self._labels_with_outlier[codes]
 
-    def predict_proba(self, X):
-        p = self._fitted().probabilities(_array(X))
+    def predict_proba(self, X: _Rows) -> NDArray[np.float64]:
+        model = self._fitted()
+        p = model.probabilities(_search_rows(X, self._sparse_input))
         if len(self._labels_with_outlier) > len(self.classes_) and np.any(p.sum(axis=1) == 0):
             warnings.warn("Outlier label is not in training classes; assigning zero probabilities",
                           stacklevel=2)
         return p
 
+    if TYPE_CHECKING:
+        weights: str
+        def _settings(self) -> tuple[int | None, float]: ...
+        def score(self, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> float: ...
+
 
 class _Mean(_Regressor):
-    def fit(self, X, y):
-        x = _array(X)
+    def fit(self: _MeanModel, X: _Rows, y: ArrayLike) -> _MeanModel:
+        x = _search_rows(X, self._sparse_input)
         model = _native.NeighborIndex.regressor(x, _array(y), self._settings(), self.weights)
         return self._store(model, x)
 
+    def predict(self, X: _Rows) -> NDArray[np.float64]:
+        model = self._fitted()
+        return model.predict(_search_rows(X, self._sparse_input))
+
+    if TYPE_CHECKING:
+        weights: str
+        def _settings(self) -> tuple[int | None, float]: ...
+        def score(self, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> float: ...
+
 
 class KNeighborsClassifier(_Votes, _KNeighbors):
-    """Euclidean k-NN. Equal-distance neighbors are ordered by training row."""
+    """Euclidean k-NN on dense or CSR rows, breaking distance ties by training row."""
 
 
 class KNeighborsRegressor(_Mean, _KNeighbors):
@@ -378,7 +401,8 @@ class RadiusNeighborsClassifier(_Votes, _RadiusNeighbors):
     """For empty balls, raise or use an explicit label or 'most_frequent'."""
     _params = _RadiusNeighbors._params + ("outlier_label",)
 
-    def __init__(self, radius=1., *, weights="uniform", outlier_label=None):
+    def __init__(self, radius: _Radius = 1., *, weights: str = "uniform",
+                 outlier_label: Any = None) -> None:
         super().__init__(radius, weights=weights)
         self.outlier_label = outlier_label
 
@@ -386,7 +410,7 @@ class RadiusNeighborsClassifier(_Votes, _RadiusNeighbors):
 class RadiusNeighborsRegressor(_Mean, _RadiusNeighbors):
     """An empty neighborhood produces a NaN prediction."""
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[np.float64]:
         values = super().predict(X)
         if np.isnan(values).any():
             warnings.warn("No neighbors within specified radius; predicting NaN", stacklevel=2)
@@ -397,39 +421,45 @@ class LocalOutlierFactor(_KQuery):
     """Detect outliers in training data or score new observations with novelty=True."""
     _estimator_type = "outlier_detector"
     _params = ("n_neighbors", "contamination", "novelty")
+    _sparse_input = True
+    n_neighbors_: int
+    offset_: float
+    negative_outlier_factor_: NDArray[np.float64]
 
-    def __init__(self, n_neighbors=20, *, contamination="auto", novelty=False):
+    def __init__(self, n_neighbors: _Count = 20, *, contamination: _Radius | Literal["auto"] = "auto",
+                 novelty: bool | np.bool_ = False) -> None:
         self.n_neighbors = n_neighbors
         self.contamination = contamination
         self.novelty = novelty
 
-    def fit(self, X, y=None):
-        x = _array(X)
+    def fit(self: _OutlierModel, X: _Rows, y: ArrayLike | None = None) -> _OutlierModel:
+        x = _search_rows(X, self._sparse_input)
         fraction = None if self.contamination == "auto" else self.contamination
         if self.contamination is None:
             raise ValueError("Expected contamination='auto' or a fraction in (0, .5]")
         k = self._k()
         model = _native.NeighborIndex.outlier(x, k, fraction)
-        if k > len(x):
+        if k > x.shape[0]:
             warnings.warn("n_neighbors exceeds training size; using n_samples - 1", stacklevel=2)
         self.n_neighbors_, self.offset_, self.negative_outlier_factor_ = model.outlier_stats()
         return self._store(model, x)
 
-    def fit_predict(self, X, y=None):
+    def fit_predict(self, X: _Rows, y: ArrayLike | None = None) -> NDArray[np.int_]:
         if self.novelty:
             raise AttributeError("fit_predict requires novelty=False")
         self.fit(X)
         return np.where(self.negative_outlier_factor_ < self.offset_, -1, 1)
 
-    def score_samples(self, X):
+    def score_samples(self, X: _Rows) -> NDArray[np.float64]:
         if not self.novelty:
             raise AttributeError("Set novelty=True to score new observations")
-        return self._fitted().score_samples(_array(X))
+        model = self._fitted()
+        return model.score_samples(_search_rows(X, self._sparse_input))
 
-    def decision_function(self, X):
+    def decision_function(self, X: _Rows) -> NDArray[np.float64]:
         return self.score_samples(X) - self.offset_
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[np.int_]:
         return np.where(self.decision_function(X) < 0, -1, 1)
 
 

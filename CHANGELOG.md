@@ -69,6 +69,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   `RFECV`, `SelectFromModel` and `SequentialFeatureSelector` now accept
   sparse features when their inner estimator does. Chain steps keep
   appended columns sparse and selectors return sparse subsets (#162).
+- Euclidean neighbor classifiers, regressors and `LocalOutlierFactor`
+  accept sparse training and query rows, including after a checkpoint reload.
+  Python type checkers retain the fitted subclass and distinguish labels,
+  probabilities and numeric scores (#162, #166).
 - Python linear regressors retain the subclass type through `fit`.
   Type checkers also distinguish the mean from the `(mean, std)` pair
   returned by Bayesian regression with `return_std=True` (#166).
