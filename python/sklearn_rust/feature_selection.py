@@ -4,7 +4,7 @@ import warnings
 import numpy as np
 
 from . import _native
-from ._base import (_array, _estimator_type_of, _features, _fresh_estimator, _integer,
+from ._base import (_array, _estimator_type_of, _features, _fresh_estimator, _input_names, _integer,
                     _unpack, _Classifier, _Estimator, _Transformer)
 
 
@@ -31,7 +31,17 @@ def _matrix(X):
     return x
 
 
-class VarianceThreshold(_Transformer):
+class _Selector(_Transformer):
+    def get_feature_names_out(self, input_features=None):
+        """Return the names of the retained columns in transform order."""
+        columns = self.get_support(indices=True)
+        if input_features is None:
+            # A wide sparse input can have very few retained columns.
+            return np.asarray([f"x{i}" for i in columns], dtype=object)
+        return _input_names(self.n_features_in_, input_features)[columns]
+
+
+class VarianceThreshold(_Selector):
     """Ignore missing observations while counting implicit sparse zeros."""
     _sparse_input = True
     _allow_nan = True
@@ -69,11 +79,11 @@ class VarianceThreshold(_Transformer):
         return _unpack(self._fitted().transform(_features(X, allow_nan=True), True))
 
 
-class GenericUnivariateSelect(_Transformer):
+class GenericUnivariateSelect(_Selector):
     """Rank or test columns once, then reuse the learned mask on held-out rows."""
     _sparse_input = True
     _requires_y = True
-    _params = ("score_func", "mode", "param")
+    _params: tuple[str, ...] = ("score_func", "mode", "param")
     _parameter = "param"
 
     def __init__(self, score_func=f_classif, *, mode="percentile", param=1e-5):
@@ -123,7 +133,7 @@ class GenericUnivariateSelect(_Transformer):
             raise ValueError("Expected one column per selected feature")
         shape = x.shape[0], self.n_features_in_
         if hasattr(x, "tocoo"):
-            from scipy.sparse import csr_matrix
+            from scipy.sparse import csr_matrix  # type: ignore[import-untyped]
             z = x.tocoo()
             return csr_matrix((z.data, (z.row, columns[z.col])), shape=shape)
         result = np.zeros(shape)
@@ -232,7 +242,7 @@ def _rfe_fold(estimator, x, y, widths, train, test):
     return scores, masks, ranks
 
 
-class _MaskSelector(_Transformer):
+class _MaskSelector(_Selector):
     def get_support(self, indices=False):
         mask = self._fitted()
         return np.flatnonzero(mask) if indices else mask.copy()
@@ -249,7 +259,7 @@ class RFE(_MaskSelector):
     """Feature ranking with recursive feature elimination."""
     _estimator_type = property(lambda self: _estimator_type_of(self.estimator))
     _requires_y = True
-    _params = ("estimator", "n_features_to_select", "step")
+    _params: tuple[str, ...] = ("estimator", "n_features_to_select", "step")
 
     def __init__(self, estimator, *, n_features_to_select=None, step=1):
         self.estimator = estimator

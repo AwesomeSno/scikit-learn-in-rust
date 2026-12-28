@@ -4,13 +4,19 @@ import math
 import numbers
 import warnings
 from bisect import bisect_right
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import partial
 from time import perf_counter
+from typing import Any, Generic, Protocol, TypeVar
+
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from . import _native, metrics
-from ._base import (_array, _Classifier, _Estimator, _estimator_type_of, _fresh_estimator,
-                    _integer, _not_fitted, _seed, _tags_of)
+from ._base import (_array, _Classifier, _csr_rows, _Estimator, _estimator_type_of, _fresh_estimator,
+                    _integer, _label_array, _not_fitted, _pairwise_input_of, _seed, _tags_of)
+from ._row_types import _Rows
+from ._search_params import _row_count, _SearchParams, _take_rows
 
 
 def _class_target(y):
@@ -49,17 +55,19 @@ def _kfold_splits(n, cv, y=None, stratified=False):
         raise ValueError(
             f"Cannot have number of splits n_splits={k} greater than the number of samples: n_samples={n}."
         )
-    if stratified and y is not None and _class_target(y):
-        all_idx = np.arange(n)
-        folds = _stratified_test_folds(np.asarray(y).ravel(), k)
-        return [(all_idx[folds != f], all_idx[folds == f]) for f in range(k)]
+    if stratified and y is not None:
+        y = _label_array(y)
+        if _class_target(y):
+            all_idx = np.arange(n)
+            folds = _stratified_test_folds(y.ravel(), k)
+            return [(all_idx[folds != f], all_idx[folds == f]) for f in range(k)]
     # Each candidate gets a new traversal; no training arrays live in the plan.
     return _native.PlainFolds(n, k)
 
 
 def _split_source(cv, x, y, groups):
     """Call a splitter only once, before feature conversion or label encoding."""
-    if hasattr(cv, "split"):
+    if not isinstance(cv, str) and hasattr(cv, "split"):
         if groups is None:
             return cv.split(x, y)
         n = x.shape[0] if hasattr(x, "shape") else len(x)
@@ -86,9 +94,9 @@ def _cv_splits(cv, x, y=None, classifier=False, *, groups=None):
     """Reuse external folds across fits without retaining the splitter's buffers."""
     if cv is None:
         cv = 5
-    if isinstance(cv, numbers.Integral) and groups is None:
-        return _kfold_splits(len(x), cv, y=y, stratified=classifier)
     n = x.shape[0] if hasattr(x, "shape") else len(x)
+    if isinstance(cv, numbers.Integral) and groups is None:
+        return _kfold_splits(n, cv, y=y, stratified=classifier)
 
     def snapshot(rows):
         # One owned array per side, preserving compact masks and narrow indices.
@@ -173,38 +181,241 @@ def _search_ranks(scores):
     return ranks
 
 
-def _fit_score(est, x, y, train, test):
+def _indexable(value):
+    # One dtype for an entire Python table can round wide IDs or turn
+    # numeric categories into strings before the encoder sees a single row.
+    if isinstance(value, (list, tuple)) or hasattr(value, "iloc"):
+        return value
+    return np.asarray(value)
+
+
+def _search_input(X, y):
+    x = X if hasattr(X, "tocsr") else _indexable(X)
+    n, targets = _row_count(x), _row_count(y)
+    if n is None or (y is not None and targets is None):
+        raise TypeError("Expected at least one dimension for X and y")
+    if y is not None and targets != n:
+        raise ValueError("X and y have inconsistent numbers of samples")
+    return x
+
+
+def _search_splits(cv, x, y, *, classifier, groups):
+    """Give the splitter the original sparse format, then slice CSR rows across fits."""
+    splits = _cv_splits(cv, x, y, classifier=classifier, groups=groups)
+    return (_csr_rows(x) if hasattr(x, "tocsr") else x), splits
+
+
+def _with_target(method, x, y, params=None):
+    """An unsupervised fit or score may only take X."""
+    if not params:
+        return method(x) if y is None else method(x, y)
+    return method(x, **params) if y is None else method(x, y, **params)
+
+
+def _fold_indices(est, x, train, test):
+    """Pairwise columns identify training samples in the same order as the targets."""
+    if not _pairwise_input_of(est):
+        return train, test
+    if isinstance(x, (list, tuple)):
+        square = all(_row_count(row) == len(x) for row in x)
+    else:
+        square = x.ndim == 2 and x.shape[0] == x.shape[1]
+    if not square:
+        raise ValueError("Expected a square pairwise matrix")
+    return np.ix_(train, train), np.ix_(test, train)
+
+
+_Scoring = str | Callable[..., float] | None
+_PREDICTION_METRICS = {
+    "accuracy": metrics.accuracy_score,
+    "balanced_accuracy": metrics.balanced_accuracy_score,
+    "matthews_corrcoef": metrics.matthews_corrcoef,
+    **{name + suffix: partial(metric, average=average)
+       for name, metric in (("precision", metrics.precision_score), ("recall", metrics.recall_score),
+                            ("f1", metrics.f1_score))
+       for average, suffix in (("binary", ""), ("macro", "_macro"), ("micro", "_micro"),
+                               ("weighted", "_weighted"))},
+    "r2": metrics.r2_score,
+    "explained_variance": metrics.explained_variance_score,
+    "neg_mean_absolute_error": metrics.mean_absolute_error,
+    "neg_mean_squared_error": metrics.mean_squared_error,
+    "neg_root_mean_squared_error": metrics.root_mean_squared_error,
+    "neg_mean_absolute_percentage_error": metrics.mean_absolute_percentage_error,
+    "neg_mean_poisson_deviance": metrics.mean_poisson_deviance,
+    "neg_mean_gamma_deviance": metrics.mean_gamma_deviance,
+}
+_RANKING_METRICS: dict[str, Callable[..., float]] = {
+    "average_precision": metrics.average_precision_score,
+    "roc_auc": metrics.roc_auc_score,
+}
+_PROBABILITY_LOSSES = {
+    "neg_log_loss": metrics.log_loss,
+    "neg_brier_score": metrics.brier_score_loss,
+}
+
+
+def _estimator_score(estimator, X, y=None, **params):
+    return _with_target(estimator.score, X, y, params)
+
+
+def _prediction_score(metric, sign, estimator, X, y, *, sample_weight=None):
+    return sign * metric(y, estimator.predict(X), sample_weight=sample_weight)
+
+
+def _probability_score(metric, estimator, X, y, *, sample_weight=None):
+    if _estimator_type_of(estimator) != "classifier" or not callable(getattr(estimator, "predict_proba", None)):
+        raise ValueError("Probability losses require a classifier with predict_proba")
+    classes = _label_array(estimator.classes_)
+    if classes.ndim != 1 or len(classes) < 2:
+        raise ValueError("Expected at least two fitted classes for a single target")
+    p = np.asarray(estimator.predict_proba(X))
+    if p.ndim != 2 or p.shape[1] != len(classes):
+        raise ValueError("Expected one probability column per fitted class")
+    # A validation fold need not contain every fitted class. Preserve the
+    # column mapping even for classifiers that expose a custom class order.
+    order = np.argsort(classes)
+    if not np.array_equal(order, np.arange(len(classes))):
+        classes, p = classes[order], p[:, order]
+    return -metric(y, p, labels=classes, sample_weight=sample_weight)
+
+
+def _ranking_score(metric, estimator, X, y, *, sample_weight=None):
+    classes = _label_array(getattr(estimator, "classes_", []))
+    if _estimator_type_of(estimator) != "classifier" or classes.shape != (2,):
+        raise ValueError("Ranking scores require a fitted binary classifier")
+    # AP's default positive label is 1, even when it is classes_[0].
+    if metric is metrics.average_precision_score:
+        pos = metrics._positive_index(classes, 1)
+    else:
+        pos = int(classes[1] > classes[0])
+    for method in ("decision_function", "predict_proba"):
+        if callable(getattr(estimator, method, None)):
+            response = _ThresholdClassifier._scores(estimator, X, method, pos)
+            return metric(y, response, sample_weight=sample_weight)
+    raise AttributeError("Ranking scores require decision_function or predict_proba")
+
+
+def _search_scorer(scoring, estimator):
+    if scoring is None:
+        if not hasattr(estimator, "score"):
+            raise TypeError("With scoring=None the estimator must provide a score method")
+        return _estimator_score
+    if callable(scoring):
+        return scoring
+    if isinstance(scoring, str) and scoring in _RANKING_METRICS:
+        return partial(_ranking_score, _RANKING_METRICS[scoring])
+    if isinstance(scoring, str) and scoring in _PROBABILITY_LOSSES:
+        return partial(_probability_score, _PROBABILITY_LOSSES[scoring])
+    if not isinstance(scoring, str) or scoring not in _PREDICTION_METRICS:
+        raise ValueError("Expected scoring=None, a scalar scorer or one of "
+                         + ", ".join((*_PREDICTION_METRICS, *_RANKING_METRICS, *_PROBABILITY_LOSSES)))
+    return partial(_prediction_score, _PREDICTION_METRICS[scoring], -1 if scoring.startswith("neg_") else 1)
+
+
+def _score_value(scorer, est, x, y, params):
+    result = scorer(est, x, **params) if y is None else scorer(est, x, y, **params)
+    if isinstance(result, np.ndarray) and result.size == 1:
+        result = result.item()
+    if not isinstance(result, numbers.Real):
+        raise ValueError("A search scorer must return a single real number")
+    return float(result)
+
+
+def _fit_score(est, x, y, train, test, routed, scorer, return_train):
     start = perf_counter()
-    est.fit(x[train], y[train])
-    # Count both row selections in fit time, but gather validation rows
-    # after fit so the two feature copies do not have to coexist.
-    x_test, y_test = x[test], y[test]
+    fit_idx, score_idx = _fold_indices(est, x, train, test)
+    x_train, y_train = _take_rows(x, fit_idx), _take_rows(y, train)
+    _with_target(est.fit, x_train, y_train, routed.fit(train))
+    if not return_train:
+        del x_train, y_train  # By default the two feature copies need not coexist.
+    x_test, y_test = _take_rows(x, score_idx), _take_rows(y, test)
+    score_params = routed.score(test)
     fitted = perf_counter()
-    score = float(est.score(x_test, y_test))
-    return score, fitted - start, perf_counter() - fitted
+    score = _score_value(scorer, est, x_test, y_test, score_params)
+    elapsed = perf_counter() - fitted
+    # Match the reference: score_time covers only the held-out score.
+    training = _score_value(scorer, est, x_train, y_train, routed.score(train)) if return_train else None
+    return score, training, fitted - start, elapsed
 
 
-class _BaseSearchCV(_Estimator):
+_Model = TypeVar("_Model")
+_Grid = TypeVar("_Grid", bound="GridSearchCV[Any]")
+_Random = TypeVar("_Random", bound="RandomizedSearchCV[Any]")
+_Space = Mapping[str, Any] | Iterable[Mapping[str, Any]]
+_Input = TypeVar("_Input", contravariant=True)
+_Output = TypeVar("_Output", covariant=True)
+
+
+# Each delegated method is optional. Infer its input and result separately
+# from the winning estimator, including estimators outside this package.
+class _Winner(Protocol[_Output]):
+    def _refitted(self) -> _Output: ...
+    def _response(self, name: str) -> Any: ...
+
+
+class _Classes(Protocol[_Output]):
+    @property
+    def classes_(self) -> _Output: ...
+
+
+class _Response(Protocol[_Input, _Output]):
+    def __call__(self, X: _Input) -> _Output: ...
+
+
+class _Predict(Protocol[_Input, _Output]):
+    def predict(self, X: _Input, /) -> _Output: ...
+
+
+class _Proba(Protocol[_Input, _Output]):
+    def predict_proba(self, X: _Input, /) -> _Output: ...
+
+
+class _LogProba(Protocol[_Input, _Output]):
+    def predict_log_proba(self, X: _Input, /) -> _Output: ...
+
+
+class _Decision(Protocol[_Input, _Output]):
+    def decision_function(self, X: _Input, /) -> _Output: ...
+
+
+class _BaseSearchCV(_Estimator, Generic[_Model]):
+    estimator: _Model
+    scoring: _Scoring = None  # Also the default for earlier pickles.
+    return_train_score: bool = False
+    scorer_: Callable[..., float]
+    multimetric_: bool
+    refit: bool
+    best_estimator_: _Model
+    best_params_: dict[str, Any]
+    best_index_: int
+    best_score_: float
+    n_splits_: int
+    refit_time_: float
+    cv_results_: dict[str, Any]
+
+    _sparse_input = property(lambda self: _tags_of(self.estimator).input_tags.sparse)
+    _pairwise_input = property(lambda self: _pairwise_input_of(self.estimator))
     _estimator_type = property(lambda self: _estimator_type_of(self.estimator))
-    _params = ("estimator", "cv", "refit")
+    _params: tuple[str, ...] = ("estimator", "cv", "refit")
 
     def _candidate(self, params):
         # A grid may replace a whole pipeline step. Keep the user's original
         # objects in the results, but fit fresh steps in every fold and refit.
         return _fresh_estimator(self.estimator).set_params(**_fresh_estimator(params))
 
-    def _evaluate(self, x, y, candidates, groups):
-        splits = _cv_splits(self.cv, x, y, classifier=_estimator_type_of(self.estimator) == "classifier",
-                            groups=groups)
+    def _evaluate(self, x, y, candidates, splits, routed, scorer):
         scores = np.empty((len(candidates), len(splits)))
+        train_scores = np.empty_like(scores) if self.return_train_score else None
         # Only scores need a column per fold. Reuse timing storage per row.
         times = np.empty((2, len(splits)))
         means = np.empty((2, len(candidates)))
         stds = np.empty_like(means)
         for i, params in enumerate(candidates):
             for j, (train, test) in enumerate(splits):
-                scores[i, j], times[0, j], times[1, j] = _fit_score(
-                    self._candidate(params), x, y, train, test)
+                scores[i, j], training, times[0, j], times[1, j] = _fit_score(
+                    self._candidate(params), x, y, train, test, routed, scorer, self.return_train_score)
+                if train_scores is not None:
+                    train_scores[i, j] = training
             means[:, i] = times.mean(axis=1)
             stds[:, i] = times.std(axis=1)
         results = dict(_parameter_columns(candidates))
@@ -212,35 +423,50 @@ class _BaseSearchCV(_Estimator):
         for i, key in enumerate(("fit_time", "score_time")):
             results[f"mean_{key}"] = means[i]
             results[f"std_{key}"] = stds[i]
-        for j, values in enumerate(scores.T):
-            results[f"split{j}_test_score"] = values
-        average = scores.mean(axis=1)
-        if not np.isfinite(average).all():
-            warnings.warn(f"One or more of the test scores are non-finite: {average}",
-                          UserWarning, stacklevel=4)
-        results["mean_test_score"] = average
-        results["std_test_score"] = scores.std(axis=1)
-        results["rank_test_score"] = _search_ranks(average)
+        for name, matrix in (("test", scores), ("train", train_scores)):
+            if matrix is None:
+                continue
+            for j, values in enumerate(matrix.T):
+                results[f"split{j}_{name}_score"] = values
+            average = matrix.mean(axis=1)
+            if not np.isfinite(average).all():
+                warnings.warn(f"One or more of the {name} scores are non-finite: {average}",
+                              UserWarning, stacklevel=4)
+            results[f"mean_{name}_score"] = average
+            results[f"std_{name}_score"] = matrix.std(axis=1)
+            if name == "test":
+                results["rank_test_score"] = _search_ranks(average)
         return results, len(splits)
 
-    def _run_search(self, X, y, candidates, groups):
-        x, y = np.asarray(X), np.asarray(y)
+    def _run_search(self, X, y, candidates, groups, fit_params):
+        if not isinstance(self.return_train_score, (bool, np.bool_)):
+            raise ValueError("return_train_score must be a boolean")
+        classifier = self._estimator_type == "classifier"
+        y = None if y is None else _indexable(y)
+        x = _search_input(X, y)
+        scorer = _search_scorer(self.scoring, self.estimator)
+        weight_target = getattr(self.estimator, "score") if self.scoring is None else scorer
+        routed = _SearchParams(weight_target, fit_params, _row_count(x))
         params = list(candidates)
         if not params:
             raise ValueError("Expected at least one candidate")
-        results, count = self._evaluate(x, y, params, groups)
+        x, splits = _search_splits(self.cv, x, y, classifier=classifier, groups=groups)
+        results, count = self._evaluate(x, y, params, splits, routed, scorer)
+        del splits  # Release explicit fold snapshots before refitting.
         # Select from the reported ranks, including the all-undefined tie.
         best = int(results["rank_test_score"].argmin())
         # Publish results only once the requested full-data fit succeeds.
         if self.refit:
             model = self._candidate(params[best])
             start = perf_counter()
-            model.fit(x, y)
+            _with_target(model.fit, x, y, routed.full)
             self.refit_time_ = perf_counter() - start
             self.best_estimator_ = model
         else:
             self.__dict__.pop("best_estimator_", None)
             self.__dict__.pop("refit_time_", None)
+        self.scorer_ = scorer
+        self.multimetric_ = False
         self.n_splits_ = count
         self.cv_results_ = results
         self.best_index_ = best
@@ -248,12 +474,25 @@ class _BaseSearchCV(_Estimator):
         self.best_score_ = results["mean_test_score"][best]
         return self
 
-    def _refitted(self):
+    def _refitted(self) -> _Model:
         if not self.refit:
             raise AttributeError("Prediction and scoring are unavailable with refit=False")
         if not hasattr(self, "best_estimator_"):
             raise _not_fitted()
         return self.best_estimator_
+
+    @property
+    def classes_(self: _Winner[_Classes[_Output]]) -> _Output:
+        return self._refitted().classes_
+
+    # Like Pipeline, search delegates the input width instead of storing it.
+    @property
+    def n_features_in_(self) -> int:  # type: ignore[override]
+        return getattr(self._refitted(), "n_features_in_")
+
+    @property
+    def feature_names_in_(self) -> NDArray[np.object_]:
+        return getattr(self._refitted(), "feature_names_in_")
 
     def _response(self, name):
         # Before fit the template determines availability, but calls must
@@ -261,18 +500,31 @@ class _BaseSearchCV(_Estimator):
         if not self.refit:
             raise AttributeError(f"{name} is unavailable with refit=False")
         getattr(getattr(self, "best_estimator_", self.estimator), name)
-        return lambda X: getattr(self._refitted(), name)(X)
+
+        @self._response_name(name)
+        def response(X):
+            return getattr(self._refitted(), name)(X)
+        return response
 
     @property
-    def predict(self):
+    def predict(self: _Winner[_Predict[_Input, _Output]]) -> _Response[_Input, _Output]:
         return self._response("predict")
 
     @property
-    def predict_proba(self):
+    def predict_proba(self: _Winner[_Proba[_Input, _Output]]) -> _Response[_Input, _Output]:
         return self._response("predict_proba")
 
-    def score(self, X, y):
-        return self._refitted().score(X, y)
+    @property
+    def predict_log_proba(self: _Winner[_LogProba[_Input, _Output]]) -> _Response[_Input, _Output]:
+        return self._response("predict_log_proba")
+
+    @property
+    def decision_function(self: _Winner[_Decision[_Input, _Output]]) -> _Response[_Input, _Output]:
+        return self._response("decision_function")
+
+    def score(self, X: _Rows, y: ArrayLike | None = None) -> float:
+        """Apply the fitted selection rule to the refitted winner."""
+        return _score_value(getattr(self, "scorer_", _estimator_score), self._refitted(), X, y, {})
 
 
 def _parameter_space(space, *, distributions=False):
@@ -303,18 +555,23 @@ def _grid_candidates(space):
             yield dict(zip(keys, values))
 
 
-class GridSearchCV(_BaseSearchCV):
-    """Exhaustive search over specified parameter values for an estimator."""
-    _params = ("estimator", "param_grid", "cv", "refit")
+class GridSearchCV(_BaseSearchCV[_Model]):
+    """Exhaustive search. Maximize one score, defaulting to estimator.score."""
+    _params = ("estimator", "param_grid", "scoring", "cv", "refit", "return_train_score")
 
-    def __init__(self, estimator, param_grid, *, cv=None, refit=True):
+    def __init__(self, estimator: _Model, param_grid: _Space, *, scoring: _Scoring = None,
+                 cv: Any = None, refit: bool = True, return_train_score: bool = False):
         self.estimator = estimator
         self.param_grid = param_grid
+        self.scoring = scoring
+        self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit
 
-    def fit(self, X, y, *, groups=None):
-        return self._run_search(X, y, _grid_candidates(self.param_grid), groups)
+    def fit(self: _Grid, X: _Rows, y: ArrayLike | None = None, *,
+            groups: ArrayLike | None = None, **fit_params: Any) -> _Grid:
+        """Split row-aligned fit arguments with X. Pass groups only to the splitter."""
+        return self._run_search(X, y, _grid_candidates(self.param_grid), groups, fit_params)
 
 
 def _sample_positions(size, count, random_state):
@@ -381,27 +638,96 @@ def _parameter_samples(space, n_iter, random_state):
         yield sample
 
 
-class RandomizedSearchCV(_BaseSearchCV):
+class RandomizedSearchCV(_BaseSearchCV[_Model]):
     """Sample finite grid positions once each, or draw with replacement if any value has ``rvs``."""
-    _params = ("estimator", "param_distributions", "n_iter", "cv", "refit", "random_state")
+    _params = ("estimator", "param_distributions", "n_iter", "scoring", "cv", "refit",
+               "random_state", "return_train_score")
 
-    def __init__(self, estimator, param_distributions, *, n_iter=10, cv=None, refit=True, random_state=None):
+    def __init__(self, estimator: _Model, param_distributions: _Space, *,
+                 n_iter: int | np.integer[Any] = 10, scoring: _Scoring = None,
+                 cv: Any = None, refit: bool = True,
+                 random_state: int | np.integer[Any] | np.random.RandomState | None = None,
+                 return_train_score: bool = False):
         self.estimator = estimator
         self.param_distributions = param_distributions
         self.n_iter = n_iter
+        self.scoring = scoring
+        self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit
         self.random_state = random_state
 
-    def fit(self, X, y, *, groups=None):
+    def fit(self: _Random, X: _Rows, y: ArrayLike | None = None, *,
+            groups: ArrayLike | None = None, **fit_params: Any) -> _Random:
+        """Split row-aligned fit arguments with X. Pass groups only to the splitter."""
         candidates = _parameter_samples(self.param_distributions, _integer(self.n_iter, "n_iter", 1),
                                         self.random_state)
-        return self._run_search(X, y, candidates, groups)
+        return self._run_search(X, y, candidates, groups, fit_params)
 
 
-class FixedThresholdClassifier(_Classifier, _Estimator):
-    """Threshold a binary probability (default 0.5) or signed margin (default 0)."""
+class _ThresholdClassifier(_Classifier):
     _sparse_input = property(lambda self: _tags_of(self.estimator).input_tags.sparse)
+    _pairwise_input = property(lambda self: _pairwise_input_of(self.estimator))
+
+    def __sklearn_tags__(self):
+        tags = super().__sklearn_tags__()
+        tags.classifier_tags.multi_class = False
+        return tags
+
+    @property
+    def _delegate(self):
+        if not hasattr(self, "estimator_"):
+            raise _not_fitted()
+        return self.estimator_
+
+    @property
+    def classes_(self):
+        return self._delegate.classes_
+
+    @property
+    def n_features_in_(self):
+        return self._delegate.n_features_in_
+
+    def _response(self, name):
+        getattr(getattr(self, "estimator_", self.estimator), name)
+
+        @self._response_name(name)
+        def response(X):
+            return getattr(self._delegate, name)(X)
+        return response
+
+    @property
+    def predict_proba(self):
+        return self._response("predict_proba")
+
+    @property
+    def predict_log_proba(self):
+        return self._response("predict_log_proba")
+
+    @property
+    def decision_function(self):
+        return self._response("decision_function")
+
+    def _response_method(self, model):
+        method = self.response_method
+        if method == "auto":
+            method = "predict_proba" if hasattr(model, "predict_proba") else "decision_function"
+        if method not in ("predict_proba", "decision_function"):
+            raise ValueError("Expected response_method='auto', 'predict_proba' or 'decision_function'")
+        if not hasattr(model, method):
+            raise AttributeError(f"{type(model).__name__} has no {method}")
+        return method
+
+    @staticmethod
+    def _scores(model, X, method, pos=1):
+        if method == "predict_proba":
+            return model.predict_proba(X)[:, pos]
+        margin = model.decision_function(X)
+        return margin if pos == 1 else -margin
+
+
+class FixedThresholdClassifier(_ThresholdClassifier):
+    """Threshold a binary probability (default 0.5) or signed margin (default 0)."""
     _params = ("estimator", "threshold", "pos_label", "response_method")
 
     def __init__(self, estimator, *, threshold="auto", pos_label=None, response_method="auto"):
@@ -415,26 +741,6 @@ class FixedThresholdClassifier(_Classifier, _Estimator):
         # A fitted classifier may also be wrapped directly, without refitting.
         return getattr(self, "estimator_", self.estimator)
 
-    @property
-    def classes_(self):
-        return self._delegate.classes_
-
-    @property
-    def n_features_in_(self):
-        return self._delegate.n_features_in_
-
-    @property
-    def predict_proba(self):
-        return self._delegate.predict_proba
-
-    @property
-    def predict_log_proba(self):
-        return self._delegate.predict_log_proba
-
-    @property
-    def decision_function(self):
-        return self._delegate.decision_function
-
     def _positive(self, classes):
         if len(classes) != 2:
             raise ValueError("FixedThresholdClassifier supports binary classification only")
@@ -446,13 +752,7 @@ class FixedThresholdClassifier(_Classifier, _Estimator):
         return int(matches[0])
 
     def _rule(self, model):
-        method = self.response_method
-        if method == "auto":
-            method = "predict_proba" if hasattr(model, "predict_proba") else "decision_function"
-        if method not in ("predict_proba", "decision_function"):
-            raise ValueError("Expected response_method='auto', 'predict_proba' or 'decision_function'")
-        if not hasattr(model, method):
-            raise AttributeError(f"{type(model).__name__} has no {method}")
+        method = self._response_method(model)
         if self.threshold == "auto":
             return method, 0.5 if method == "predict_proba" else 0.
         if not isinstance(self.threshold, numbers.Real):
@@ -475,97 +775,189 @@ class FixedThresholdClassifier(_Classifier, _Estimator):
             raise _not_fitted()
         pos = self._positive(self.classes_)
         method, threshold = self._rule(self._delegate)
-        if method == "predict_proba":
-            scores = self.predict_proba(X)[:, pos]
-        else:
-            scores = self.decision_function(X)
-            if pos == 0:
-                scores = -scores
+        scores = self._scores(self._delegate, X, method, pos)
         return np.where(scores >= threshold, self.classes_[pos], self.classes_[1 - pos])
 
 
-class TunedThresholdClassifierCV(_Classifier, _Estimator):
-    """Tune a probability threshold by averaging validation fold scores.
+# Every finite binary64 score is an integer multiple of 2**-1074.
+_CUTOFF_SCALE = 1 << 1074
+
+
+def _add_cutoff_scores(total, scores):
+    if isinstance(total, np.ndarray):
+        # Keep the usual floating-point mean for the bounded built-in metrics.
+        total += scores
+        return
+    # Signed validation scores can cancel after a large or overflowing prefix.
+    for i, value in enumerate(scores):
+        numerator, denominator = value.as_integer_ratio()
+        total[i] += numerator << (_CUTOFF_SCALE.bit_length() - denominator.bit_length())
+
+
+def _common_units(*values):
+    """Express binary64 inputs as integers over their largest denominator."""
+    ratios = [value.as_integer_ratio() for value in values]
+    scale = max(d for _, d in ratios)  # All denominators are powers of two.
+    return [n * (scale // d) for n, d in ratios], scale
+
+
+def _cutoff_grid(lo, hi, count):
+    lo, hi = float(lo), float(hi)
+    if not math.isfinite(lo) or not math.isfinite(hi):
+        raise ValueError("Expected finite responses for threshold tuning")
+    if math.isfinite(hi - lo):
+        # linspace replaces the final step with hi even if that step overflows.
+        with np.errstate(over="ignore", under="ignore"):
+            if np.isclose(lo, hi):
+                raise ValueError("Cannot optimize the decision threshold with constant predictions")
+            return np.linspace(lo, hi, count)
+    # The endpoints are finite but their difference is not representable.
+    (a, b), scale = _common_units(lo, hi)
+    steps = count - 1
+    return np.fromiter((((steps - i) * a + i * b) / (steps * scale) for i in range(count)),
+                       float, count=count)
+
+
+def _interpolate_cutoffs(grid, knots, scores):
+    """Extend endpoint scores and round each interior score just once."""
+    if np.array_equal(grid, knots) and np.all(knots[1:] > knots[:-1]):
+        return scores
+    # Equality selects the last occurrence of a repeated knot.
+    right = knots.searchsorted(grid, side="right")
+    left = np.maximum(right - 1, 0)
+    right = np.minimum(right, len(knots) - 1)
+    values = scores[left]
+    between = (grid > knots[left]) & (values != scores[right])
+    for i in np.flatnonzero(between):
+        lo, hi = left[i], right[i]
+        # Even a finite rounded slope can erase a small winning score.
+        # The common coordinate scale cancels in the weighted average.
+        (a, t, b), _ = _common_units(knots[lo], grid[i], knots[hi])
+        (x, y), scale = _common_units(scores[lo], scores[hi])
+        values[i] = ((b - t) * x + (t - a) * y) / ((b - a) * scale)
+    return values
+
+
+class TunedThresholdClassifierCV(_ThresholdClassifier):
+    """Tune a probability or margin cutoff by averaging validation fold scores.
 
     Explicit thresholds are scored in the supplied order; the first maximum
     wins a tie. An integer requests interpolated, fold-specific grids.
+    Set store_cv_results=True to retain the thresholds and their mean scores.
+    Use cv="prefit", refit=False to tune a fitted model on a separate holdout.
     """
-    _params = ("estimator", "scoring", "cv", "thresholds", "refit")
+    _params = ("estimator", "scoring", "response_method", "thresholds", "cv", "refit", "store_cv_results")
 
-    def __init__(self, estimator, *, scoring="balanced_accuracy", cv=None, thresholds=100, refit=True):
+    def __init__(self, estimator, *, scoring="balanced_accuracy", response_method="auto",
+                 thresholds=100, cv=None, refit=True, store_cv_results=False):
         self.estimator = estimator
         self.scoring = scoring
-        self.cv = cv
+        self.response_method = response_method
         self.thresholds = thresholds
+        self.cv = cv
         self.refit = refit
+        self.store_cv_results = store_cv_results
 
     def _score_fn(self, positive):
         if callable(self.scoring):
             return self.scoring
-        if self.scoring == "accuracy":
-            return metrics.accuracy_score
-        if self.scoring == "balanced_accuracy":
-            return metrics.balanced_accuracy_score
+        if self.scoring in ("accuracy", "balanced_accuracy", "matthews_corrcoef"):
+            return _PREDICTION_METRICS[self.scoring]
         if self.scoring == "f1":
             return lambda yt, yp: metrics.f1_score(yt, yp, pos_label=positive)
         raise ValueError(f"Unsupported scoring: {self.scoring}")
 
     def fit(self, X, y, *, groups=None):
-        x = np.asarray(X)
         y_arr = np.asarray(y)
         classes, _ = self._labels(y_arr)
-        if len(classes) != 2:
-            raise ValueError("TunedThresholdClassifierCV supports binary classification only")
-        splits = _cv_splits(self.cv, x, y_arr, classifier=True, groups=groups)
-        if not splits:
-            raise ValueError("Expected at least one validation split")
-        if not self.refit and len(splits) > 1:
-            raise ValueError("When cv has several folds, refit cannot be False.")
+        if not isinstance(self.store_cv_results, (bool, np.bool_)):
+            raise ValueError("store_cv_results must be a boolean")
+        x = _search_input(X, y_arr)
+        if isinstance(self.cv, str) and self.cv == "prefit":
+            if self.refit:
+                raise ValueError("When cv='prefit', refit cannot be True.")
+            if groups is not None:
+                raise ValueError("groups requires a cv splitter with a split method")
+            if not hasattr(self.estimator, "classes_"):
+                raise _not_fitted()
+            known = np.asarray(self.estimator.classes_)
+            if known.shape != (2,) or not classes.size or not np.isin(classes, known).all():
+                raise ValueError("Expected holdout labels from the fitted binary classifier")
+            classes = known
+            splits = [(None, slice(None))]
+        else:
+            if len(classes) != 2:
+                raise ValueError("TunedThresholdClassifierCV supports binary classification only")
+            x, splits = _search_splits(self.cv, x, y_arr, classifier=True, groups=groups)
+            if not self.refit and len(splits) > 1:
+                raise ValueError("When cv has several folds, refit cannot be False.")
+        method = self._response_method(self.estimator)
         score_fn = self._score_fn(classes[1])
+        custom = callable(self.scoring)
         automatic = isinstance(self.thresholds, numbers.Integral)
         if automatic:
             count = _integer(self.thresholds, "thresholds", 2)
             curves = []
         else:
-            grid = np.asarray(self.thresholds, dtype=np.float64)
+            grid = np.array(self.thresholds, dtype=np.float64, copy=True)
             if grid.ndim != 1 or grid.size < 2 or not np.isfinite(grid).all():
                 raise ValueError("Expected at least two finite thresholds")
-            total = np.zeros_like(grid)
+            count = len(grid)
+        total = [0] * count if custom else np.zeros(count)
 
         # Unlike stacking, holdouts may omit rows or reuse them across folds.
         for train, test in splits:
-            m = _fresh_estimator(self.estimator).fit(x[train], y_arr[train])
-            if len(m.classes_) != 2:
-                raise ValueError("Each training fold must contain both classes")
-            prob = m.predict_proba(x[test])[:, 1]
+            if train is None:
+                m, held_x = self.estimator, x
+            else:
+                fit_idx, score_idx = _fold_indices(self.estimator, x, train, test)
+                m = _fresh_estimator(self.estimator).fit(_take_rows(x, fit_idx), y_arr[train])
+                if len(m.classes_) != 2:
+                    raise ValueError("Each training fold must contain both classes")
+                held_x = _take_rows(x, score_idx)
+            response = self._scores(m, held_x, method)
             if automatic:
-                grid = np.linspace(prob.min(), prob.max(), count)
-                if np.isclose(grid[0], grid[-1]):
-                    raise ValueError("Cannot optimize the decision threshold with constant predictions")
+                grid = _cutoff_grid(response.min(), response.max(), count)
             held_out = y_arr[test]
-            scores = [score_fn(held_out, np.where(prob >= t, classes[1], classes[0])) for t in grid]
+            scores = np.empty(count)
+            if custom:
+                response = response.copy()
+            for i, t in enumerate(grid):
+                predicted = np.where(response >= t, m.classes_[1], m.classes_[0])
+                value = score_fn(held_out.copy() if custom else held_out, predicted)
+                if custom and (np.ndim(value) or not math.isfinite(value)):
+                    raise ValueError("Expected one finite validation score per threshold")
+                # A callback can return the same scalar buffer on every call.
+                scores[i] = value
             if automatic:
                 curves.append((grid, scores))
             else:
                 # Explicit cutoffs are already aligned. Interpolating them
                 # would assume increasing order and corrupt descending grids.
-                total += scores
+                _add_cutoff_scores(total, scores)
 
         if automatic:
-            grid = np.linspace(min(g[0] for g, _ in curves), max(g[-1] for g, _ in curves), count)
-            mean = np.mean([np.interp(grid, g, scores) for g, scores in curves], axis=0)
+            grid = _cutoff_grid(min(g[0] for g, _ in curves), max(g[-1] for g, _ in curves), count)
+            for knots, scores in curves:
+                _add_cutoff_scores(total, _interpolate_cutoffs(grid, knots, scores))
+        if custom:
+            divisor = len(splits) * _CUTOFF_SCALE
+            mean = np.fromiter((value / divisor for value in total), float, count=count)
         else:
             mean = total / len(splits)
         best = np.argmax(mean)
+        results = {"thresholds": grid.copy(), "scores": mean} if self.store_cv_results else None
         self.estimator_ = _fresh_estimator(self.estimator).fit(x, y_arr) if self.refit else m
-        self.classes_ = classes
+        # A learned cutoff is meaningful only on the scale used to tune it.
+        self._fitted_response = method
         self.best_threshold_ = float(grid[best])
         self.best_score_ = float(mean[best])
+        if results is None:
+            self.__dict__.pop("cv_results_", None)
+        else:
+            self.cv_results_ = results
         return self
 
-    def predict_proba(self, X):
-        return self.estimator_.predict_proba(X)
-
     def predict(self, X):
-        pos_score = self.predict_proba(X)[:, 1]
+        pos_score = self._scores(self._delegate, X, self._fitted_response)
         return np.where(pos_score >= self.best_threshold_, self.classes_[1], self.classes_[0])

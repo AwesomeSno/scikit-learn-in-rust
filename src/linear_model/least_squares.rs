@@ -1,5 +1,5 @@
-//! Weighted least squares for full data or a selection of rows. Use one
-//! thin SVD for all dense targets; for CSR, apply the centered design and
+//! Weighted least squares for full data or a selection of rows. Share a
+//! thin SVD across dense targets; for CSR, apply the centered design and
 //! its transpose without storing the centered matrix.
 use super::{LinearModel, SolverStop};
 use crate::{
@@ -7,8 +7,103 @@ use crate::{
     csr::Features,
     sample_weight::{self, Rules},
 };
-use nalgebra::DMatrix;
-use ndarray::ArrayView2;
+use nalgebra::{DMatrix, Dyn, linalg::SVD};
+use ndarray::{ArrayView2, Zip};
+
+mod positive;
+
+fn weighted_delta(root: f64, value: f64, mean: f64) -> f64 {
+    // An excluded row must not overflow even when value - mean would.
+    if root == 0. {
+        0.
+    } else {
+        root * (value - mean)
+    }
+}
+
+fn dense_solve(
+    design: impl Fn() -> DMatrix<f64>,
+    mut b: DMatrix<f64>,
+    tol: f64,
+    damp: f64,
+) -> Result<DMatrix<f64>> {
+    let a = design();
+    if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
+        return Err("weighted centering overflow");
+    }
+    let (n, p) = a.shape();
+    let svd = a.svd(true, true);
+    let scale = svd.singular_values.max();
+    let roundoff = f64::EPSILON * n.max(p) as f64;
+    // A computed numerical zero can otherwise produce an arbitrary null
+    // component when damping is small. Omit it only if Ridge would retain
+    // at most a roundoff fraction of its signal (s² / (s² + damp²)).
+    let negligible = (scale * roundoff).min(damp * roundoff.sqrt());
+    let solve = |svd: SVD<f64, Dyn, Dyn>, rhs: &DMatrix<f64>| {
+        if damp == 0. {
+            return svd.solve(rhs, tol * scale);
+        }
+        let mut projected = svd.u.unwrap().tr_mul(rhs);
+        for (i, &s) in svd.singular_values.iter().enumerate() {
+            if s <= negligible {
+                projected.row_mut(i).fill(0.);
+            } else {
+                let norm = s.hypot(damp);
+                projected.row_mut(i).scale_mut((s / norm) / norm);
+            }
+        }
+        Ok(svd.v_t.unwrap().tr_mul(&projected))
+    };
+    // With dependent columns the bidiagonal SVD can lose accuracy in the
+    // *retained* vectors as it deflates a numerical zero. A small singular
+    // value alone is not a reason to truncate a regularized solution.
+    let cutoff = if damp == 0. {
+        roundoff.min(tol)
+    } else {
+        roundoff
+    };
+    let rank = svd.rank(scale * cutoff);
+    // Allow the stationarity error from the directions actually dropped
+    // by `solve`. Using the user cutoff itself can hide inaccurate large
+    // singular vectors when only a numerical zero was discarded.
+    let dropped = if damp == 0. {
+        svd.singular_values
+            .iter()
+            .copied()
+            .find(|&s| s <= tol * scale)
+            .unwrap_or(0.)
+    } else {
+        0.
+    };
+    let solution = solve(svd, &b)?;
+    if rank == 0 || rank == n.min(p) {
+        return Ok(solution);
+    }
+    // Rebuild A only after dropping U. Test stationarity in the original
+    // coordinates; for least squares allow for the requested SVD cutoff.
+    let a = design();
+    let gradient = a.tr_mul(&(&a * &solution - &b)) + (&solution * damp) * damp;
+    let bound = 8. * roundoff * scale + dropped;
+    if gradient
+        .column_iter()
+        .zip(b.column_iter())
+        .all(|(g, target)| g.amax() <= bound * target.norm())
+    {
+        return Ok(solution);
+    }
+    // Reduce to R without explicitly forming Q. Drop roundoff rows only
+    // when the penalty already damps directions at that scale.
+    let qr = a.col_piv_qr();
+    qr.q_tr_mul(&mut b);
+    let permutation = qr.p().clone();
+    let mut r = qr.unpack_r();
+    if damp == 0. || negligible >= scale * cutoff {
+        r.resize_vertically_mut(rank, 0.);
+    }
+    b.resize_vertically_mut(r.nrows(), 0.);
+    permutation.inv_permute_columns(&mut r);
+    solve(r.svd(true, true), &b)
+}
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -19,6 +114,14 @@ pub struct MultiLinearModel {
 }
 
 impl MultiLinearModel {
+    pub(super) fn from_centered(coef: Matrix, mx: &Vector, my: Vector) -> Result<Self> {
+        let intercept = my - coef.dot(mx);
+        if coef.iter().chain(&intercept).any(|v| !v.is_finite()) {
+            return Err("nonfinite least-squares fit");
+        }
+        Ok(Self { coef, intercept })
+    }
+
     pub fn predict<'a>(&self, x: impl Into<Features<'a>>) -> Result<Matrix> {
         predict(x.into(), &self.coef, &self.intercept)
     }
@@ -38,6 +141,9 @@ pub(super) fn predict(x: Features<'_>, coef: &Matrix, intercept: &Vector) -> Res
     }
     x.validate(|_| true)?;
     let mut z = match x {
+        #[cfg(target_os = "macos")]
+        Features::Dense(a) => crate::accelerate::score_product(a, coef),
+        #[cfg(not(target_os = "macos"))]
         Features::Dense(a) => a.dot(&coef.t()),
         Features::Sparse(a) => a.dot_transposed(coef),
     };
@@ -136,6 +242,23 @@ pub(super) struct Centering {
     pub scale: f64,
 }
 
+// Match the weighted loop's first-row offset and summation order without
+// constructing two views per observation. The caller supplies contiguous rows.
+fn dense_mean(values: &[f64], width: usize) -> Vector {
+    let base = &values[..width];
+    let mut sums = vec![0.; width];
+    for row in values.chunks_exact(width) {
+        for ((s, &x), &b) in sums.iter_mut().zip(row).zip(base) {
+            *s += x - b;
+        }
+    }
+    let n = (values.len() / width) as f64;
+    for (s, &b) in sums.iter_mut().zip(base) {
+        *s = *s / n + b;
+    }
+    Vector::from_vec(sums)
+}
+
 impl<'a> RegressionData<'a> {
     pub fn new(
         x: Features<'a>,
@@ -143,11 +266,36 @@ impl<'a> RegressionData<'a> {
         weights: Option<&'a Vector>,
     ) -> Result<Self> {
         x.validate(|_| true)?;
-        if y.is_empty() || x.shape().0 != y.nrows() || y.iter().any(|v| !v.is_finite()) {
+        if y.is_empty() || x.shape().0 != y.nrows() || !crate::finite_matrix(y) {
             return Err("expected one finite target row per sample");
         }
         sample_weight::check(weights, y.nrows(), Rules::POSITIVE)?;
         Ok(Self { x, y, weights })
+    }
+
+    pub fn center_all(&self, intercept: bool) -> Result<Centering> {
+        let (n, p) = self.x.shape();
+        if self.weights.is_none()
+            && let Features::Dense(x) = self.x
+            && let (Some(x), Some(y)) = (x.as_slice(), self.y.as_slice())
+        {
+            let k = self.y.ncols();
+            let (mx, my) = if intercept {
+                (dense_mean(x, p), dense_mean(y, k))
+            } else {
+                (Vector::zeros(p), Vector::zeros(k))
+            };
+            if mx.iter().chain(&my).any(|v| !v.is_finite()) {
+                return Err("weighted centering overflow");
+            }
+            return Ok(Centering {
+                root: Vector::ones(n),
+                mx,
+                my,
+                scale: 1.,
+            });
+        }
+        self.center(&(0..n).collect::<Vec<_>>(), intercept)
     }
 
     pub fn center(&self, rows: &[usize], intercept: bool) -> Result<Centering> {
@@ -169,9 +317,10 @@ impl<'a> RegressionData<'a> {
                 }
                 match self.x {
                     Features::Dense(x) => {
-                        for ((m, &v), &base) in mx.iter_mut().zip(x.row(i)).zip(x.row(first)) {
-                            *m += w * (v - base);
-                        }
+                        Zip::from(&mut mx)
+                            .and(x.row(i))
+                            .and(x.row(first))
+                            .for_each(|m, &v, &base| *m += w * (v - base));
                     }
                     Features::Sparse(x) => {
                         for (j, v) in x.row(i) {
@@ -179,9 +328,10 @@ impl<'a> RegressionData<'a> {
                         }
                     }
                 }
-                for j in 0..k {
-                    my[j] += w * (self.y[[i, j]] - self.y[[first, j]]);
-                }
+                Zip::from(&mut my)
+                    .and(self.y.row(i))
+                    .and(self.y.row(first))
+                    .for_each(|m, &v, &base| *m += w * (v - base));
             }
             mx /= mass;
             my /= mass;
@@ -239,38 +389,14 @@ impl<'a> RegressionData<'a> {
         if !damp.is_finite() {
             return Err("ridge penalty overflow; rescale weights");
         }
-        let centered = |i: usize, j: usize| {
-            if root[i] == 0. {
-                0.
-            } else {
-                root[i] * (self.y[[rows[i], j]] - my[j])
-            }
-        };
+        let centered = |i: usize, j: usize| weighted_delta(root[i], self.y[[rows[i], j]], my[j]);
         let mut reports = Vec::new();
         let coef = match self.x {
             Features::Dense(x) => {
-                let a = DMatrix::from_fn(n, p, |i, j| {
-                    if root[i] == 0. {
-                        0.
-                    } else {
-                        root[i] * (x[[rows[i], j]] - mx[j])
-                    }
-                });
-                let b = DMatrix::from_fn(n, k, centered);
-                if a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
-                    return Err("weighted centering overflow");
-                }
-                let svd = a.svd(true, true);
-                let solution = if damp == 0. {
-                    svd.solve(&b, tol * svd.singular_values.max())?
-                } else {
-                    let mut projected = svd.u.unwrap().tr_mul(&b);
-                    for (i, &s) in svd.singular_values.iter().enumerate() {
-                        let norm = s.hypot(damp);
-                        projected.row_mut(i).scale_mut((s / norm) / norm);
-                    }
-                    svd.v_t.unwrap().tr_mul(&projected)
+                let design = || {
+                    DMatrix::from_fn(n, p, |i, j| weighted_delta(root[i], x[[rows[i], j]], mx[j]))
                 };
+                let solution = dense_solve(design, DMatrix::from_fn(n, k, centered), tol, damp)?;
                 Matrix::from_shape_fn((k, p), |(i, j)| solution[(j, i)])
             }
             Features::Sparse(x) => {
@@ -324,11 +450,7 @@ impl<'a> RegressionData<'a> {
                 coef
             }
         };
-        let intercept = my - coef.dot(&mx);
-        if coef.iter().chain(&intercept).any(|v| !v.is_finite()) {
-            return Err("nonfinite least-squares fit");
-        }
-        Ok((MultiLinearModel { coef, intercept }, reports))
+        Ok((MultiLinearModel::from_centered(coef, &mx, my)?, reports))
     }
 }
 

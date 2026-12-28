@@ -2,6 +2,7 @@
 from importlib.util import find_spec
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from . import _native
 from ._base import _Estimator, _array, _features, _integer, _not_fitted, _seed, _unpack
@@ -18,7 +19,7 @@ def _metric(name, params, p=2):
 class ClassicalMDS(_Estimator):
     """Principal coordinates from a double-centered dissimilarity matrix."""
     _transformer = False
-    _params = ("n_components", "metric", "metric_params")
+    _params: tuple[str, ...] = ("n_components", "metric", "metric_params")
 
     def __init__(self, n_components=2, *, metric="euclidean", metric_params=None):
         self.n_components, self.metric, self.metric_params = n_components, metric, metric_params
@@ -80,6 +81,8 @@ def smacof(dissimilarities, *, metric=True, n_components=2, init=None, n_init=1,
 
 
 class _NeighborhoodMap(_Estimator):
+    embedding_: NDArray[np.float64]
+
     def fit(self, X, y=None):
         x = _features(X)
         model = self._train(x, _integer(self.n_components, "n_components", 1))
@@ -91,6 +94,11 @@ class _NeighborhoodMap(_Estimator):
 
     def transform(self, X):
         return self._fitted().transform(_features(X))
+
+    def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
+        """Label the coordinates learned from the training neighborhood graph."""
+        self._fitted()
+        return self._prefixed_names(input_features, self.embedding_.shape[1])
 
 
 class Isomap(_NeighborhoodMap):

@@ -1,4 +1,53 @@
 {
+  "operation_reports": [
+    "docs/reliability/runs/operations-e9d996c.json",
+    "docs/reliability/runs/operations-f5f2ec3.json",
+    "docs/reliability/runs/operations-6da7e9b.json",
+    "docs/reliability/runs/operations-f128103.json",
+    "docs/reliability/runs/operations-fc56490.json",
+    "docs/reliability/runs/operations-a8136a9.json",
+    "docs/reliability/runs/operations-4b44bc8.json",
+    "docs/reliability/runs/operations-e246193.json",
+    "docs/reliability/runs/operations-5d5d67c.json",
+    "docs/reliability/runs/operations-07f7910.json",
+    "docs/reliability/runs/operations-327ad62.json",
+    "docs/reliability/runs/operations-a818efc.json",
+    "docs/reliability/runs/operations-d4599b3.json",
+    "docs/reliability/runs/operations-ab7a597.json",
+    "docs/reliability/runs/operations-dc69065.json",
+    "docs/reliability/runs/operations-ab9c0a3.json",
+    "docs/reliability/runs/operations-d5a4ec1.json",
+    "docs/reliability/runs/operations-69aa35b.json",
+    "docs/reliability/runs/operations-e91f7e1.json",
+    "docs/reliability/runs/operations-f9bf942.json"
+  ],
+  "forest_replay": {
+    "revision": "17c5f355b98d85678710a723c7c01be61be653fc",
+    "report": "docs/profiles/forest-votes.json",
+    "report_sha256": "a79b9beaf9ef87dc219f7d67bfdd6d4073f4b4d01b34d3acfa698fe89466a2c3",
+    "compare_with": [
+      "e9d996c79b9410a6b3423e4ffbb78a7423101041",
+      "f5f2ec356c249b06512407ee8fde691e4dd54a2c",
+      "6da7e9b02f65414248f2321ae12752e364d7f34b",
+      "f128103954fcf58061c718e7f035d56b39796881",
+      "fc56490e75005066e199e13e0a3a52142ad15312",
+      "a8136a907c1358f932828f9160bd1a6297510cea",
+      "4b44bc8a3fbda0bc877bbcf4bbf9dde73bd24a4a",
+      "e2461938dde54b1fafeee365f8c878329c47eb9f",
+      "5d5d67cedeb8ee33185d80ad6e010a8d5e8c7310",
+      "07f79102cc5d9eb961340d359872ca5912312d66",
+      "327ad628f992d953a780c52cdebdb03f9be8b4c3",
+      "a818efcc6a491fa5d2b91a9366acf6db5fc7bb3c",
+      "d4599b3db829132a697833c20eff1318a5bdd713",
+      "ab7a597c6d4076a5ef7693f9497e3b550036cbb2",
+      "dc690657623c59dff0b0d4eb027859b69b3f4697",
+      "ab9c0a3ac2d02b77472eb2f8c7d42f262de38682",
+      "d5a4ec1ab57f975635ae519a71b9c8d58b39be4a",
+      "69aa35bc795b72db9ed54843d2be8f37c4cf933f",
+      "e91f7e1fec83c6ac0247df476a764fdf5f07e6fa",
+      "f9bf9427caf20fa7ae1339d04da42f3f680b8a7e"
+    ]
+  },
   "estimators": [
     {
       "checks": [
@@ -91,6 +140,11 @@
           "name": "neighborhood_balance",
           "path": "proofs/Neighbors.lean",
           "scope": "For integer weights summing to zero, the neighborhood meets a threshold exactly when the complement sums to at most its negative. Membership is given."
+        },
+        {
+          "name": "radius_strict_gap",
+          "path": "proofs/Neighbors.lean",
+          "scope": "For integer coordinates, neighbors agree on which side of the radius their magnitudes occupy if the gap between the two sides strictly exceeds the radius."
         }
       ],
       "checks": [
@@ -703,6 +757,13 @@
       ]
     },
     {
+      "module": "ensemble",
+      "name": "RandomForestClassifier",
+      "tests": [
+        "benchmarks/tests/forest_reference/classification.rs"
+      ]
+    },
+    {
       "benchmarks": [
         {
           "case": "forest"
@@ -894,14 +955,49 @@
     },
     {
       "module": "feature_extraction",
+      "name": "CountVectorizer",
+      "source": ["src/feature_extraction/text.rs", "bindings/src/features/vocabulary.rs", "python/sklearn_rust/feature_extraction.py"],
+      "tests": ["tests/text_state.rs", "tests/test_text.py", "tests/test_text_restart.py", "tests/test_sparse_centroid.py", "tests/test_vocabulary.py", "benchmarks/examples/encoder_suite.rs", "benchmarks/tests/text_restart_reference.rs", "benchmarks/tests/text_restart_reference/vocabulary.rs"],
+      "theorems": [
+        {
+          "name": "binary_budget_flip",
+          "path": "proofs/Baselines.lean",
+          "scope": "Two terms, one column, natural counts. If blue occurs in more documents, red wins by count exactly when its advantage in repeated mentions exceeds that deficit."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference text_restart_reference",
+          "date": "2026-12-17",
+          "options": "Compare the one-pass Rust counter with CountVectorizer on training and 8,193 held-out notes. Exact names, CSR offsets, indices and counts for pruned words, binary padded character windows and a fixed order with one unseen term.",
+          "report": "docs/reliability/runs/vocabulary-62131dc.txt",
+          "samples": 32768,
+          "status": "passed",
+          "test": "vocabulary::filters_and_declared_columns_preserve_both_splits",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "feature_extraction",
       "name": "DictVectorizer",
-      "source": ["src/feature_extraction.rs", "bindings/src/features.rs", "python/sklearn_rust/feature_extraction.py"],
-      "tests": ["tests/features.rs", "tests/test_text.py", "benchmarks/tests/dictionary_reference.rs"],
+      "source": ["src/feature_extraction/dictionary.rs", "bindings/src/features/dictionary.rs", "python/sklearn_rust/feature_extraction.py"],
+      "tests": ["tests/features.rs", "tests/dict_vectorizer.rs", "tests/test_text.py", "tests/test_dict_vectorizer.py", "benchmarks/examples/encoder_suite.rs", "benchmarks/pipeline_types.py", "benchmarks/tests/dictionary_reference.rs"],
       "theorems": [
         {
           "name": "dictionary_known_entries",
           "path": "proofs/Baselines.lean",
           "scope": "When column names invert the training index, decoding stored entries recovers exactly the known key-value pairs in order. Values can include zero."
+        },
+        {
+          "name": "dictionary_selected_nonzero",
+          "path": "proofs/Baselines.lean",
+          "scope": "For integer readings, if each selected slot preserves its key and value, reading the compact columns in the requested order and dropping zeros recovers exactly the selected nonzero readings."
+        },
+        {
+          "name": "dictionary_unsigned_sum",
+          "path": "proofs/Baselines.lean",
+          "scope": "For nonnegative integer contributions to a single column, reducing the running sum modulo the unsigned range at each addition agrees with reducing the total once."
         }
       ],
       "checks": [
@@ -913,6 +1009,138 @@
           "samples": 32768,
           "status": "passed",
           "test": "dictionary_preserves_known_entries_including_signed_zero",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        },
+        {
+          "command": "cargo xtask reference dictionary_reference",
+          "date": "2026-12-17",
+          "options": "Learn 32,768 keys from one mapping. Keep columns 32,767 and 0 in that order. On 16,385 held-out mappings compare both dense columns, the coordinates and bits of 16,384 stored entries (including negative zeros), and 12,288 decoded nonzero readings.",
+          "report": "docs/reliability/runs/dictionary-18fd7e3.txt",
+          "samples": 1,
+          "status": "passed",
+          "test": "selected_readings_round_trip_without_a_full_width_dense_matrix",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "feature_extraction",
+      "name": "FeatureHasher",
+      "source": ["src/feature_extraction/hashing.rs", "bindings/src/features/hashing.rs", "python/sklearn_rust/feature_extraction.py"],
+      "tests": ["tests/features.rs", "tests/test_feature_hasher.py", "benchmarks/examples/encoder_suite.rs", "benchmarks/tests/hashing_reference.rs"],
+      "theorems": [
+        {
+          "name": "signed_bucket_average",
+          "path": "proofs/Baselines.lean",
+          "scope": "For two integer features in one bucket, averaging the dot products for equal and opposite signs recovers the original dot product. A single fixed hash can still lose information."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference hashing_reference",
+          "date": "2026-12-17",
+          "options": "Hash byte pairs at widths 1, 257 and 262,147 with and without sign alternation. Check every CSR row pointer, column and value bit, including empty rows, skipped zero inputs and stored cancellations.",
+          "report": "docs/reliability/runs/hashing-a70feef.txt",
+          "samples": 65539,
+          "scope": "stateless",
+          "status": "passed",
+          "test": "streamed_pairs_match_even_when_two_readings_cancel",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "feature_extraction",
+      "name": "HashingVectorizer",
+      "source": ["src/feature_extraction/hashed_text.rs", "bindings/src/features/windows.rs", "python/sklearn_rust/feature_extraction.py"],
+      "tests": ["tests/features.rs", "tests/test_hashing_vectorizer.py", "tests/test_text.py", "benchmarks/examples/encoder_suite.rs", "benchmarks/tests/hashing_reference.rs"],
+      "theorems": [
+        {
+          "name": "binary_bucket_cancellation",
+          "path": "proofs/Baselines.lean",
+          "scope": "For unit signed hits, testing a reduced count for nonzero misses exactly the occupied columns with equal positive and negative counts."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference hashing_reference",
+          "date": "2026-12-17",
+          "options": "Compare every CSR offset, column and value bit on the same documents across six word, character and padded character configurations. Include stop words, signed cancellation, binary presence, L1 and L2, and widths 1, 257 and 1,048,576. Default Indic word boundaries differ on other inputs.",
+          "report": "docs/reliability/runs/documents-b531ef6.txt",
+          "samples": 65539,
+          "scope": "stateless",
+          "status": "passed",
+          "test": "document_windows_match_before_and_after_signed_reduction",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "feature_extraction",
+      "name": "PatchExtractor",
+      "source": ["src/feature_extraction/patches.rs", "bindings/src/features.rs", "python/sklearn_rust/feature_extraction.py"],
+      "tests": ["tests/patches.rs", "tests/test_patches.py", "benchmarks/examples/encoder_suite.rs", "benchmarks/tests/patch_reference.rs"],
+      "theorems": [
+        {
+          "name": "patch_channel_roundtrip",
+          "path": "proofs/Baselines.lean",
+          "scope": "For a valid column and channel, integer division and remainder recover the local row, column and channel from a flattened patch offset."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference patch_reference",
+          "date": "2026-12-17",
+          "options": "Compare the bits of every pixel in 257 images of 17 × 23 pixels, with one and three channels. Check exhaustive order, fractions 0.375 and 0.5, capped draws with replacement, seeds 0 and 4294967295, single-position axes and zero output rows.",
+          "report": "docs/reliability/runs/patches-3129430.txt",
+          "samples": 257,
+          "scope": "stateless",
+          "status": "passed",
+          "test": "patch_pixels_match_in_image_row_column_channel_order",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "feature_extraction",
+      "name": "TfidfTransformer",
+      "source": ["src/feature_extraction/text.rs", "bindings/src/features/vocabulary.rs", "python/sklearn_rust/feature_extraction.py"],
+      "tests": ["tests/text_state.rs", "tests/vocabulary.rs", "tests/test_text.py", "benchmarks/tests/text_restart_reference.rs"],
+      "checks": [
+        {
+          "command": "cargo xtask reference text_restart_reference",
+          "date": "2026-12-17",
+          "options": "Pipeline check: fit on CountVectorizer counts, reload, then compare IDF and 1,031 held-out CSR rows with scikit-learn TfidfVectorizer. L2 smoothing, L1 with log counts, and unnormalized log counts without IDF. Absolute tolerance 1e-12.",
+          "scope": "pipeline",
+          "report": "docs/reliability/runs/vocabulary-62131dc.txt",
+          "samples": 8193,
+          "status": "passed",
+          "test": "restored_words_and_count_columns_agree_on_unseen_documents",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "feature_extraction",
+      "name": "TfidfVectorizer",
+      "source": ["src/feature_extraction/text.rs", "bindings/src/features/vocabulary.rs", "python/sklearn_rust/feature_extraction.py"],
+      "tests": ["tests/text_state.rs", "tests/test_text.py", "tests/test_vocabulary.py", "benchmarks/examples/encoder_suite.rs", "benchmarks/tests/text_restart_reference.rs", "benchmarks/tests/text_restart_reference/vocabulary.rs"],
+      "theorems": [
+        {
+          "name": "term_frequency_split",
+          "path": "proofs/Baselines.lean",
+          "scope": "With natural counts, total occurrences equal the number of documents containing the term plus all mentions after the first in each document. The identity precedes any floating-point weighting."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference text_restart_reference",
+          "date": "2026-12-17",
+          "options": "Pruned words, binary padded character windows and a fixed order with a term first seen at query time. Exact names and CSR coordinates, smoothed IDF and normalized training and 8,193 query rows within 1e-13 absolute error.",
+          "report": "docs/reliability/runs/vocabulary-62131dc.txt",
+          "samples": 32768,
+          "status": "passed",
+          "test": "vocabulary::filters_and_declared_columns_preserve_both_splits",
           "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
         }
       ]
@@ -1946,6 +2174,28 @@
       ]
     },
     {
+      "module": "linear_model",
+      "name": "RidgeClassifier",
+      "tests": [
+        "tests/ridge.rs",
+        "benchmarks/tests/multi_reference.rs",
+        "benchmarks/tests/ridge_classifier_reference.rs"
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference multi_reference",
+          "date": "2026-12-16",
+          "options": "Composition only: VarianceThreshold → RidgeClassifier inside MultiOutputClassifier. Checks class spaces and 12,291 labels, not standalone margins.",
+          "scope": "pipeline",
+          "report": "docs/reliability/runs/classifier-pipeline-2026-12-16.txt",
+          "samples": 32768,
+          "status": "passed",
+          "test": "classifier_pipeline_preserves_per_output_labels",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
       "benchmarks": [
         {
           "case": "rcv1",
@@ -2627,7 +2877,8 @@
       "module": "model_selection",
       "name": "GridSearchCV",
       "tests": [
-        "benchmarks/tests/selection_reference.rs"
+        "benchmarks/tests/selection_reference.rs",
+        "tests/test_search_fit_params.py"
       ]
     },
     {
@@ -2646,7 +2897,8 @@
       "module": "model_selection",
       "name": "RandomizedSearchCV",
       "tests": [
-        "benchmarks/tests/calibration_reference.rs"
+        "benchmarks/tests/calibration_reference.rs",
+        "tests/test_search_fit_params.py"
       ]
     },
     {
@@ -2827,8 +3079,13 @@
     {
       "module": "naive_bayes",
       "name": "BernoulliNB",
-      "tests": ["benchmarks/tests/declared_classes_reference.rs", "benchmarks/tests/continuation_reference.rs", "tests/discrete.rs", "tests/test_text.py"],
+      "tests": ["benchmarks/tests/declared_classes_reference.rs", "benchmarks/tests/continuation_reference.rs", "tests/discrete.rs", "tests/discrete_state.rs", "tests/weighted_bayes.rs", "tests/test_bayes_smoothing.py", "tests/test_bayes_weights.py", "tests/test_text.py"],
       "theorems": [
+        {
+          "name": "mandatory_hits",
+          "path": "proofs/NaiveBayes.lean",
+          "scope": "Without smoothing, every feature with zero absence mass is present exactly when the count of such hits equals the number required."
+        },
         {
           "name": "retained_hits",
           "path": "proofs/NaiveBayes.lean",
@@ -2871,7 +3128,7 @@
     {
       "module": "naive_bayes",
       "name": "CategoricalNB",
-      "tests": ["benchmarks/tests/declared_classes_reference.rs", "benchmarks/tests/continuation_reference.rs", "tests/discrete.rs", "tests/test_text.py"],
+      "tests": ["benchmarks/tests/declared_classes_reference.rs", "benchmarks/tests/continuation_reference.rs", "tests/discrete.rs", "tests/discrete_state.rs", "tests/weighted_bayes.rs", "tests/test_bayes_smoothing.py", "tests/test_bayes_weights.py", "tests/test_text.py"],
       "theorems": [
         {
           "name": "declared_class_counts",
@@ -2905,7 +3162,7 @@
     {
       "module": "naive_bayes",
       "name": "ComplementNB",
-      "tests": ["benchmarks/tests/declared_classes_reference.rs", "benchmarks/tests/continuation_reference.rs", "tests/discrete.rs", "tests/test_text.py"],
+      "tests": ["benchmarks/tests/declared_classes_reference.rs", "benchmarks/tests/continuation_reference.rs", "tests/discrete.rs", "tests/discrete_state.rs", "tests/weighted_bayes.rs", "tests/test_bayes_smoothing.py", "tests/test_bayes_weights.py", "tests/test_text.py"],
       "theorems": [
         {
           "name": "declared_class_counts",
@@ -3025,8 +3282,18 @@
     {
       "module": "naive_bayes",
       "name": "MultinomialNB",
-      "tests": ["benchmarks/tests/declared_classes_reference.rs", "benchmarks/tests/continuation_reference.rs", "tests/discrete.rs", "tests/test_text.py"],
+      "tests": ["benchmarks/tests/declared_classes_reference.rs", "benchmarks/tests/continuation_reference.rs", "tests/discrete.rs", "tests/discrete_state.rs", "tests/weighted_bayes.rs", "tests/test_bayes_smoothing.py", "tests/test_bayes_weights.py", "tests/test_text.py"],
       "theorems": [
+        {
+          "name": "smoothing_switch",
+          "path": "proofs/NaiveBayes.lean",
+          "scope": "With disjoint two-word counts and prior odds 1:10¹¹, raising smoothing from 10⁻¹² to 10⁻¹⁰ moves the first win from one training token per class to ten."
+        },
+        {
+          "name": "seventh_token",
+          "path": "proofs/NaiveBayes.lean",
+          "scope": "For token probabilities 3/5 and 1/2 and prior odds 1:3, the first class wins exactly when the token occurs at least seven times."
+        },
         {
           "name": "declared_class_counts",
           "path": "proofs/NaiveBayes.lean",
@@ -3147,6 +3414,24 @@
       "tests": [
         "tests/neighbors.rs",
         "benchmarks/tests/sensor_reference.rs"
+      ]
+    },
+    {
+      "module": "neighbors",
+      "name": "NearestCentroid",
+      "source": ["src/neighbors.rs", "src/neighbors/centroid.rs", "bindings/src/neighbors.rs", "python/sklearn_rust/neighbors.py"],
+      "tests": ["tests/neighbors.rs", "tests/neighbor_state.rs", "tests/test_sparse_centroid.py"],
+      "theorems": [
+        {
+          "name": "centroid_replacements",
+          "path": "proofs/Neighbors.lean",
+          "scope": "With an integer square budget of 2⁵³, replacing each stored column's old square by its new square never underflows or exceeds the budget and gives the direct sum. Conversion and rounded square roots are tested separately."
+        },
+        {
+          "name": "centroid_step",
+          "path": "proofs/Streaming.lean",
+          "scope": "In integer units where total = count × mean, replacing a coordinate by its class mean cannot increase squared error. This does not bound floating-point rounding."
+        }
       ]
     },
     {
@@ -3291,6 +3576,8 @@
       "tests": [
         "tests/test_neural_network.py",
         "tests/mlp.rs",
+        "tests/mlp_state.rs",
+        "tests/test_mlp_state.py",
         "benchmarks/tests/rbm_reference.rs"
       ],
       "theorems": [
@@ -3383,6 +3670,8 @@
       "tests": [
         "tests/test_neural_network.py",
         "tests/mlp.rs",
+        "tests/mlp_state.rs",
+        "tests/test_mlp_state.py",
         "benchmarks/tests/rbm_reference.rs"
       ],
       "theorems": [
@@ -3472,10 +3761,263 @@
     },
     {
       "module": "preprocessing",
-      "name": "OrdinalEncoder",
-      "source": ["src/preprocessing/categorical.rs", "bindings/src/encoders.rs"],
-      "tests": ["tests/encoding.rs", "tests/test_ordinal.py", "benchmarks/tests/ordinal_reference.rs"],
+      "name": "Binarizer",
+      "source": ["src/preprocessing.rs", "bindings/src/transforms.rs", "python/sklearn_rust/preprocessing.py"],
+      "tests": ["tests/row_transforms.rs", "tests/test_row_transforms.py", "benchmarks/tests/preprocessing_reference.rs"],
       "theorems": [
+        {
+          "name": "sparse_threshold",
+          "path": "proofs/Streaming.lean",
+          "scope": "For integer ticks, applying a strict threshold only at stored positions agrees with applying it everywhere for all rows exactly when the threshold is nonnegative."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference preprocessing_reference",
+          "date": "2026-12-17",
+          "options": "Threshold 114,696 stored values across 262,147 columns without fitting. Check CSR offsets, indices and ones exactly. Thresholds 0, 1.5 and 20 leave 40,451, 26,516 and zero entries respectively.",
+          "report": "docs/reliability/runs/preprocessing-reference-2026-12-17.txt",
+          "samples": 32771,
+          "scope": "stateless",
+          "status": "passed",
+          "test": "row_maps_match_csr_pointers_indices_and_values",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "preprocessing",
+      "name": "MaxAbsScaler",
+      "source": ["src/preprocessing/scaling.rs", "src/preprocessing/scaling/checkpoint.rs", "bindings/src/transforms.rs", "python/sklearn_rust/preprocessing.py"],
+      "tests": ["tests/preprocess.rs", "tests/numeric_state.rs", "tests/test_extrema.py", "tests/test_sparse_scaling.py", "benchmarks/tests/continuation_reference.rs", "benchmarks/tests/continuation_reference/numeric.rs"],
+      "theorems": [
+        {
+          "name": "extrema_resume_gap",
+          "path": "proofs/Streaming.lean",
+          "scope": "For nonnegative readings, a substituted unit divisor and an observed unit maximum can agree before a new reading but give different answers afterward."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference continuation_reference",
+          "date": "2026-12-17",
+          "options": "Reload between two dense batches and again before prediction. Check all 4,097 × 17 scaled and inverse values with and without clipping to [−1, 1], at zero absolute tolerance. Includes a constant feature and one near 10¹⁵.",
+          "report": "docs/reliability/runs/continuation-2026-12-17.txt",
+          "samples": 24577,
+          "status": "passed",
+          "test": "held_out_clipping_loses_distance_but_preserves_the_fitted_map",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        },
+        {
+          "command": "cargo xtask reference continuation_reference",
+          "date": "2026-12-17",
+          "options": "Reload a 4,096-column CSR fit. Check 8,193 new rows including 2,049 empty rows. Compare row boundaries, indices and 12,288 stored values exactly in each direction with clipping off and on. Multiplication by a rounded reciprocal differs from division here.",
+          "report": "docs/reliability/runs/continuation-2026-12-17.txt",
+          "samples": 4096,
+          "status": "passed",
+          "test": "sparse_clipping_keeps_empty_rows_and_stored_zeros",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "preprocessing",
+      "name": "MinMaxScaler",
+      "source": ["src/preprocessing/scaling.rs", "src/preprocessing/scaling/checkpoint.rs", "bindings/src/transforms.rs", "python/sklearn_rust/preprocessing.py"],
+      "tests": ["tests/preprocess.rs", "tests/numeric_state.rs", "tests/test_extrema.py", "tests/test_sparse_scaling.py", "benchmarks/tests/continuation_reference.rs", "benchmarks/tests/continuation_reference/numeric.rs"],
+      "theorems": [
+        {
+          "name": "clipping_loses_distance",
+          "path": "proofs/Streaming.lean",
+          "scope": "For positive training and output spans in exact arithmetic, two distinct readings at or above the training maximum clip to the same endpoint. No inverse can recover both."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference continuation_reference",
+          "date": "2026-12-17",
+          "options": "Fit 16,384 rows to [3, 7], reload, update with 8,193 rows and [−2.5, 4], then reload. Check all 4,097 × 17 scaled and inverse values with and without clipping at zero absolute tolerance, including a constant feature and one near 10¹⁵.",
+          "report": "docs/reliability/runs/continuation-2026-12-17.txt",
+          "samples": 24577,
+          "status": "passed",
+          "test": "held_out_clipping_loses_distance_but_preserves_the_fitted_map",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "preprocessing",
+      "name": "MultiLabelBinarizer",
+      "source": [
+        "src/preprocessing/multilabel.rs",
+        "bindings/src/encoders/multilabel.rs",
+        "python/sklearn_rust/preprocessing.py"
+      ],
+      "tests": [
+        "tests/encoding.rs",
+        "tests/test_multilabel.py",
+        "tests/test_encoder_inputs.py",
+        "benchmarks/tests/preprocessing_reference.rs",
+        "benchmarks/tests/preprocessing_reference/multilabel.rs"
+      ],
+      "theorems": [
+        {
+          "name": "multilabel_reencode",
+          "path": "proofs/Baselines.lean",
+          "scope": "For exact label membership, routing a row through an old vocabulary before encoding it in a new order preserves every possible row exactly when the old vocabulary contains every new label."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference preprocessing_reference",
+          "date": "2026-12-17",
+          "options": "Declare 131,073 permuted integer labels starting at 2^53 without reading training rows. After reload, compare every label, CSR offset, sorted column and stored indicator, including duplicate and empty inputs. Compare a separate 4,097-row inverse probe exactly.",
+          "report": "docs/reliability/runs/multilabel-d226b46.txt",
+          "samples": 32769,
+          "scope": "declared",
+          "status": "passed",
+          "test": "declared_multilabel_columns_survive_restart_and_independent_sparse_probes",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "preprocessing",
+      "name": "Normalizer",
+      "source": ["src/preprocessing.rs", "bindings/src/transforms.rs", "python/sklearn_rust/preprocessing.py"],
+      "tests": ["tests/row_transforms.rs", "tests/test_row_transforms.py", "benchmarks/tests/preprocessing_reference.rs"],
+      "theorems": [
+        {
+          "name": "sparse_row_map_iff",
+          "path": "proofs/Streaming.lean",
+          "scope": "Once a row divisor is chosen, a pointwise mapping may skip every absent coordinate exactly when it preserves zero. This does not bound floating-point norm error."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference preprocessing_reference",
+          "date": "2026-12-17",
+          "options": "L1, L2 and maximum absolute norm without fitting. The CSR input has 262,147 columns and 4,097 empty rows. Check offsets and indices exactly and all 114,696 stored values per norm to absolute tolerance 1e-15, including explicit zeros.",
+          "report": "docs/reliability/runs/preprocessing-reference-2026-12-17.txt",
+          "samples": 32771,
+          "scope": "stateless",
+          "status": "passed",
+          "test": "row_maps_match_csr_pointers_indices_and_values",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "preprocessing",
+      "name": "OneHotEncoder",
+      "source": [
+        "src/preprocessing/categorical.rs",
+        "src/preprocessing/categorical/frequency.rs",
+        "src/preprocessing/categorical/checkpoint.rs",
+        "bindings/src/encoders.rs",
+        "python/sklearn_rust/_column_inverse.py",
+        "python/sklearn_rust/preprocessing.py"
+      ],
+      "tests": [
+        "tests/encoding.rs",
+        "tests/test_one_hot.py",
+        "tests/test_encoder_inputs.py",
+        "benchmarks/examples/encoder_suite.rs",
+        "tests/test_declared_categories.py",
+        "tests/category_frequency.rs",
+        "tests/test_category_frequency.py",
+        "benchmarks/tests/ordinal_reference.rs",
+        "benchmarks/tests/ordinal_reference/declared.rs",
+        "benchmarks/tests/ordinal_reference/frequency.rs"
+      ],
+      "theorems": [
+        {
+          "name": "wide_category_order",
+          "path": "proofs/Baselines.lean",
+          "scope": "The sign of an integer outside both 64-bit ranges determines its order against every signed or unsigned 64-bit label. This covers integer comparisons only."
+        },
+        {
+          "name": "frequency_pool_collision",
+          "path": "proofs/Baselines.lean",
+          "scope": "Before dropping a baseline or routing unknowns, two different vocabulary positions get the same compact code exactly when both are pooled."
+        },
+        {
+          "name": "one_hot_zero_gap",
+          "path": "proofs/Baselines.lean",
+          "scope": "With ignored unknowns, dropping a first category or omitting it entirely gives the same decoder for each active bit, but different decoders for an all-zero block."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference ordinal_reference",
+          "date": "2026-12-17",
+          "options": "Pool by fraction 1/65,536 and cap 8,193. Of 32,768 tied IDs only 8,192 keep separate columns. Reload with if_binary and with three manual drops. Check pool membership, original drop positions and every CSR offset, index and value on 65,539 queries, then 4,097 independent sparse inverse probes per policy. Unknowns reach the pool in two fields and zeros in the other.",
+          "report": "docs/reliability/runs/frequency-8f284b0.txt",
+          "samples": 98304,
+          "status": "passed",
+          "test": "grouped_sparse_columns_survive_automatic_and_manual_drops",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        },
+        {
+          "command": "cargo xtask reference ordinal_reference",
+          "date": "2026-12-17",
+          "options": "Declare a binary field, 131,073 permuted adjacent IDs ending at u64::MAX and a constant. Validate training rows and reload each drop policy (none, first, if_binary). Compare vocabulary order and every CSR offset, index and value for 32,769 held-out rows. Decode 4,097 independent sparse probes per policy, including empty blocks.",
+          "report": "docs/reliability/runs/categories-dfcad86.txt",
+          "samples": 32768,
+          "status": "passed",
+          "test": "declared_one_hot_blocks_and_independent_sparse_inverse_match_after_reload",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        },
+        {
+          "command": "cargo xtask reference ordinal_reference",
+          "date": "2026-12-17",
+          "options": "Learn a constant, a binary field and adjacent unsigned IDs above the signed limit. After reload, compare all CSR offsets, indices and values on 4,097 new rows with ignored unknowns under each of three drop policies.",
+          "report": "docs/reliability/runs/categories-dfcad86.txt",
+          "samples": 32768,
+          "status": "passed",
+          "test": "reloaded_one_hot_preserves_sparse_columns_above_signed_range",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "preprocessing",
+      "name": "OrdinalEncoder",
+      "source": [
+        "src/preprocessing/categorical.rs",
+        "src/preprocessing/categorical/frequency.rs",
+        "bindings/src/encoders.rs",
+        "bindings/src/encoders/ordinal.rs",
+        "python/sklearn_rust/preprocessing.py"
+      ],
+      "tests": [
+        "tests/encoding.rs",
+        "tests/test_ordinal.py",
+        "tests/test_encoder_inputs.py",
+        "benchmarks/examples/encoder_suite.rs",
+        "tests/test_declared_categories.py",
+        "tests/category_frequency.rs",
+        "tests/test_category_frequency.py",
+        "benchmarks/tests/ordinal_reference.rs",
+        "benchmarks/tests/ordinal_reference/declared.rs",
+        "benchmarks/tests/ordinal_reference/frequency.rs"
+      ],
+      "theorems": [
+        {
+          "name": "wide_category_order",
+          "path": "proofs/Baselines.lean",
+          "scope": "The sign of an integer outside both 64-bit ranges determines its order against every signed or unsigned 64-bit label. This covers integer comparisons only."
+        },
+        {
+          "name": "frequency_pool_collision",
+          "path": "proofs/Baselines.lean",
+          "scope": "For any fitted membership mask, two distinct ordinary positions collide exactly when they both use the shared last code. The statement excludes missing and unknown tokens."
+        },
+        {
+          "name": "declared_code_stability",
+          "path": "proofs/Baselines.lean",
+          "scope": "Every old ordinary index decodes to the same label under a new vocabulary exactly when the old vocabulary is a prefix of the new one. This is a statement about positions in a single field."
+        },
         {
           "name": "ordinal_roundtrip",
           "path": "proofs/Baselines.lean",
@@ -3485,12 +4027,77 @@
       "checks": [
         {
           "command": "cargo xtask reference ordinal_reference",
+          "date": "2026-12-17",
+          "options": "Use three declared fields, one with 131,073 permuted unsigned IDs. At fraction 1/65,536 and cap 8,193, keep 8,192 of 32,768 equally frequent IDs. Restore from original positions, compare all memberships, 196,617 query codes and 12,291 independently decoded cells including pooled values and unknowns. No missing markers in this comparison.",
+          "report": "docs/reliability/runs/frequency-8f284b0.txt",
+          "samples": 98304,
+          "status": "passed",
+          "test": "tied_counts_preserve_declared_ordinal_order_after_grouping",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        },
+        {
+          "command": "cargo xtask reference ordinal_reference",
+          "date": "2026-12-17",
+          "options": "Declare a binary field, 131,073 permuted adjacent IDs ending at u64::MAX and a constant. Validate the training table, then compare vocabulary order, 98,307 held-out codes (including unknowns set to −1) and 12,291 decoded values from independently chosen positions.",
+          "report": "docs/reliability/runs/categories-dfcad86.txt",
+          "samples": 32768,
+          "status": "passed",
+          "test": "declared_ordinal_codes_and_independent_inverse_match",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        },
+        {
+          "command": "cargo xtask reference ordinal_reference",
           "date": "2026-12-16",
           "options": "Eight features, one entirely missing. Six missing/unknown code pairs including shared codes and a restored-index collision. Compare vocabularies, 4,097 held-out rows and their inverse values exactly, including NaNs and unknowns. Reject unseen NaN by default.",
           "report": "docs/reliability/runs/ordinal-2026-12-16.txt",
           "samples": 32768,
           "status": "passed",
           "test": "observed_missing_and_unknown_are_feature_local",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        }
+      ]
+    },
+    {
+      "module": "preprocessing",
+      "name": "RobustScaler",
+      "source": [
+        "src/preprocessing/scaling/robust.rs",
+        "src/preprocessing/scaling/checkpoint.rs",
+        "bindings/src/transforms.rs",
+        "python/sklearn_rust/preprocessing.py"
+      ],
+      "tests": [
+        "tests/robust_scaling.rs",
+        "tests/test_robust_scaling.py",
+        "benchmarks/tests/preprocessing_reference.rs",
+        "benchmarks/tests/preprocessing_reference/robust.rs"
+      ],
+      "theorems": [
+        {
+          "name": "sparse_percentile_rank",
+          "path": "proofs/Streaming.lean",
+          "scope": "Given ordered stored readings split at zero, inserting a run of zeros is equivalent to returning zero inside that run and shifting later ranks. This covers indexing, not floating-point interpolation."
+        }
+      ],
+      "checks": [
+        {
+          "command": "cargo xtask reference preprocessing_reference",
+          "date": "2026-12-17",
+          "options": "17 dense features, shuffled, repeated with NaNs, or ordered. After reload check medians exactly, then scales and two independent 4,097-row forward and inverse queries. Exact for default quartiles; tolerance 2e-14 × max(1, |reference|) for 12.5–87.5 percentiles with unit_variance=True.",
+          "report": "docs/reliability/runs/robust-6b57fda.txt",
+          "samples": 65538,
+          "status": "passed",
+          "test": "robust_percentiles_match_independent_readings_and_scores",
+          "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
+        },
+        {
+          "command": "cargo xtask reference preprocessing_reference",
+          "date": "2026-12-17",
+          "options": "257 CSR features including an empty column, stored zeros, NaNs and empty rows. Fit 0.5–99.5 percentiles without centering. After reload check every divisor, offset, index and stored output exactly on independent 4,097-row forward and inverse queries.",
+          "report": "docs/reliability/runs/robust-6b57fda.txt",
+          "samples": 16387,
+          "status": "passed",
+          "test": "robust_sparse_percentiles_count_implicit_zeros_after_restart",
           "version": "Rust 1.100.1 · scikit-learn 1.10.0 · CPython 3.12.16"
         }
       ]
@@ -3729,6 +4336,8 @@
       "module": "svm",
       "name": "LinearSVC",
       "tests": [
+        "tests/svm_linear.rs",
+        "tests/test_linear_svc.py",
         "benchmarks/tests/svm_reference.rs"
       ]
     },
@@ -3748,6 +4357,8 @@
       "module": "svm",
       "name": "LinearSVR",
       "tests": [
+        "tests/svm_linear.rs",
+        "tests/test_linear_svr.py",
         "benchmarks/tests/svm_reference.rs"
       ]
     },
@@ -3797,7 +4408,17 @@
       ],
       "module": "svm",
       "name": "NuSVR",
+      "source": [
+        "src/svm/nu.rs",
+        "src/svm/kernel.rs",
+        "src/svm/smo/reference.rs",
+        "bindings/src/kernel_svr.rs",
+        "python/sklearn_rust/svm.py"
+      ],
       "tests": [
+        "tests/svm_nu.rs",
+        "tests/test_nu_svr.py",
+        "tests/test_kernel_svr.py",
         "benchmarks/tests/svm_reference.rs"
       ],
       "theorems": [
@@ -3850,12 +4471,13 @@
       "name": "OneClassSVM",
       "source": [
         "src/svm/kernel.rs",
-        "src/svm/smo/sigmoid.rs",
-        "bindings/src/svm.rs",
+        "src/svm/smo/reference.rs",
+        "bindings/src/one_class.rs",
         "python/sklearn_rust/svm.py"
       ],
       "tests": [
         "tests/svm_one_class.rs",
+        "tests/test_one_class_svm.py",
         "tests/test_full_parity.py",
         "benchmarks/tests/svm_reference.rs"
       ],
@@ -3897,7 +4519,16 @@
       ],
       "module": "svm",
       "name": "SVC",
+      "source": [
+        "src/svm/kernel.rs",
+        "src/svm/smo/reference.rs",
+        "bindings/src/kernel_svc.rs",
+        "python/sklearn_rust/svm.py"
+      ],
       "tests": [
+        "tests/svm_kernel.rs",
+        "tests/test_kernel_svc.py",
+        "tests/test_full_parity.py",
         "benchmarks/tests/svm_reference.rs"
       ],
       "theorems": [
@@ -3928,7 +4559,16 @@
       ],
       "module": "svm",
       "name": "SVR",
+      "source": [
+        "src/svm/kernel.rs",
+        "src/svm/smo/reference.rs",
+        "bindings/src/kernel_svr.rs",
+        "python/sklearn_rust/svm.py"
+      ],
       "tests": [
+        "tests/svm_epsilon.rs",
+        "tests/test_kernel_svr.py",
+        "tests/test_full_parity.py",
         "benchmarks/tests/svm_reference.rs"
       ],
       "theorems": [

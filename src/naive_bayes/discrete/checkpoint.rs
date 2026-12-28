@@ -17,11 +17,8 @@ impl<'de> Deserialize<'de> for DiscreteOptions {
             alpha,
             fit_prior,
         } = Settings::deserialize(d)?;
-        if !alpha.is_finite()
-            || alpha <= 0.
-            || matches!(kind, Likelihood::Binary(Some(t)) if !t.is_finite())
-            || matches!(kind, Likelihood::Complement(_) if !fit_prior)
-        {
+        super::super::check_alpha(alpha).map_err(D::Error::custom)?;
+        if matches!(kind, Likelihood::Binary(Some(t)) if !t.is_finite()) {
             return Err(D::Error::custom("invalid discrete Bayes settings"));
         }
         Ok(Self {
@@ -41,14 +38,20 @@ impl<'de> Deserialize<'de> for DiscreteModel {
             labels: Vec<usize>,
             class_count: Vector,
             feature_count: Matrix,
+            #[serde(default)]
+            class_prior: Option<Vec<f64>>,
+            #[serde(default)]
+            weighted: bool,
         }
         let Snapshot {
             options,
             labels,
             class_count,
             feature_count,
+            class_prior,
+            weighted,
         } = Snapshot::deserialize(d)?;
-        if !valid_class_counts(&labels, &class_count)
+        if !valid_class_counts(&labels, &class_count, weighted)
             || feature_count.nrows() != labels.len()
             || feature_count.ncols() == 0
         {
@@ -64,12 +67,22 @@ impl<'de> Deserialize<'de> for DiscreteModel {
                 !v.is_finite()
                     || v < 0.
                     || (n == 0. && v != 0.)
-                    || (binary && (v > n || v.fract() != 0.))
+                    || (binary && (v > n || (!weighted && v.fract() != 0.)))
             }) {
                 return Err(D::Error::custom("invalid discrete Bayes feature counts"));
             }
         }
-        Self::from_counts(options, labels, class_count, feature_count, None)
-            .map_err(D::Error::custom)
+        super::super::check_prior(class_prior.as_deref(), labels.len())
+            .map_err(D::Error::custom)?;
+        Self::from_counts(
+            options,
+            labels,
+            class_count,
+            feature_count,
+            class_prior,
+            weighted,
+            None,
+        )
+        .map_err(D::Error::custom)
     }
 }

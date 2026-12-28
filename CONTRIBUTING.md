@@ -44,6 +44,10 @@ link the comparison and say when results can still differ.
 2. Move the bullets below a new `## X.Y.Z — YYYY-MM-DD` heading, newest
    first. Keep `## Unreleased` empty above it. Start with who benefits and
    one way to try it. Omit empty categories and credit contributors.
+   Pin links to source and examples in this release to `blob/vX.Y.Z/`
+   instead of `blob/main/`. For interactive examples, use the published
+   [Pages site](https://dmoliveira.github.io/scikit-learn-in-rust/) and
+   keep the query settings in the link.
 3. Set `workspace.package.version` in the root [Cargo.toml](Cargo.toml).
    All six crates inherit it, and Maturin reads the bindings version for
    the wheel. Run `cargo check -p xtask` to refresh `Cargo.lock`, then
@@ -78,9 +82,24 @@ cargo xtask proofs
 `cargo xtask proofs` runs `lake build` with the project's pinned Lean
 toolchain and checks the [evidence dashboard](docs/reliability/README.md),
 including the links from estimators to theorem declarations.
-Run `cargo xtask` from inside the checkout you want to check. It resolves
-paths from that workspace even if two Git worktrees share a Cargo target
-directory. `cargo test --locked -p xtask` includes a two-checkout test.
+Run `cargo xtask` from inside the checkout you want to check. The launcher
+and tests that open the checkout compare their compiled source fingerprint
+with `tools/Cargo.toml` and the Rust and HTML files under `tools/src`.
+If Cargo reused a different implementation, they stop before opening the
+browser or writing a report. Older executables can lack this check.
+`cargo test --locked -p xtask` exercises both identical and changed sources.
+
+For [paired builds](BENCHMARKS.md#comparing-two-native-builds) and release
+checks, give each revision fresh output and intermediate directories.
+This also isolates dependencies and binaries outside the launcher check.
+For example, from the exact release checkout:
+
+```sh
+CARGO_TARGET_DIR="$PWD/target/review" CARGO_BUILD_BUILD_DIR="$PWD/target/review" cargo xtask release-notes
+```
+
+Use a different path for the other revision. The notes still go to
+`target/release-notes-vX.Y.Z.md` in the selected checkout.
 
 `cargo xtask catalog` checks both feature sets by compiling external imports.
 It builds `full` to populate Cargo's offline cache. Use `--write`
@@ -94,24 +113,158 @@ discovery, runs the Python lesson snippets and compares numerical behavior:
 
 ```sh
 uv venv --python 3.12
-uv pip install . pytest 'mypy==1.19.1' -r benchmarks/requirements.txt 'maturin>=1.12,<2'
+uv pip install . pytest -r benchmarks/requirements.txt 'maturin>=1.12,<2' 'pandas==3.1.2'
 uv run --no-project pytest -q tests
 uv run --no-project maturin develop --locked --release --features full
 uv run --no-project pytest -q tests
 ```
 
-The Python suite also checks a downstream `Ridge` typing fixture against
-the installed package with mypy, targeting Python 3.10 and 3.12.
+On macOS with Homebrew OpenBLAS, use the editable `maturin develop`
+command above for `full` tests. If you need to test a wheel installation
+and Maturin [cannot locate a GCC library](https://github.com/dmoliveira/scikit-learn-in-rust/issues/538)
+such as `@rpath/libgcc_s.1.1.dylib` during repair, build a **local** wheel:
+
+```sh
+uv run --no-project maturin build --locked --release --features full --auditwheel skip --out target/local-full
+```
+
+Install the exact `.whl` path Maturin prints with `uv pip install --reinstall-package scikit-learn-in-rust PATH`.
+This wheel loads OpenBLAS from the build machine’s Homebrew installation.
+Keep it local. The default wheel needs neither OpenBLAS nor this option.
+
+To check type hints in the installed wheel, run these commands after
+installing the default build and before switching to `full`:
+
+```sh
+uv pip install 'mypy==2.4.1'
+uv run --no-project python -I -m mypy -p sklearn_rust
+uv run --no-project python -I -m mypy --follow-imports=silent benchmarks/*_types.py
+uv run --no-project python -I -m mypy --strict --follow-imports=silent --python-version 3.10 benchmarks/ridge_types.py
+```
+
+The first check reports errors inside the package. The second checks
+what callers see: an example using `assert_type` can catch a return
+type that became `Any` even when the package check passes.
+The last command checks the `Ridge` example at the minimum supported Python
+version. It also catches a missing target that mistakenly becomes optional.
+
+Use `cargo xtask api-gaps` for the offline summary or, for example,
+`cargo xtask api-gaps ensemble` to see the missing names on each estimator.
+Each missing constructor key counts once per estimator. Output naming
+methods count separately. When you add a key or `get_feature_names_out`,
+remove it from the [snapshot](tests/fixtures/estimator_gaps.txt), dropping
+the line if it becomes empty. The protocol test compares the sorted lines
+with both rebuilt packages against the pinned reference. A matching name
+doesn't establish which values work: add a comparison showing the effect
+on fitted output.
+
+### Replay the encoder suite
+
+With the wheel and test dependencies installed above, run the same
+scikit-learn 1.10.0 tests in two fresh processes:
+
+```sh
+uv run --no-project cargo run --locked -p sklearn-bench --features reference --example encoder_suite -- --upstream
+uv run --no-project cargo run --locked -p sklearn-bench --features reference --example encoder_suite
+```
+
+Check the printed import paths and compare the two SHA-256 values
+(test source and ordered case names) across runs. The [Rust runner](benchmarks/examples/encoder_suite.rs)
+selects the two encoder classes before pytest parameterization and
+restores the original imports before running the cases. It requires
+267 passes, including the pandas examples. Pandas is optional for wheel
+users. Keep [our own regression cases](tests/test_encoder_inputs.py) for
+boundaries the upstream suite misses, including checkpoint reloads.
+
+For `DictVectorizer`, run `--dictionary --upstream` and `--dictionary`
+in separate processes. Both must collect all 38 cases in the same
+order. The only supplied fixture is seed 566 for the vocabulary shuffle.
+Run `cargo xtask reference dictionary_reference` for wide numeric
+records and [test the Python key identities](tests/test_dict_vectorizer.py)
+after selection and reload. Display names alone can hide a swapped column.
+For integer output, compare the stored dtype and values **before** any
+float conversion. Try [two adjacent counters](docs/fitted-state.md#can-a-counter-go-up-without-the-matrix-changing),
+a tag that shares a numeric column, and an out-of-range unknown key.
+Check both the original CSR positions and the sum when tags repeat.
+
+For [dictionary timings](BENCHMARKS.md#does-a-numeric-dictionary-need-the-training-values),
+keep each wheel's `feature_extraction.py` beside its extension. Check
+the archived comparison with `cargo xtask dictionary-repeat --check`.
+For new timings use the same frozen driver for both wheels and both
+controls. Compare query starting RSS as well as its peak: memory left
+over from fitting can make the next call look unusually cheap.
+
+For `FeatureHasher`, pass `--feature-hasher` first. This mode runs the
+12 public cases without requiring pandas. It excludes the one test that
+only calls scikit-learn's private Cython seed function.
+
+```sh
+uv run --no-project cargo run --locked -p sklearn-bench --features reference --example encoder_suite -- --feature-hasher --upstream
+uv run --no-project cargo run --locked -p sklearn-bench --features reference --example encoder_suite -- --feature-hasher
+cargo xtask reference hashing_reference
+```
+
+The last command checks the Rust API separately, including the
+[difference between zero input and cancellation](docs/hashing.md).
+
+For `HashingVectorizer`, replace `--feature-hasher` with
+`--hashing-vectorizer` in both runs. Keep the reference file intact.
+The runner selects nine tests that construct the vectorizer directly
+and 19 cases that receive its class or an instance. All 28 must pass.
+If the module fails to import, report that failure separately: no test
+cases ran. The [local checks](tests/test_hashing_vectorizer.py) also
+exercise borrowed streams, subclass analyzers and float32 rounding.
+
+For `CountVectorizer` and `TfidfVectorizer`, run `--vocabulary --upstream`
+and `--vocabulary` in separate processes, then `cargo xtask reference
+text_restart_reference`. The Rust runner selects 89 public cases from
+the pinned text suite. It checks both hashes and opts into CSR for our
+two classes before collection. It excludes the private SciPy column
+reindexer. Check that the import path points to the intended wheel.
+For changes to [vocabulary selection](docs/vocabulary.md), also exercise
+the dense default, narrow counters, empty batches and one-shot streams in
+[the local tests](tests/test_vocabulary.py). A suite import failure has
+no pass count.
+
+For [dense query changes](BENCHMARKS.md#how-much-memory-does-a-dense-query-need),
+compare the same fitted columns on mixed and all-absent notes. Sample RSS
+before inspecting the output: reading every zero can change residency.
+Keep each wheel's `_vocabulary.py` beside its extension. Run `cargo xtask
+query-repeat --check` for the archived controls. A new measurement needs
+both same-build replays from its own comparison, in the same launch order.
+
+For `PatchExtractor`, run `--patches --upstream` and `--patches`. The
+six pinned tests use a synthetic 768 × 1024 ramp and seed 561 in place
+of the two upstream fixtures. No image download is needed. The upstream
+downsampling and color conversion still run. The public tests mostly
+compare shapes. Use `cargo xtask reference patch_reference` for every
+pixel, and [the installed-wheel checks](tests/test_patches.py) for
+strided views, independent output, stream position and older pickles.
 
 ### How CI chooses checks
 
 [Test](.github/workflows/ci.yml) checks the PR merge tree. The
-[planner](.github/ci.py) narrows checks only for recognized Python, guide,
-notebook and proof changes. Exports, shared inputs, uncertain diffs and
-pushes to `main` get the full set. The required `rust` check verifies every
-planned result. Run `python3 .github/test_ci.py` and `actionlint` when
-changing routing. Playbook deployment requires a successful run on the
-current `main` commit.
+[planner](.github/ci.rs) narrows checks for recognized Python, PyO3, Rust
+integration test, guide, notebook and proof changes. For example, a binding
+module runs formatting, Clippy and both Python builds; a change to a Rust
+integration test runs the native job. A changelog entry adds the playbook
+check. Exports, shared inputs, uncertain diffs and pushes to `main` get
+the full set. The required `rust` check verifies every planned result,
+including deliberate skips.
+
+The planner uses the runner's preinstalled Rust compiler. The final gate
+runs on `ubuntu-slim`. When [comparing CI routes](https://github.com/dmoliveira/scikit-learn-in-rust/issues/343),
+record both elapsed time and the sum of active job times for the same
+patch. Parallel jobs can reduce one while increasing the other.
+When editing the routing, run these checks from the root:
+
+```sh
+rustc --edition 2024 --test .github/ci.rs -o target/test-ci
+target/test-ci
+actionlint
+```
+
+Playbook deployment requires a successful run on the current `main` commit.
 
 Changes to SVM, seed handling and model selection also run focused reference
 tests, for example `cargo xtask reference svm_reference`.
@@ -233,8 +386,40 @@ wrapping and prior smoothing at every slider setting.
 `cargo xtask lessons` drives Chrome directly, checks desktop and mobile layouts,
 animation controls, chart frames, notebook downloads, the WebGL-free fallback
 and PNG exports, then compiles and runs the rendered Rust snippets.
-Set `CHROME_PATH` if Chrome or Chromium is outside the default
-location. Use `cargo xtask live` to compare the published site with the checkout.
+Set `CHROME_PATH` if Chrome or Chromium is outside the default location.
+If Chrome stays alive for 25 seconds without publishing its DevTools
+endpoint, the command closes it and tries once with a fresh profile.
+An early exit or failed lesson is reported immediately.
+Use `cargo xtask live` to compare the published site with the checkout.
+It checks downloaded bytes by SHA-256 and reports HTTP failures separately.
+On HTTP 502, 503 or 504 it reports the affected file and retries that
+download once after one second. A `Retry-After` header, another HTTP error
+or a digest mismatch stops the check. Run the local recovery exercise with
+`cargo test --locked -p xtask --bin xtask playbook::published_file_recovery -- --ignored --exact`.
+
+Notebook charts use the same one-retry rule for their frame files.
+`cargo xtask lessons` simulates temporary and persistent failures on
+loopback. It checks the static preview, the **Retry** button and the
+linked frame after recovery. To run just this exercise after staging:
+`cargo test --locked -p xtask --bin xtask playbook::charts::notebook_chart_recovery -- --ignored --exact`.
+
+The stream audit checks each raw timing log once against `timings.json`.
+It compares the manifest the page actually loaded at each screen width
+with the checkout, then checks every pair, control and download link.
+To count the requests across all three layouts on loopback, run
+`cargo test --locked -p xtask --bin xtask playbook::stream_studies -- --ignored --exact --nocapture`.
+The browser clicks one forecast download per format and hashes the other
+linked files before decoding any text. To check a temporary error, a
+misdirected link and a byte mismatch on loopback, run
+`cargo test --locked -p xtask --bin xtask playbook::stream_download_recovery -- --ignored --exact`.
+
+Both preview and live checks open every operation in the evidence viewer,
+including the separate tree replays. To check just the viewer in Chrome
+from `docs/` without building the site, run this at the repository root:
+
+```sh
+cargo test --locked -p xtask --bin xtask playbook::evidence_viewer -- --ignored --exact --nocapture
+```
 
 `cargo xtask figures` exports all default PNGs and WebP previews into
 `target/figures`. Pass model IDs to render a subset. `cargo xtask cover`

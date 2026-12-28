@@ -3,17 +3,28 @@ use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::prelude::*;
 use sklearn_rust::ensemble::*;
 
-type Settings = (tree::Settings, usize, bool, Option<usize>, bool);
+type Settings = (
+    tree::Settings,
+    usize,
+    bool,
+    Option<usize>,
+    bool,
+    Option<f64>,
+);
 type Oob<'py> = (f64, Bound<'py, PyArray1<usize>>, Bound<'py, PyArray2<f64>>);
+type SplitStats = (usize, usize, Vec<usize>, Option<(usize, f64)>);
 
-fn options((base, n_estimators, bootstrap, max_samples, oob_score): Settings) -> ForestOptions {
-    ForestOptions {
+fn options(
+    (base, n_estimators, bootstrap, max_samples, oob_score, fraction): Settings,
+) -> (ForestOptions, Option<f64>) {
+    let options = ForestOptions {
         tree: tree::options(base),
         n_estimators,
         bootstrap,
         max_samples,
         oob_score,
-    }
+    };
+    (options, fraction)
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -27,6 +38,16 @@ enum Model {
 pub struct Grove(Model);
 
 impl Grove {
+    // Training repeatedly scans a single feature at a time. Make the
+    // detached copy column-major so those scans touch fewer cache lines.
+    fn training_matrix(x: X<'_>) -> sklearn_rust::Matrix {
+        x.as_array()
+            .t()
+            .as_standard_layout()
+            .into_owned()
+            .reversed_axes()
+    }
+
     fn forest(&self) -> &Forest {
         match &self.0 {
             Model::Classes(m) => m,
@@ -50,24 +71,37 @@ impl Grove {
         py: Python<'_>,
         x: X<'_>,
         y: Classes<'_>,
-        settings: Settings,
+        settings: (Settings, Option<String>),
         random: bool,
         name: &str,
         w: Option<Y<'_>>,
-    ) -> PyResult<Self> {
+    ) -> PyResult<(Self, usize)> {
         let criterion = tree::criterion(name)?;
-        let options = options(settings);
-        let x = x.as_array().to_owned();
+        let (settings, balance) = settings;
+        let balance = match balance.as_deref() {
+            None => ForestClassWeight::None,
+            Some("balanced") => ForestClassWeight::Balanced,
+            Some("balanced_subsample") => ForestClassWeight::BalancedSubsample,
+            _ => {
+                return Err(invalid(
+                    "expected class_weight=None, a dictionary, 'balanced' or 'balanced_subsample'",
+                ));
+            }
+        };
+        let (options, fraction) = options(settings);
+        let x = Self::training_matrix(x);
         let y = y.as_array().to_owned();
         let w = tree::weights(w, y.len());
         py.detach(|| {
             if random {
-                ExtraTreesClassifier { options, criterion }.fit_with_sample_weight(&x, &y, &w)
+                ExtraTreesClassifier { options, criterion }
+                    .fit_with_sampling(&x, &y, &w, balance, fraction)
             } else {
-                RandomForestClassifier { options, criterion }.fit_with_sample_weight(&x, &y, &w)
+                RandomForestClassifier { options, criterion }
+                    .fit_with_sampling(&x, &y, &w, balance, fraction)
             }
         })
-        .map(|m| Self(Model::Classes(m)))
+        .map(|(m, draws)| (Self(Model::Classes(m)), draws))
         .map_err(invalid)
     }
     #[staticmethod]
@@ -78,23 +112,45 @@ impl Grove {
         settings: Settings,
         random: bool,
         w: Option<Y<'_>>,
-    ) -> PyResult<Self> {
-        let options = options(settings);
-        let x = x.as_array().to_owned();
+    ) -> PyResult<(Self, usize)> {
+        let (options, fraction) = options(settings);
+        let x = Self::training_matrix(x);
         let y = y.as_array().to_owned();
         let w = tree::weights(w, y.len());
         py.detach(|| {
             if random {
-                ExtraTreesRegressor { options }.fit_with_sample_weight(&x, &y, &w)
+                ExtraTreesRegressor { options }.fit_with_sampling(&x, &y, &w, fraction)
             } else {
-                RandomForestRegressor { options }.fit_with_sample_weight(&x, &y, &w)
+                RandomForestRegressor { options }.fit_with_sampling(&x, &y, &w, fraction)
             }
         })
-        .map(|m| Self(Model::Numbers(m)))
+        .map(|(m, draws)| (Self(Model::Numbers(m)), draws))
         .map_err(invalid)
     }
     fn importance(&self) -> Vec<f64> {
         self.forest().feature_importances().to_vec()
+    }
+    /// Aggregate split diagnostics for the forest study; no training rows.
+    fn split_stats(&self) -> Vec<SplitStats> {
+        use sklearn_rust::tree::Node;
+        self.forest()
+            .trees()
+            .iter()
+            .map(|tree| {
+                let mut counts = vec![0; self.forest().feature_importances().len()];
+                let mut root = None;
+                for node in tree.nodes() {
+                    if let Node::Split {
+                        feature, threshold, ..
+                    } = node
+                    {
+                        root.get_or_insert((*feature, *threshold));
+                        counts[*feature] += 1;
+                    }
+                }
+                (tree.depth(), tree.n_leaves(), counts, root)
+            })
+            .collect()
     }
     fn oob<'py>(&self, py: Python<'py>) -> Option<Oob<'py>> {
         self.forest().out_of_bag.as_ref().map(|o| {

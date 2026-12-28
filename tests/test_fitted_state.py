@@ -41,6 +41,16 @@ def test_saved_aliases_follow_the_copy_even_when_the_native_value_comes_first(re
     assert_array_equal(predictor.parameters()[0], line.coef_)
 
 
+def test_linear_coefficient_export_is_a_writable_snapshot():
+    line = rust.Ridge().fit(X, Y)
+    before = line.predict(QUERY)
+    coef, _ = line._model.parameters()
+    assert isinstance(coef, np.ndarray) and coef.dtype == np.float64
+    coef[:] = np.nan
+    assert_array_equal(line._model.parameters()[0], line.coef_)
+    assert_array_equal(line.predict(QUERY), before)
+
+
 def test_ridge_reload_can_grow_past_the_initial_reservation():
     # 1,025 squared doubles exceed the reader's 8 MiB reservation.
     # Compare all statistics after updating the last column, without
@@ -55,17 +65,25 @@ def test_ridge_reload_can_grow_past_the_initial_reservation():
     assert resumed.__reduce__()[1][2] == stats.__reduce__()[1][2]
 
 
-def test_scaler_keeps_moments_including_a_previously_constant_column(restore):
+@pytest.mark.parametrize("with_mean", [False, True])
+@pytest.mark.parametrize("with_std", [False, True])
+def test_scaler_keeps_moments_including_a_previously_constant_column(restore, with_mean, with_std):
     first = X[:49].copy()
     first[:, 1] = 3.
-    original = rust.StandardScaler().fit(first)
+    options = dict(with_mean=with_mean, with_std=with_std)
+    original = rust.StandardScaler(**options).fit(first)
     restored = restore(original)
+    assert restored.get_params() == original.get_params()
     assert_array_equal(restored.transform(QUERY), original.transform(QUERY))
     restored.partial_fit(X[49:])
-    control = rust.StandardScaler().fit(first).partial_fit(X[49:])
-    assert_array_equal(restored.var_, control.var_)
+    control = rust.StandardScaler(**options).fit(first).partial_fit(X[49:])
+    for attr in ("mean_", "var_", "scale_"):
+        assert_array_equal(getattr(restored, attr), getattr(control, attr))
+    assert_array_equal(restored.transform(QUERY), control.transform(QUERY))
     assert_array_equal(restored.inverse_transform(QUERY), control.inverse_transform(QUERY))
-    assert original.n_samples_seen_ == 49 and original.var_[1] == 0.
+    assert original.n_samples_seen_ == 49 and restored.n_samples_seen_ == 73
+    if with_std:
+        assert original.var_[1] == 0. and restored.var_[1] > 0.
 
 
 @pytest.mark.parametrize("scaler", [rust.MinMaxScaler, rust.MaxAbsScaler])
@@ -83,13 +101,14 @@ def test_same_unit_scale_can_hide_different_extrema(restore, scaler):
         assert_array_equal(restore(resumed).inverse_transform([[expected]]), probe)
 
 
-def test_saved_numeric_pipeline_keeps_the_training_columns_and_units(restore):
+@pytest.mark.parametrize("add_indicator", [False, True])
+def test_saved_numeric_pipeline_keeps_the_training_columns_and_units(restore, add_indicator):
     train = X.copy()
     train[::4, 0], train[:, 1], train[:, 3] = np.nan, np.nan, 7.
     query = QUERY.copy()
     query[::2, 0] = np.nan
     line = rust.Pipeline([
-        ("fill", rust.SimpleImputer(strategy="median")),
+        ("fill", rust.SimpleImputer(strategy="median", add_indicator=add_indicator)),
         ("select", rust.VarianceThreshold()),
         ("scale", rust.RobustScaler()),
         ("line", rust.Ridge()),
@@ -98,8 +117,14 @@ def test_saved_numeric_pipeline_keeps_the_training_columns_and_units(restore):
     assert_array_equal(resumed.predict(query), line.predict(query))
     steps = resumed.named_steps
     assert np.isnan(steps["fill"].statistics_[1])
-    assert_array_equal(steps["select"].get_support(indices=True), [0, 1, 3])
-    assert_array_equal(steps["scale"].center_, np.nanmedian(train[:, [0, 2, 4]], axis=0))
+    kept = [0, 1, 3]
+    centers = np.nanmedian(train[:, [0, 2, 4]], axis=0).tolist()
+    if add_indicator:
+        # Only the first sensor's flag varies. The second is always missing.
+        kept.append(4)
+        centers.append(0.)
+    assert_array_equal(steps["select"].get_support(indices=True), kept)
+    assert_array_equal(steps["scale"].center_, centers)
 
 
 def test_saved_sparse_mask_keeps_an_exact_cutoff_and_implicit_zeros(restore):
@@ -114,6 +139,43 @@ def test_saved_sparse_mask_keeps_an_exact_cutoff_and_implicit_zeros(restore):
     assert selected.format == "csr" and selected.nnz == 2
     assert_array_equal(resumed.inverse_transform(selected).toarray(),
                        [[np.nan, 0., 0., 0.], [0., 0., 0., 7.]])
+
+
+@pytest.mark.parametrize("factory", [rust.SimpleImputer, rust.KNNImputer, rust.IterativeImputer])
+def test_saved_imputer_preserves_the_fitted_mask_and_value_axes(restore, factory):
+    train = [[1., np.nan, 2.], [3., np.nan, 6.], [2., np.nan, np.nan]]
+    query = np.array([[np.nan, 9., np.nan], [2., np.nan, 4.]])
+    model = factory(add_indicator=True).fit(train)
+    model.set_params(add_indicator=False, keep_empty_features=True)
+    saved = restore(model)
+    assert_array_equal(saved.get_feature_names_out(["a", "b", "c"]),
+                       ["a", "c", "missingindicator_b", "missingindicator_c"])
+    assert_array_equal(saved.transform(query), model.transform(query))
+    flags = saved.indicator_.transform(np.isnan(query))
+    assert_array_equal(flags, [[False, True], [True, False]], strict=True)
+    assert_array_equal(saved.transform(query)[:, -2:], flags)
+    saved.fit(train)
+    assert saved.indicator_ is None
+    assert_array_equal(model.indicator_.features_, [1, 2])
+
+
+def test_imputers_saved_before_simple_indicators_keep_their_original_schema(restore):
+    train = [[1., np.nan, 3.], [2., np.nan, 4.]]
+    # Recreate the Python attributes written before indicator mask support.
+    simple = rust.SimpleImputer().fit(train)
+    del simple.add_indicator, simple.indicator_
+    saved = restore(simple)
+    assert saved.indicator_ is None
+    assert saved.get_params()["add_indicator"] is False
+    assert_array_equal(saved.fit_transform(train), [[1., 3.], [2., 4.]])
+    for factory in (rust.KNNImputer, rust.IterativeImputer):
+        model = factory(add_indicator=True).fit(train)
+        del model.indicator_._precomputed
+        saved = restore(model)
+        assert_array_equal(saved.indicator_.transform(np.isnan(train)), [[True], [True]])
+        # An explicit refit switches the exposed indicator back to raw inputs.
+        saved.indicator_.fit(train)
+        assert_array_equal(restore(saved).indicator_.transform(train), [[True], [True]])
 
 
 def test_saved_missing_indicator_rejects_a_new_missing_column(restore):
@@ -154,7 +216,8 @@ def test_saved_label_indicators_keep_threshold_and_order(restore):
 def test_saved_multilabel_vocabulary_keeps_sparse_columns(restore):
     original = rust.MultiLabelBinarizer(sparse_output=True).fit([["c", "a"], [], ["b"]])
     resumed = restore(original)
-    result = resumed.transform([["b", "b", "z"], [], ["c", "a"]])
+    with pytest.warns(UserWarning, match="unknown class"):
+        result = resumed.transform([["b", "b", "z"], [], ["c", "a"]])
     assert result.format == "csr" and result.shape == (3, 3)
     assert_array_equal(result.indices, [1, 0, 2])
     assert resumed.inverse_transform(result) == [("b",), (), ("a", "c")]
@@ -247,7 +310,7 @@ def test_saved_encoder_is_shared_in_the_pipeline_but_isolated_from_refit(restore
     pipeline = rust.Pipeline([
         ("encode", rust.FrozenEstimator(encoder)),
         ("select", rust.VarianceThreshold()),
-        ("scale", "passthrough" if sparse else rust.MaxAbsScaler()),
+        ("scale", rust.MaxAbsScaler()),
         ("line", rust.Ridge()),
     ]).fit(train, [1., -1., 2.])
     query = [["unknown", 0, None], ["é", 2**64 - 2, np.nan]]
@@ -416,6 +479,22 @@ def test_decision_columns_keep_their_class_order(restore, estimator, cuts):
     assert_array_equal(restored.predict(csr_matrix(QUERY)), model.predict(csr_matrix(QUERY)))
     if hasattr(model, "predict_proba"):
         assert_array_equal(restored.predict_proba(QUERY), model.predict_proba(QUERY))
+
+
+def test_logistic_reload_before_and_after_elastic_net(restore):
+    labels = Y > 0.
+    original = rust.LogisticRegression().fit(X, labels)
+    # Simulate the prior wrapper around the same native model format.
+    del original.l1_ratio, original.solver, original.solver_, original.warm_start
+    loaded = restore(original)
+    assert loaded.get_params() == rust.LogisticRegression().get_params()
+    assert loaded.solver_ == "lbfgs"
+    assert_array_equal(loaded.predict_proba(QUERY), original.predict_proba(QUERY))
+    loaded.set_params(l1_ratio=.5, warm_start=True).fit(X, labels)
+    mixed = restore(loaded)
+    assert mixed.solver_ == "owl-qn" and mixed.l1_ratio == .5
+    assert_array_equal(mixed.decision_function(QUERY), loaded.decision_function(QUERY))
+    assert mixed.warm_start and mixed.fit(X, labels).n_iter_[0] == 0
 
 
 def test_grid_with_frozen_preprocessing_keeps_the_trained_winner(restore):

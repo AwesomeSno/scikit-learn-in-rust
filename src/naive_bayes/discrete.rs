@@ -1,4 +1,4 @@
-use crate::{Axis, Labels, Matrix, Result, Vector, argmax, csr::Features};
+use crate::{Axis, Labels, Matrix, Result, Vector, argmax, csr::Features, sample_weight};
 use rayon::prelude::*;
 
 #[cfg(feature = "serde")]
@@ -97,6 +97,26 @@ impl From<ComplementNB> for DiscreteOptions {
 }
 
 impl DiscreteOptions {
+    fn fit_batch(
+        self,
+        x: Features<'_>,
+        y: &Labels,
+        weights: Option<&Vector>,
+    ) -> Result<DiscreteModel> {
+        let mut labels = y.to_vec();
+        labels.sort_unstable();
+        labels.dedup();
+        self.fit_with_prior_and_weights(x, y, &labels, None, weights)
+    }
+
+    /// Use empirical rather than uniform priors unless fixed masses are
+    /// supplied. ComplementNB reports the prior but ignores it when
+    /// comparing two or more classes.
+    pub fn with_fit_prior(mut self, fit_prior: bool) -> Self {
+        self.fit_prior = fit_prior;
+        self
+    }
+
     /// Start a count table with an explicit class vocabulary.
     pub fn fit_with_classes<'a>(
         self,
@@ -104,7 +124,40 @@ impl DiscreteOptions {
         y: &Labels,
         labels: &[usize],
     ) -> Result<DiscreteModel> {
-        DiscreteModel::train(self, x.into(), y, super::declared_classes(labels)?, None)
+        self.fit_with_prior(x, y, labels, None)
+    }
+
+    /// Supply one nonnegative mass per class in **sorted** class order.
+    /// At least one mass must be positive. `None` uses `fit_prior`.
+    pub fn fit_with_prior<'a>(
+        self,
+        x: impl Into<Features<'a>>,
+        y: &Labels,
+        labels: &[usize],
+        class_prior: Option<Vec<f64>>,
+    ) -> Result<DiscreteModel> {
+        self.fit_with_prior_and_weights(x, y, labels, class_prior, None)
+    }
+
+    /// Declare the class vocabulary and optional prior independently of
+    /// sample weights. A zero-weight row can still declare a class.
+    pub fn fit_with_prior_and_weights<'a>(
+        self,
+        x: impl Into<Features<'a>>,
+        y: &Labels,
+        labels: &[usize],
+        class_prior: Option<Vec<f64>>,
+        weights: Option<&Vector>,
+    ) -> Result<DiscreteModel> {
+        DiscreteModel::train(
+            self,
+            x.into(),
+            y,
+            super::declared_classes(labels)?,
+            class_prior,
+            weights,
+            None,
+        )
     }
 }
 
@@ -117,10 +170,15 @@ macro_rules! discrete {
             pub fn new(alpha: f64) -> Self { Self { alpha, ..Self::default() } }
 
             pub fn fit<'a>(&self, x: impl Into<Features<'a>>, y: &Labels) -> Result<DiscreteModel> {
-                let mut labels = y.to_vec();
-                labels.sort_unstable();
-                labels.dedup();
-                self.fit_with_classes(x, y, &labels)
+                DiscreteOptions::from(*self).fit_batch(x.into(), y, None)
+            }
+
+            /// Weight each row after any binarization. Weights must be
+            /// nonnegative with positive finite total mass.
+            pub fn fit_with_sample_weight<'a>(
+                &self, x: impl Into<Features<'a>>, y: &Labels, weights: &Vector,
+            ) -> Result<DiscreteModel> {
+                DiscreteOptions::from(*self).fit_batch(x.into(), y, Some(weights))
             }
 
             /// Declare distinct class IDs in any order, including classes that
@@ -141,6 +199,8 @@ discrete!(ComplementNB, norm: false);
 /// regardless of batch count. Dense and CSR batches can be mixed. With
 /// `serde`, only settings, labels and counts are saved. Reloading builds
 /// the prediction tables with the same smoothing as the last update.
+/// `alpha = 0` disables smoothing. Each distribution must have positive
+/// total mass and prediction requires a normalizable set of class scores.
 #[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct DiscreteModel {
@@ -148,14 +208,50 @@ pub struct DiscreteModel {
     labels: Vec<usize>,
     class_count: Vector,
     feature_count: Matrix,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    class_prior: Option<Vec<f64>>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "std::ops::Not::not"))]
+    weighted: bool,
     #[cfg_attr(feature = "serde", serde(skip))]
     class_log_prior: Vector,
     #[cfg_attr(feature = "serde", serde(skip))]
     feature_log_prob: Matrix,
     #[cfg_attr(feature = "serde", serde(skip))]
     log_odds: Option<Matrix>,
+    // Only unsmoothed Bernoulli can require a feature to occur in a query.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    required: Option<Vec<usize>>,
     #[cfg_attr(feature = "serde", serde(skip))]
     bias: Vector,
+}
+
+fn add_sparse_counts(
+    scores: &mut [f64],
+    packed: &[f64],
+    terms: impl Iterator<Item = (usize, f64)>,
+) {
+    // Explicit zeros must not multiply a log probability of -infinity.
+    let terms = terms.filter(|&(_, v)| v != 0.);
+    if let [a, b] = scores {
+        // Keep both sums local, starting with the priors in the same order
+        // as dense prediction. Reassociating terms can change close calls.
+        let weights = packed.as_chunks::<2>().0;
+        let mut pair = [*a, *b];
+        for (j, v) in terms {
+            let [x, y] = weights[j];
+            pair[0] += v * x;
+            pair[1] += v * y;
+        }
+        scores.copy_from_slice(&pair);
+    } else {
+        let classes = scores.len();
+        for (j, v) in terms {
+            let weights = &packed[j * classes..(j + 1) * classes];
+            for (s, &w) in scores.iter_mut().zip(weights) {
+                *s += v * w;
+            }
+        }
+    }
 }
 
 impl DiscreteModel {
@@ -181,6 +277,22 @@ impl DiscreteModel {
         self.partial_fit_with_config(x, y, self.options)
     }
 
+    /// Add weighted rows, retaining the fitted smoothing, threshold and prior.
+    pub fn partial_fit_with_sample_weight<'a>(
+        &mut self,
+        x: impl Into<Features<'a>>,
+        y: &Labels,
+        weights: &Vector,
+    ) -> Result<()> {
+        self.partial_fit_with_prior_and_weights(
+            x,
+            y,
+            self.options,
+            self.class_prior.clone(),
+            Some(weights),
+        )
+    }
+
     /// Count this batch with the new settings, then smooth the accumulated
     /// counts. A new Bernoulli cutoff only affects incoming observations.
     pub fn partial_fit_with_config<'a>(
@@ -189,11 +301,44 @@ impl DiscreteModel {
         y: &Labels,
         config: impl Into<DiscreteOptions>,
     ) -> Result<()> {
+        self.partial_fit_with_prior(x, y, config, self.class_prior.clone())
+    }
+
+    /// Update the accumulated counts and replace the fixed prior. Pass
+    /// `None` to use the new configuration's empirical or uniform prior.
+    pub fn partial_fit_with_prior<'a>(
+        &mut self,
+        x: impl Into<Features<'a>>,
+        y: &Labels,
+        config: impl Into<DiscreteOptions>,
+        class_prior: Option<Vec<f64>>,
+    ) -> Result<()> {
+        self.partial_fit_with_prior_and_weights(x, y, config, class_prior, None)
+    }
+
+    /// Weight only this batch and refresh the likelihood and prior from
+    /// the accumulated counts. `None` weights give every row unit mass.
+    pub fn partial_fit_with_prior_and_weights<'a>(
+        &mut self,
+        x: impl Into<Features<'a>>,
+        y: &Labels,
+        config: impl Into<DiscreteOptions>,
+        class_prior: Option<Vec<f64>>,
+        weights: Option<&Vector>,
+    ) -> Result<()> {
         let options = config.into();
         if std::mem::discriminant(&self.options.kind) != std::mem::discriminant(&options.kind) {
             return Err("cannot change the likelihood of an existing count table");
         }
-        *self = Self::train(options, x.into(), y, self.labels.clone(), Some(self))?;
+        *self = Self::train(
+            options,
+            x.into(),
+            y,
+            self.labels.clone(),
+            class_prior,
+            weights,
+            Some(self),
+        )?;
         Ok(())
     }
 
@@ -202,12 +347,12 @@ impl DiscreteModel {
         x: Features<'_>,
         y: &Labels,
         labels: Vec<usize>,
+        class_prior: Option<Vec<f64>>,
+        weights: Option<&Vector>,
         previous: Option<&mut Self>,
     ) -> Result<Self> {
         let DiscreteOptions { kind, alpha, .. } = options;
-        if alpha <= 0. || !alpha.is_finite() {
-            return Err("alpha must be finite and positive");
-        }
+        super::check_alpha(alpha)?;
         let (nrows, width) = x.shape();
         if nrows != y.len()
             || previous
@@ -216,7 +361,10 @@ impl DiscreteModel {
         {
             return Err("expected one label per row and matching feature count");
         }
+        super::check_prior(class_prior.as_deref(), labels.len())?;
+        sample_weight::check(weights, nrows, sample_weight::Rules::FINITE_MASS)?;
         kind.validate(x)?;
+        let weighted = weights.is_some() || previous.as_ref().is_some_and(|m| m.weighted);
         let (mut class_count, mut feature_count) = match previous.as_ref() {
             Some(m) => (m.class_count.clone(), m.feature_count.clone()),
             None => (
@@ -235,11 +383,27 @@ impl DiscreteModel {
                     .binary_search(&label)
                     .map_err(|_| "unknown class in batch")?
             };
-            class_count[k] += 1.;
+            let weight = weights.map_or(1., |w| w[i]);
+            class_count[k] += weight;
             let mut row = feature_count.row_mut(k);
-            x.visit(i, |j, v| row[j] += kind.value(v));
+            if weight == 1. {
+                x.visit(i, |j, v| row[j] += kind.value(v));
+            } else if weight > 0. {
+                x.visit(i, |j, v| row[j] += weight * kind.value(v));
+            }
         }
-        Self::from_counts(options, labels, class_count, feature_count, previous)
+        if weighted && !class_count.sum().is_finite() {
+            return Err("cumulative sample weight overflow");
+        }
+        Self::from_counts(
+            options,
+            labels,
+            class_count,
+            feature_count,
+            class_prior,
+            weighted,
+            previous,
+        )
     }
 
     fn from_counts(
@@ -247,25 +411,35 @@ impl DiscreteModel {
         labels: Vec<usize>,
         class_count: Vector,
         feature_count: Matrix,
+        class_prior: Option<Vec<f64>>,
+        weighted: bool,
         previous: Option<&mut Self>,
     ) -> Result<Self> {
-        let prior = if options.fit_prior {
-            let n = class_count.sum();
-            class_count.mapv(|v| (v / n).ln())
-        } else {
-            Vector::from_elem(class_count.len(), -(class_count.len() as f64).ln())
-        };
+        let prior = super::log_prior(&class_count, options.fit_prior, class_prior.as_deref());
         let mut bias = prior.clone();
         let (weights, log_odds) =
             likelihood::tables(options, &class_count, &feature_count, &mut bias, previous)?;
+        let required = log_odds
+            .as_ref()
+            .filter(|_| options.alpha == 0.)
+            .map(|odds| {
+                odds.rows()
+                    .into_iter()
+                    .map(|row| row.iter().filter(|&&v| v == f64::INFINITY).count())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|hits| hits.iter().any(|&n| n > 0));
         Ok(Self {
             options,
             labels,
             class_count,
             feature_count,
+            class_prior,
+            weighted,
             class_log_prior: prior,
             feature_log_prob: weights,
             log_odds,
+            required,
             bias,
         })
     }
@@ -280,12 +454,59 @@ impl DiscreteModel {
         kind.validate(x)?;
         let weights = self.log_odds.as_ref().unwrap_or(&self.feature_log_prob);
         let mut out = Matrix::zeros((n, self.labels.len()));
-        out.axis_iter_mut(Axis(0))
+        let rows = out
+            .axis_iter_mut(Axis(0))
             .into_par_iter()
             .with_min_len(128)
-            .enumerate()
-            .try_for_each(|(i, mut row)| {
+            .enumerate();
+        let classes = self.labels.len();
+        if let (Likelihood::Counts, Features::Sparse(x)) = (kind, x)
+            && weights.strides() == [1, classes as isize]
+            && let Some(packed) = weights.as_slice_memory_order()
+        {
+            rows.try_for_each(|(i, mut row)| {
                 row.assign(&self.bias);
+                add_sparse_counts(row.as_slice_mut().unwrap(), packed, x.row(i));
+                super::normalize_log(row)
+            })?;
+        } else if let Some(required) = &self.required {
+            // Canonical CSR visits each column at most once. Count off
+            // required hits in O(classes) scratch, including empty queries.
+            rows.try_for_each_init(
+                || required.clone(),
+                |left, (i, mut row)| {
+                    left.copy_from_slice(required);
+                    row.assign(&self.bias);
+                    x.visit(i, |j, v| {
+                        if kind.value(v) != 0. {
+                            for ((s, needed), &w) in
+                                row.iter_mut().zip(&mut *left).zip(weights.column(j))
+                            {
+                                if w == f64::INFINITY {
+                                    *needed -= 1;
+                                } else {
+                                    *s += w;
+                                }
+                            }
+                        }
+                    });
+                    for (s, &missing) in row.iter_mut().zip(left.iter()) {
+                        if missing > 0 {
+                            *s = f64::NEG_INFINITY;
+                        }
+                    }
+                    super::normalize_log(row)
+                },
+            )?;
+        } else {
+            rows.try_for_each(|(i, mut row)| {
+                row.assign(&self.bias);
+                // Normalized complement weights sum to one per class. A
+                // constant row adds the same score everywhere. Cancel it
+                // before rounded products can break the tie or overflow.
+                if matches!(kind, Likelihood::Complement(true)) && x.is_constant_row(i) {
+                    return super::normalize_log(row);
+                }
                 x.visit(i, |j, v| {
                     let value = kind.value(v);
                     if value != 0. {
@@ -294,8 +515,17 @@ impl DiscreteModel {
                         }
                     }
                 });
+                if self.options.alpha == 0.
+                    && matches!(kind, Likelihood::Complement(false))
+                    && row.iter().any(|&v| v == f64::INFINITY)
+                {
+                    return Err(
+                        "cannot normalize infinite complement scores; use a positive alpha",
+                    );
+                }
                 super::normalize_log(row)
             })?;
+        }
         Ok(out)
     }
 

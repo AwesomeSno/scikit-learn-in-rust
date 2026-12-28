@@ -12,6 +12,102 @@ fn regressor() -> HistGradientBoostingRegressor {
 }
 
 #[test]
+fn residual_percentiles_distinguish_interpolation_from_unit_weights() -> Result<()> {
+    use HistRegressionLoss::{AbsoluteError, Quantile};
+    let x = Matrix::from_shape_fn((8, 1), |(i, _)| i as f64);
+    let y = array![0., 1., 2., 4., 6., 8., 10., 1000.];
+    let w = Vector::ones(8);
+    let cfg = regressor()
+        .with_max_leaf_nodes(Some(2))
+        .with_min_samples_leaf(2);
+    for (weights, loss, baseline, cut, left, right, cost) in [
+        (None, AbsoluteError, 5., 4, 1.5, 9., 125.125),
+        (Some(&w), AbsoluteError, 4., 3, 1., 8., 125.25),
+        (None, Quantile(0.5), 5., 4, 1.5, 9., 62.5625),
+        (None, Quantile(0.25), 1.75, 2, 0.25, 4.5, 31.765625),
+        (Some(&w), Quantile(0.25), 1., 2, 0., 4., 31.71875),
+    ] {
+        let fit = cfg.fit_with_loss(&x, &y, weights, loss)?;
+        assert_eq!(fit.baseline(), &array![baseline]);
+        let expected = Vector::from_shape_fn(8, |i| if i < cut { left } else { right });
+        assert_eq!(fit.predict(&x)?, expected);
+        close(fit.train_loss[1], cost);
+    }
+    for q in [0., 1., -0.5, f64::INFINITY, f64::NAN] {
+        assert!(cfg.fit_with_loss(&x, &y, None, Quantile(q)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn pinball_equal_counts_keep_the_first_split_across_different_bins() -> Result<()> {
+    let y = Vector::from_shape_fn(18, |i| i as f64);
+    let mut x = Matrix::from_shape_fn((18, 2), |(i, j)| {
+        (i >= 14) as u8 as f64 + (j == 0 && i >= 3) as u8 as f64
+    });
+    x.swap([13, 0], [14, 0]);
+    // Both left children take 14 overpredictions, but one adds them
+    // as 3 + 11 rows. The two partitions disagree on rows 13 and 14.
+    let fit = regressor()
+        .with_l2_regularization(1.)
+        .with_max_leaf_nodes(Some(2))
+        .fit_with_loss(&x, &y, None, HistRegressionLoss::Quantile(0.9))?;
+    let pred = fit.predict(&x)?;
+    for (i, &value) in pred.iter().enumerate() {
+        close(value, if x[[i, 0]] <= 1.5 { 11.7 } else { 16.7 });
+    }
+    Ok(())
+}
+
+#[test]
+fn every_finished_leaf_fits_its_own_weighted_residuals() -> Result<()> {
+    let x = Matrix::from_shape_fn((257, 5), |(i, j)| ((i * (j + 1) + j) % 29) as f64);
+    let w = Vector::from_shape_fn(x.nrows(), |i| (i % 5) as f64);
+    let y = Vector::from_shape_fn(x.nrows(), |i| {
+        if w[i] == 0. {
+            1e100
+        } else {
+            x[[i, 0]] * x[[i, 1]] + (i % 17) as f64
+        }
+    });
+    let cfg = regressor()
+        .with_max_iter(7)
+        .with_learning_rate(0.25)
+        .with_l2_regularization(3.)
+        .with_max_leaf_nodes(Some(5))
+        .with_max_features(0.8);
+    let fit = cfg.fit_with_loss(&x, &y, Some(&w), HistRegressionLoss::Quantile(0.75))?;
+    assert!(fit.trees().iter().any(|tree| tree.n_leaves() == 5));
+    let ids = fit.apply(&x)?;
+    let mut before = Vector::from_elem(y.len(), fit.baseline()[0]);
+    for (stage, after) in fit.staged_predict(x.clone())?.enumerate() {
+        for (id, node) in fit.trees()[stage].nodes().iter().enumerate() {
+            let HistNode::Leaf { value, .. } = node else {
+                continue;
+            };
+            // Replicate integer weights for a direct upper-quartile check.
+            let mut residuals: Vec<_> = (0..y.len())
+                .filter(|&i| ids[[i, stage]] == id)
+                .flat_map(|i| std::iter::repeat_n(y[i] - before[i], w[i] as usize))
+                .collect();
+            residuals.sort_unstable_by(f64::total_cmp);
+            let rank = (3 * residuals.len()).div_ceil(4);
+            close(*value, residuals[rank - 1] * 0.25);
+        }
+        let cost: f64 = (0..y.len())
+            .map(|i| {
+                let r = y[i] - after[i];
+                w[i] * (0.75 * r).max(-0.25 * r)
+            })
+            .sum();
+        close(fit.train_loss[stage + 1], cost / w.sum());
+        before = after;
+    }
+    assert_eq!(fit.predict(&x)?, before);
+    Ok(())
+}
+
+#[test]
 fn regularized_gain_and_leaves_use_the_missing_bin() -> Result<()> {
     let x = array![[1.], [2.], [3.], [4.], [f64::NAN], [f64::NAN]];
     let model = regressor()
@@ -227,6 +323,71 @@ fn zero_mass_binary_prior_is_clipped_and_holdout_needs_two_contributing_sets() -
 }
 
 #[test]
+fn indicator_blocks_keep_light_children_zero_mass_rows_and_first_ties() -> Result<()> {
+    // The final two rows meet the count limit, but only one has curvature.
+    // Subtracting the larger child's curvature from the parent loses it.
+    for n in [255, 256, 513] {
+        for width in 4..=7 {
+            let x = Matrix::from_shape_fn((n, width), |(i, j)| {
+                if j == 3 || j == width - 1 {
+                    f64::from(i >= n - 2)
+                } else {
+                    f64::from(i % (j + 2) == 0)
+                }
+            });
+            let mut y = Vector::zeros(n);
+            y[n - 1] = 9.;
+            let mut w = Vector::from_elem(n, 1e18);
+            w[n - 2] = 0.;
+            w[n - 1] = 1.;
+            let fit = regressor()
+                .with_min_samples_leaf(2)
+                .with_max_leaf_nodes(Some(2))
+                .fit_with_sample_weight(&x, &y, &w)?;
+            assert!(matches!(
+                fit.trees()[0].nodes(),
+                [
+                    HistNode::Split {
+                        feature: 3,
+                        missing_left: true,
+                        ..
+                    },
+                    HistNode::Leaf { .. },
+                    HistNode::Leaf { count: 2, .. }
+                ]
+            ));
+            close(fit.predict(&x)?[n - 2], 9.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_two_bin_column_with_missing_values_needs_a_separate_count() -> Result<()> {
+    for width in 1..=7 {
+        let x = Matrix::from_shape_fn((300, width), |(i, j)| {
+            if j == width - 1 && i >= 297 {
+                f64::NAN
+            } else {
+                (i % 2) as f64
+            }
+        });
+        let y = Vector::from_shape_fn(300, |i| if i >= 297 { 10. } else { 0. });
+        let fit = regressor()
+            .with_min_samples_leaf(3)
+            .with_max_leaf_nodes(Some(2))
+            .fit(&x, &y)?;
+        assert!(matches!(
+            fit.trees()[0].nodes()[0],
+            HistNode::Split { feature, threshold, missing_left: false, .. }
+                if feature == width - 1 && threshold == f64::INFINITY
+        ));
+        close(fit.predict(&x)?[299], 10.);
+    }
+    Ok(())
+}
+
+#[test]
 fn blocked_scans_keep_feature_order_and_rare_curvature() -> Result<()> {
     // The best column and its duplicate are in different blocks. The last
     // row has enough curvature for a leaf, but adding it to 1e18 erases it.
@@ -368,6 +529,37 @@ fn packed_and_strided_queries_agree_at_every_stage_and_across_tile_edges() -> Re
 }
 
 #[test]
+fn training_loss_matches_rerouting_each_weighted_multiclass_stage() -> Result<()> {
+    let x = Matrix::from_shape_fn((257, 9), |(i, j)| match (i * (2 * j + 1) + j) % 37 {
+        0 => f64::NAN,
+        1 => f64::INFINITY,
+        k => k as f64,
+    });
+    let y = Labels::from_shape_fn(x.nrows(), |i| (i / 7 + i % 2) % 3);
+    let w = Vector::from_shape_fn(x.nrows(), |i| (i % 5) as f64);
+    // A capped tree can have both terminal leaves and leaves with pending
+    // splits. Without a leaf cap the depth limit ends growth instead.
+    for leaves in [Some(2), Some(6), None] {
+        let fit = HistGradientBoostingClassifier::new()
+            .with_max_iter(7)
+            .with_max_leaf_nodes(leaves)
+            .with_max_depth(Some(4))
+            .with_min_samples_leaf(3)
+            .with_max_features(0.75)
+            .with_max_bins(16)
+            .fit_with_sample_weight(&x, &y, &w)?;
+        if let Some(limit) = leaves {
+            assert!(fit.trees().iter().any(|t| t.n_leaves() == limit));
+        }
+        for (stage, p) in fit.staged_predict_proba(x.clone())?.enumerate() {
+            let loss: f64 = (0..y.len()).map(|i| -w[i] * p[[i, y[i]]].ln()).sum();
+            close(fit.train_loss[stage + 1], loss / w.sum());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stopping_counts_from_baseline_and_keeps_the_last_stage() -> Result<()> {
     let x = array![[0.], [1.], [2.], [3.]];
     let y = array![0., 0., 2., 2.];
@@ -407,6 +599,67 @@ fn validation_can_stop_while_training_loss_is_falling() -> Result<()> {
     let held = fit.validation_loss.as_ref().unwrap();
     close(held[0], 8. / 9.);
     close(held[1], 25. / 18.);
+    Ok(())
+}
+
+#[test]
+fn a_lone_signal_reveals_the_seeded_subset_at_the_root() -> Result<()> {
+    // Each fit can split only if its one informative feature is drawn.
+    // Seven columns at half the width means four candidates, not three.
+    let y = array![-1., -1., 1., 1.];
+    let cfg = regressor()
+        .with_max_leaf_nodes(Some(2))
+        .with_max_features(0.5)
+        .with_random_state(42);
+    for (width, selected) in [(7, &[2, 4, 5, 6][..]), (6, &[2, 4, 5][..])] {
+        let mut found = Vec::new();
+        for j in 0..width {
+            let mut x = Matrix::zeros((4, width));
+            x.column_mut(j).assign(&y);
+            let mut q = Matrix::zeros((1, width));
+            q[[0, j]] = 0.5;
+            match cfg.fit(&x, &y)?.predict(&q)?[0] {
+                1. => found.push(j),
+                0. => {}
+                other => panic!("unexpected prediction: {other}"),
+            }
+        }
+        assert_eq!(found, selected);
+    }
+    Ok(())
+}
+
+#[test]
+fn external_draws_replay_a_weighted_fit_and_can_change_only_the_feature_sample() -> Result<()> {
+    let x = Matrix::from_shape_fn((64, 7), |(i, j)| if j == 2 { i as f64 } else { 0. });
+    let y = Vector::from_shape_fn(64, |i| if i < 32 { -1. } else { 1. });
+    let w = Vector::from_shape_fn(64, |i| (i % 3 + 1) as f64);
+    let cfg = regressor()
+        .with_early_stopping(true)
+        .with_validation_fraction(Some(0.25))
+        .with_max_features(0.5);
+    let seeds = HistBoostingSeeds {
+        split: 1_608_637_542,
+        features: 3_421_126_067,
+    };
+    let expected = cfg
+        .with_random_state(42)
+        .fit_with_sample_weight(&x, &y, &w)?;
+    let replay = cfg.fit_with_seeds(&x, &y, Some(&w), seeds)?;
+    assert_eq!(expected.validation_loss, replay.validation_loss);
+    assert_eq!(expected.predict(&x)?, replay.predict(&x)?);
+    let other = cfg.fit_with_seeds(
+        &x,
+        &y,
+        Some(&w),
+        HistBoostingSeeds {
+            features: 0,
+            ..seeds
+        },
+    )?;
+    assert_eq!(replay.bin_thresholds(), other.bin_thresholds());
+    assert_eq!(replay.baseline(), other.baseline());
+    assert_ne!(replay.predict(&x)?, other.predict(&x)?);
     Ok(())
 }
 

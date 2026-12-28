@@ -1,10 +1,12 @@
 """Density connectivity, weighted centroid fits and streaming updates."""
+import pickle
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy import sparse
-from sklearn import cluster
-from sklearn.base import clone
+from sklearn import cluster, impute, pipeline
+from sklearn.base import clone, get_tags
 from sklearn.cluster import DBSCAN
 from sklearn.datasets import make_moons
 from sklearn.metrics import adjusted_rand_score
@@ -62,6 +64,125 @@ def test_dbscan_scalar_weights_and_failed_refit():
         assert_array_equal(fit.core_sample_indices_, [0])
 
 
+@pytest.mark.parametrize("factory", [sparse.csr_matrix, sparse.csc_matrix,
+                                     sparse.csr_array, sparse.csc_array])
+@pytest.mark.parametrize("dtype", [np.int32, np.float32, np.float64])
+def test_dbscan_core_rows_keep_sparse_storage_and_dtype(factory, dtype):
+    # Empty and explicitly zero rows coincide. Both touch (3,4) at eps.
+    x = factory(sparse.csr_matrix((np.array([0, 3, 4, 6, 8, 100], dtype=dtype),
+                                   [0, 0, 1, 0, 1, 1], [0, 0, 1, 3, 5, 6]), (5, 2)))
+    model = rust.DBSCAN(eps=5, min_samples=3)
+    for weights in (None, [1, 1, 1, -3, 0], -1., 2):
+        ref = DBSCAN(**model.get_params()).fit(x, sample_weight=weights)
+        assert_array_equal(model.fit_predict(x, sample_weight=weights), ref.labels_)
+        assert_array_equal(model.core_sample_indices_, ref.core_sample_indices_)
+        assert model.n_clusters_ == len(set(ref.labels_) - {-1})
+        actual, expected = model.components_, ref.components_
+        assert type(actual) is type(expected)
+        assert actual.shape == expected.shape
+        assert actual.dtype == expected.dtype
+        if sparse.issparse(expected):
+            assert not np.shares_memory(actual.data, x.data)
+            for field in ("indptr", "indices", "data"):
+                assert_array_equal(getattr(actual, field), getattr(expected, field))
+        else:
+            assert actual.shape == (0, 2)
+
+
+def test_dbscan_duplicate_coordinates_and_failed_sparse_refits(monkeypatch):
+    # In row 0, two entries cancel. Its distance from the empty row is 3.
+    x = sparse.csr_matrix(([3., 4., 0., -4.], [2, 0, 1, 0], [0, 4, 4]), (2, 3))
+    before = x.copy()
+    monkeypatch.setattr(sparse.csr_matrix, "toarray", lambda *_: pytest.fail("densified CSR"))
+    model = rust.DBSCAN(eps=3, min_samples=2).fit(x)
+    assert_array_equal(model.labels_, [0, 0])
+    assert_array_equal(model.core_sample_indices_, [0, 1])
+    for field in ("indptr", "indices", "data"):
+        assert_array_equal(getattr(x, field), getattr(before, field))
+        assert_array_equal(getattr(model.components_, field), getattr(before, field))
+    for bad in [sparse.csr_array([[np.nan]]), sparse.csc_matrix([[np.inf]]),
+                sparse.csr_matrix([[1j]]), sparse.csr_matrix((2, 0))]:
+        with pytest.raises(ValueError):
+            model.fit(bad)
+    for w in [[0, -0.], [1, np.nan], [1]]:
+        with pytest.raises(ValueError):
+            model.fit(x, sample_weight=w)
+    assert model.n_features_in_ == 3
+    assert_array_equal(model.labels_, [0, 0])
+    assert_array_equal(model.components_.data, before.data)
+
+
+@pytest.mark.parametrize("family", ["matrix", "array"])
+@pytest.mark.parametrize("dtype,readings,total", [
+    (np.int8, [100, 100], 200), (bool, [True, True], 2),
+    (np.float32, [1e8, 1, -1e8], 1),
+])
+def test_dbscan_clusters_and_returns_the_same_duplicate_readings(family, dtype, readings, total):
+    values = np.array(readings, dtype=dtype)
+    n = len(values)
+    # A narrow reduction would turn 200 into -56, 2 into True, or 1 into 0.
+    # Compare with a reference that has already summed the coordinates exactly.
+    ref = DBSCAN(eps=abs(total) / 2, min_samples=1).fit([[total], [0]])
+    for name, args in [
+        ("coo", (values, ([0] * n, [0] * n))),
+        ("csr", (values, [0] * n, [0, n, n])),
+        ("csc", (values, [0] * n, [0, n])),
+    ]:
+        rows = getattr(sparse, f"{name}_{family}")(args, shape=(2, 1))
+        model = rust.DBSCAN(eps=ref.eps, min_samples=1).fit(rows)
+        assert_array_equal(model.labels_, ref.labels_)
+        assert_array_equal(model.core_sample_indices_, ref.core_sample_indices_)
+        assert_array_equal(model.components_.toarray(), ref.components_)
+        assert type(model.components_) is getattr(sparse, f"csr_{family}")
+        assert model.components_.dtype == np.float64
+        assert_array_equal(rows.data, readings)
+        assert rows.nnz == n
+
+
+def test_dbscan_keeps_unique_unsorted_integer_components_exact():
+    value = 2**53 + 1
+    x = sparse.csr_array(([value, 7], [1, 0], [0, 2]), shape=(1, 2))
+    fit = rust.DBSCAN(min_samples=1).fit(x)
+    assert fit.components_.dtype == x.dtype
+    assert fit.components_[0, 1] == value
+    assert_array_equal(x.indices, [1, 0])
+
+
+def test_dbscan_common_column_cannot_make_an_isolated_row_core():
+    # Squaring the shared coordinate gives 2**72, where even adding 5**2
+    # rounds away. The reference sparse norm/dot-product path loses the gap.
+    for common in [0., 2.**36]:
+        x = sparse.csr_matrix([[common, v] for v in [0., 1., 2., 5.]])
+        ref = DBSCAN(eps=1, min_samples=2).fit(x)
+        assert_array_equal(ref.labels_, [0, 0, 0, 0 if common else -1])
+        for data in (x, x.toarray()):
+            result = rust.DBSCAN(eps=1, min_samples=2).fit(data)
+            assert_array_equal(result.labels_, [0, 0, 0, -1])
+            assert_array_equal(result.core_sample_indices_, [0, 1, 2])
+
+
+@pytest.mark.parametrize("flags", [False, True])
+def test_dbscan_missingness_flag_changes_a_weighted_border_after_imputation(flags):
+    x = sparse.csc_matrix([[0., 0., 0.], [0., 0., np.nan], [3., 4., 0.],
+                           [6., 8., 0.], [0., 100., 0.]])
+    weights = [2, 1, 1, 0, -4]
+    model = rust.Pipeline([("fill", rust.SimpleImputer(strategy="median")),
+                           ("group", rust.DBSCAN(eps=5, min_samples=4))])
+    tags = get_tags(model).input_tags
+    assert tags.sparse and tags.allow_nan
+    fitted = clone(model).set_params(fill__add_indicator=flags).fit(x, group__sample_weight=weights)
+    result = pickle.loads(pickle.dumps(fitted)).named_steps["group"]
+    ref = pipeline.Pipeline([("fill", impute.SimpleImputer(strategy="median", add_indicator=flags)),
+                             ("group", DBSCAN(eps=5, min_samples=4))])
+    expected = ref.fit(x, group__sample_weight=weights).named_steps["group"]
+    assert_array_equal(result.labels_, expected.labels_)
+    assert_array_equal(result.core_sample_indices_, expected.core_sample_indices_)
+    assert result.components_.format == "csr"
+    assert_array_equal(result.components_.toarray(), expected.components_.toarray())
+    assert_array_equal(result.core_sample_indices_, [0] if flags else [0, 1, 2])
+    assert_array_equal(result.labels_, [0, 0, 0, -1 if flags else 0, -1])
+
+
 def cloud():
     rng = np.random.default_rng(791)
     x = rng.normal(size=(537, 13))
@@ -70,6 +191,100 @@ def cloud():
     w = rng.uniform(.2, 2.8, len(x))
     w[::13] = 0
     return x, w
+
+
+@pytest.mark.parametrize("init", ["random", "k-means++", "explicit"])
+def test_padded_lloyd_restores_full_centers_before_prediction(init):
+    rng = np.random.default_rng(41)
+    x = np.zeros((1043, 320))
+    x[:, 41:298] = rng.normal(size=(len(x), 257))
+    x[-1, 7] = 19.
+    if init == "explicit":
+        init = x[:8].copy()
+        init[0, 6] = 30.  # Zero in training, but relevant to the initial assignment.
+    args = dict(n_clusters=8, init=init, random_state=42, n_init=1, max_iter=6)
+    full = rust.KMeans(**args).fit(np.asfortranarray(x))
+    model = pickle.loads(pickle.dumps(rust.KMeans(**args).fit(x)))
+    assert model.n_features_in_ == x.shape[1]
+    assert_array_equal(model.cluster_centers_, full.cluster_centers_)
+    assert_array_equal(model.labels_, full.labels_)
+    assert (model.inertia_, model.n_iter_) == (full.inertia_, full.n_iter_)
+    q = rng.normal(size=(17, 320))
+    assert_array_equal(model.predict(q), full.predict(q))
+    assert_array_equal(model.transform(q), full.transform(q))
+    assert model.score(q) == full.score(q)
+    x[-1, 0] = np.nan
+    with pytest.raises(ValueError):
+        model.fit(x)
+    assert_array_equal(model.labels_, full.labels_)
+
+
+@pytest.mark.parametrize("clusters", [1, 8])
+def test_lloyd_wide_prediction_checks_inertia_across_copies(clusters):
+    width = 512
+    centers = np.zeros((clusters, width))
+    centers[:, 1] = np.arange(clusters)
+    model = rust.KMeans(n_clusters=clusters, init=centers, n_init=1).fit(centers)
+    # Each 8 MiB input block has finite inertia, but together they overflow.
+    # The second large value is in the one-row tail and was zero in training.
+    q = np.zeros((4097, width))
+    q[0, 0] = q[-1, -1] = 1e154
+    for start in (0, 2048, 4096):
+        assert not model.predict(q[start:start + 2048]).any()
+    with pytest.raises(ValueError, match="inertia overflow"):
+        model.predict(q)
+
+    # A later nonfinite input takes precedence over an earlier finite-input
+    # overflow. Restoring a valid tail leaves the fitted model usable.
+    q[2048, 0] = 1e154
+    q[-1, -1] = np.nan
+    with pytest.raises(ValueError, match="without NaN"):
+        model.predict(q)
+    q[:, :] = 0.
+    assert not model.predict(q).any()
+    # An ordinary first copy may use the product screen. A later unsafe
+    # block must send the *entire* query through the normal reduction.
+    q[2048, 0] = q[-1, -1] = 1e154
+    with pytest.raises(ValueError, match="inertia overflow"):
+        model.predict(q)
+
+
+def test_lloyd_wide_prediction_keeps_first_ties_and_layout_fallbacks():
+    x = np.zeros((8, 512))
+    x[:, 0] = [0., 2., 8., 16., 24., 32., 40., 48.]
+    fitted = rust.KMeans(n_clusters=len(x), init=x, n_init=1).fit(x)
+    model = pickle.loads(pickle.dumps(fitted))
+    q = np.zeros((4097, x.shape[1]))
+    q[:, 0] = np.resize([1., np.nextafter(1., 2.), 5., 7., 47.], len(q))
+    expected = np.resize([0, 1, 1, 2, 7], len(q))
+    assert_array_equal(model.predict(q), expected)
+    assert_array_equal(model.predict(q[::-1]), expected[::-1])
+    assert_array_equal(model.predict(sparse.csr_array(q)), expected)
+    for n in (1, 32):
+        assert_array_equal(model.predict(q[:n]), expected[:n])
+
+
+def test_lloyd_short_wide_queries_match_reference_after_restore():
+    # Integer coordinates give exactly representable means and ties. The
+    # final feature occurs only at prediction time, including in row one.
+    initial = np.zeros((8, 784))
+    initial[:, 0] = np.arange(8) * 4
+    x = np.repeat(initial, 2, axis=0)
+    x[:, 1] = np.tile([-1., 1.], len(initial))
+    opts = dict(n_clusters=len(initial), init=initial, n_init=1, random_state=42)
+    ref = cluster.KMeans(**opts).fit(x)
+    model = pickle.loads(pickle.dumps(rust.KMeans(**opts).fit(x)))
+    assert_array_equal(model.cluster_centers_, ref.cluster_centers_)
+    assert_array_equal(model.labels_, ref.labels_)
+    assert model.inertia_ == ref.inertia_ == 16.
+    assert model.n_iter_ == ref.n_iter_
+    q = np.zeros((32, x.shape[1]))
+    q[:, 0] = np.arange(32)
+    q[:, -1] = np.arange(1, 33)
+    expected = np.minimum(7, (np.arange(32) + 1) // 4)
+    for n in (1, 32):
+        assert_array_equal(ref.predict(q[:n]), expected[:n])
+        assert_array_equal(model.predict(q[:n]), expected[:n])
 
 
 @pytest.mark.parametrize("name", ["KMeans", "MiniBatchKMeans"])

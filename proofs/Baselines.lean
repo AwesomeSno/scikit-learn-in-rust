@@ -2,6 +2,79 @@ import Std
 
 namespace Baselines
 
+-- Two names share a column. Using the same relative sign in both rows,
+-- the mean of the two possible hashed dot products is the original dot
+-- product. This is an average over signs, not a promise for one hash.
+theorem signed_bucket_average (x y u v : Int) :
+    (x+y)*(u+v) + (x-y)*(u-v) = 2*(x*u+y*v) ∧
+    (x-y)*(u-v) - (x*u+y*v) = -(x*v+y*u) := by
+  constructor <;> grind
+
+-- Each token contributes +1 or -1. Testing the reduced value instead
+-- of the stored coordinate loses exactly the nonempty balanced buckets.
+theorem binary_bucket_cancellation (pos neg : Nat) :
+    let occupied := if pos + neg = 0 then 0 else 1
+    let nonzero := if (pos : Int) - neg = 0 then 0 else 1
+    nonzero ≤ occupied ∧
+      (nonzero ≠ occupied ↔ pos = neg ∧ 0 < pos) := by
+  dsimp only
+  split <;> split <;> omega
+
+-- One count per document comes from the first occurrence. All other
+-- occurrences are repeats. Blank documents contribute zero to both sums.
+theorem term_frequency_split (rows : List Nat) :
+    rows.sum = (rows.map (fun n => if n = 0 then 0 else 1)).sum +
+      (rows.map (fun n => n - 1)).sum := by
+  induction rows with
+  | nil => rfl
+  | cons n ns ih =>
+    simp only [List.map_cons, List.sum_cons]
+    split <;> omega
+
+-- Suppose b occurs in more documents. With one slot and no tie,
+-- a wins by raw count exactly when its extra repeats erase that lead.
+theorem binary_budget_flip (a b : List Nat) :
+    let hits := fun (xs : List Nat) => (xs.map (fun n => if n = 0 then 0 else 1)).sum
+    let repeats := fun (xs : List Nat) => (xs.map (fun n => n - 1)).sum
+    hits a < hits b →
+      (b.sum < a.sum ↔ hits b - hits a + repeats b < repeats a) := by
+  have ha := term_frequency_split a
+  have hb := term_frequency_split b
+  dsimp only
+  omega
+
+-- A block of query rows writes exactly where the same rows would land
+-- in one dense matrix. Even a row with no hits advances the row count.
+theorem query_block_offset (before rows row col width : Nat)
+    (hr : row < rows) (hc : col < width) :
+    let start := before * width
+    let target := start + (row * width + col)
+    target = (before + row) * width + col ∧
+      start ≤ target ∧ target < start + rows * width := by
+  have bound := Nat.mul_le_mul_right width (Nat.succ_le_of_lt hr)
+  rw [Nat.succ_mul] at bound
+  dsimp only
+  rw [Nat.add_mul]
+  omega
+
+-- A patch row packs all channels of one pixel before moving to the
+-- next column. Quotients and remainders recover the three coordinates.
+theorem patch_channel_roundtrip (row col channel width channels : Nat)
+    (hx : col < width) (hc : channel < channels) :
+    let offset := (row * width + col) * channels + channel
+    offset / channels / width = row ∧
+      offset / channels % width = col ∧ offset % channels = channel := by
+  have unpack (outer inner stride : Nat) (h : inner < stride) :
+      (outer * stride + inner) / stride = outer ∧
+      (outer * stride + inner) % stride = inner := by
+    rw [Nat.add_comm, Nat.add_mul_div_right _ _ (by omega), Nat.div_eq_of_lt h,
+        Nat.zero_add, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt h]
+    exact ⟨rfl, rfl⟩
+  dsimp only
+  obtain ⟨pixels, color⟩ := unpack (row * width + col) channel channels hc
+  rw [pixels]
+  exact ⟨(unpack row col width hx).1, (unpack row col width hx).2, color⟩
+
 -- Encoding consults the training vocabulary, not the numeric value.
 -- Looking up names again recovers precisely the known entries, including
 -- an explicit zero (or any other value), in the original record order.
@@ -19,10 +92,66 @@ theorem dictionary_known_entries {Key Value : Type} (row : List (Key × Value))
     | none => simp [h, ih]
     | some j => simp [h, trained e.1 j h, ih]
 
+-- A compact vocabulary can use a different internal order. Following
+-- the selected positions recovers exactly the nonzero readings, in
+-- requested order, provided each retained slot still names the same key.
+theorem dictionary_selected_nonzero {Key : Type} (chosen : List Nat)
+    (slot : Nat → Nat) (old small : Nat → Key × Int)
+    (aligned : ∀ j ∈ chosen, small (slot j) = old j) :
+    ((chosen.map slot).map small).filter (fun p => p.2 != 0) =
+      (chosen.filter (fun j => (old j).2 != 0)).map old := by
+  induction chosen with
+  | nil => rfl
+  | cons j js ih =>
+    have head := aligned j (by simp)
+    have tail := ih (fun k hk => aligned k (List.mem_cons_of_mem j hk))
+    simp only [List.map_cons, head, List.filter_cons]
+    split <;> simp only [List.map_cons, tail]
+
+-- A numeric key and a tag can land in one unsigned column. Provided
+-- the contributions are already integers, wrapping after each addition
+-- gives exactly the same residue as wrapping the final sum.
+theorem dictionary_unsigned_sum (readings : List Nat) (start modulus : Nat) :
+    readings.foldl (fun a b => (a + b) % modulus) (start % modulus) =
+      (start + readings.sum) % modulus := by
+  induction readings generalizing start with
+  | nil => simp
+  | cons x xs ih =>
+    rw [List.foldl_cons, Nat.mod_add_mod, ih, List.sum_cons, Nat.add_assoc]
+
+-- Two equal-width vocabularies can swap the columns of a fitted linear
+-- predictor. The score changes exactly when both counts and weights differ.
+theorem swapped_word_gap (x y a b : Int) :
+    (a*x + b*y) - (a*y + b*x) = (a-b)*(x-y) ∧
+    (a*x + b*y = a*y + b*x ↔ a = b ∨ x = y) := by
+  have gap : (a*x + b*y) - (a*y + b*x) = (a-b)*(x-y) := by grind
+  refine ⟨gap, ?_⟩
+  have zero := Int.mul_eq_zero (a := a-b) (b := x-y)
+  omega
+
+-- Select names and readings using the same fitted positions. Even if two
+-- labels coincide, zipping the outputs recovers the original column pairs.
+theorem selected_column_pairs {Label Value : Type} (positions : List Nat)
+    (name : Nat → Label) (reading : Nat → Value) :
+    (positions.map name).zip (positions.map reading) =
+      positions.map (fun j => (name j, reading j)) := by
+  induction positions with
+  | nil => rfl
+  | cons j rest ih => simp [ih]
+
 -- The one-based nearest rank for a nonempty P95 sample covers at least
 -- 19/20 of the data, and a rank one smaller would miss that threshold.
 theorem p95_rank (n : Nat) (positive : n > 0) :
     19 * n ≤ 20 * (n - n / 20) ∧ 20 * (n - n / 20 - 1) < 19 * n := by
+  omega
+
+-- Work in half-rank steps so the midpoint of an even-sized tie is exact.
+-- It uniquely minimizes the worst distance to the two extreme ranks.
+theorem tied_rank_center (lo hi candidate : Int) (sorted : lo ≤ hi) :
+    2*lo ≤ lo + hi ∧ lo + hi ≤ 2*hi ∧
+    max (candidate - 2*lo) (2*hi - candidate) =
+      (hi - lo) + max (candidate - (lo + hi)) ((lo + hi) - candidate) ∧
+    (max (candidate - 2*lo) (2*hi - candidate) ≤ hi - lo ↔ candidate = lo + hi) := by
   omega
 
 -- MovieLens: only the two bias columns are nonzero. Scoring a residual
@@ -49,6 +178,30 @@ theorem target_line_units (rows : List (Int × Int)) (m s w b alpha : Int) :
     simp only [lineCost, List.map_cons, List.sum_cons] at *
     grind
 
+-- The two binary probability columns are (unit-p, p) in integer units.
+-- With a free intercept the slope is b-a. Twice the sum of squared
+-- coefficients exceeds the squared slope by exactly (a+b)^2.
+theorem binary_stack_penalty (a b c p unit : Int) :
+    c*unit + a*(unit-p) + b*p = (c+a)*unit + (b-a)*p ∧
+    2*(a*a + b*b) = (b-a)*(b-a) + (a+b)*(a+b) := by
+  constructor <;> grind
+
+-- Mirroring centered readings preserves their second and fourth moments.
+-- Move the mean by d. The new fourth sums differ by a third-moment term;
+-- the newly added rows contribute the same amount on both sides.
+theorem mirrored_fourth_gap (xs : List Int) (d : Int) (centered : xs.sum = 0) :
+    (xs.map (fun x => (-x - d)^4)).sum - (xs.map (fun x => (x - d)^4)).sum =
+      8*d*(xs.map (fun x => x^3)).sum := by
+  have translate (ys : List Int) :
+      (ys.map (fun x => (-x - d)^4)).sum - (ys.map (fun x => (x - d)^4)).sum =
+        8*d*((ys.map (fun x => x^3)).sum + d^2 * ys.sum) := by
+    induction ys with
+    | nil => simp
+    | cons y rest ih =>
+      simp only [List.map_cons, List.sum_cons]
+      grind
+  simp only [translate, centered, Int.mul_zero, Int.add_zero]
+
 -- Completing the square for a constant predictor: n times its squared error
 -- exceeds the optimum by (n*c - total)^2. No division or integral mean needed.
 theorem mean_excess (n total squares c : Int) :
@@ -66,6 +219,17 @@ theorem split_gain_square (a b l r : Int) :
     splitGain a b l r = (b*l-a*r)*(b*l-a*r) := by
   unfold splitGain
   grind
+
+-- Two cuts can agree on the training groups but swap their children.
+-- A query sent left by both then sees l/a vs r/b. For positive masses,
+-- clearing denominators shows when these two predictions disagree.
+theorem split_gain_swap (a b l r : Int) :
+    splitGain b a r l = splitGain a b l r ∧
+    (splitGain a b l r ≠ 0 ↔ b*l ≠ a*r) := by
+  rw [split_gain_square, split_gain_square]
+  constructor
+  · grind
+  · simp [Int.mul_eq_zero, Int.sub_eq_zero]
 
 private theorem square_nonneg (v : Int) : 0 ≤ v*v := by
   by_cases h : 0 ≤ v
@@ -85,6 +249,28 @@ theorem gini_gain_nonneg (a b : Int) (bins : List (Int × Int)) :
   | cons p ps ih =>
     simp only [List.map_cons, List.sum_cons]
     exact Int.add_nonneg (split_gain_nonneg _ _ _ _) ih
+
+private theorem reversed_mass (ws : List Int) :
+    (ws.map (fun w => -w)).sum = -ws.sum := by
+  induction ws with
+  | nil => simp
+  | cons x xs ih => simp only [List.map_cons, List.sum_cons, ih]; omega
+
+-- For a bootstrap draw u/d and positive total mass, a prefix passes the
+-- draw when u * total < d * prefix. Reversing all signs flips the
+-- denominator inequality and leaves every boundary (including ties) intact.
+theorem bootstrap_prefix (ws : List Int) (k : Nat) (u d : Int) :
+    let neg := ws.map (fun w => -w)
+    u * ws.sum < d * (ws.take k).sum ↔ u * neg.sum > d * (neg.take k).sum := by
+  have take_neg : (ws.map (fun w => -w)).take k = (ws.take k).map (fun w => -w) := by
+    induction ws generalizing k with
+    | nil => simp
+    | cons w ws ih =>
+      cases k with
+      | zero => rfl
+      | succ k => exact congrArg (List.cons (-w)) (ih k)
+  simp only [take_neg, reversed_mass, Int.mul_neg]
+  omega
 
 -- Adding a tree increases n·Σe² − (Σe)² by the sum of squared
 -- differences between its error and those of the earlier trees.
@@ -135,6 +321,20 @@ theorem histogram_newton_bound (g h penalty p q : Int) :
   have := square_nonneg (g*q + (h+penalty)*p)
   grind
 
+-- For negative regularized curvature the quadratic instead decreases
+-- without bound along one ray, regardless of its linear term.
+theorem signed_leaf_ray (g h penalty t : Int) (hd : h + penalty < 0) (ht : 0 ≤ t) :
+    let v := if 0 ≤ g then -t else t
+    2*g*v + (h+penalty)*v*v ≤ -(t*t) := by
+  have bound := Int.mul_nonpos_of_nonpos_of_nonneg
+    (show h + penalty + 1 ≤ 0 by omega) (square_nonneg t)
+  dsimp only
+  split
+  · have := Int.mul_nonneg (show 0 ≤ g by omega) ht
+    grind
+  · have := Int.mul_nonpos_of_nonpos_of_nonneg (show g ≤ 0 by omega) ht
+    grind
+
 -- For positive regularized child Hessians a,b the parent denominator
 -- is a+b-λ, not a+b. Clearing all three denominators in the split gain
 -- exposes the penalty that can make a proposed split unprofitable.
@@ -165,6 +365,23 @@ theorem histogram_cut_rank (r b : Nat) (hr : 0 < r) (hb : 0 < b) :
   rw [Nat.mul_add, Nat.mul_one]
   omega
 
+-- In Floyd's sampler, earlier columns are strictly below the current
+-- endpoint. On a repeated draw the endpoint is therefore a fresh column.
+-- Either branch adds exactly one candidate and restores the next bound.
+theorem histogram_floyd_step (chosen : List Nat) (last draw : Nat)
+    (unique : chosen.Nodup) (below : ∀ j ∈ chosen, j < last) (valid : draw ≤ last) :
+    let added := if draw ∈ chosen then last else draw
+    let next := added :: chosen
+    next.Nodup ∧ next.length = chosen.length + 1 ∧ (∀ j ∈ next, j < last + 1) := by
+  have fresh : last ∉ chosen := fun member => Nat.lt_irrefl _ (below last member)
+  dsimp only
+  refine ⟨List.nodup_cons.mpr ⟨?_, unique⟩, rfl, ?_⟩
+  · split <;> assumption
+  · intro j member
+    rcases List.mem_cons.mp member with rfl | old
+    · split <;> omega
+    · exact Nat.lt_succ_of_lt (below j old)
+
 -- A split mask records the outcome of the comparison for 64 queries,
 -- including the learned direction for missing features. Compare following
 -- one path with propagating all active rows down both branches.
@@ -190,6 +407,35 @@ theorem preorder_span (t : MaskTree) (start : Nat) :
   | leaf => rfl
   | split mask l r hl hr =>
     rw [MaskTree.preorder, hl, hr, List.range'_append_1, MaskTree.nodes, List.range'_succ]
+
+-- An embedding packs only leaves into columns, but names each column by
+-- its original node. Turning right skips all nodes for the name and only
+-- the leaves of the left subtree for the column.
+def MaskTree.leafNodes (start : Nat) : MaskTree → List Nat
+  | .leaf _ => [start]
+  | .split _ l r => l.leafNodes (start + 1) ++ r.leafNodes (start + 1 + l.nodes)
+
+def MaskTree.reached (row start : Nat) : MaskTree → Nat × Nat
+  | .leaf _ => (0, start)
+  | .split mask l r =>
+      if mask.getLsbD row then l.reached row (start + 1)
+      else
+        let (column, node) := r.reached row (start + 1 + l.nodes)
+        ((l.leafNodes (start + 1)).length + column, node)
+
+theorem leaf_column_node (t : MaskTree) (row start : Nat) :
+    let hit := t.reached row start
+    hit.1 < (t.leafNodes start).length ∧ (t.leafNodes start)[hit.1]? = some hit.2 := by
+  induction t generalizing start with
+  | leaf => simp [MaskTree.reached, MaskTree.leafNodes]
+  | split mask l r hl hr =>
+    obtain ⟨bl, el⟩ := hl (start + 1)
+    obtain ⟨br, er⟩ := hr (start + 1 + l.nodes)
+    simp only [MaskTree.reached, MaskTree.leafNodes, List.length_append]
+    split
+    · exact ⟨by omega, (List.getElem?_append_left bl).trans el⟩
+    · refine ⟨by omega, ?_⟩
+      rw [List.getElem?_append_right (by omega), Nat.add_sub_cancel_left, er]
 
 def MaskTree.walk (row : Nat) : MaskTree → Nat
   | .leaf id => id
@@ -259,6 +505,13 @@ theorem anova_group (n total squares groupMean globalMean : Int)
 theorem sparse_cross (xy xSum count localX localY fullY : Int)
     (mean : xSum = count*localX) :
     xy - xSum*fullY = xy - xSum*localY + count*localX*(localY-fullY) := by
+  grind
+
+-- One coordinate of a linear kernel, multiplied by n² to clear the
+-- training mean's denominator. The new query q is not part of total.
+theorem centered_cross_kernel (n total q x : Int) :
+    n^2*(q*x) - n*(total*x) - n*(q*total) + total^2 =
+      (n*q-total)*(n*x-total) := by
   grind
 
 -- PAVA replaces a downward step by the pooled value c. The residuals
@@ -342,6 +595,33 @@ theorem majority_errors (ys : List Nat) (mode other : Nat)
   have ho := complement other ys
   omega
 
+-- Decode an indicator row by reading active columns in declared order.
+-- Repeated observations activate one column. Absent labels disappear.
+def multilabelRow {α : Type} [DecidableEq α] (classes row : List α) : List α :=
+  classes.filter fun key => decide (key ∈ row)
+
+-- Can we change column order after discarding the original observations?
+-- This works for every row exactly when the old vocabulary covers the new
+-- one. A single label missing from the old vocabulary witnesses failure.
+theorem multilabel_reencode {α : Type} [DecidableEq α] (old new : List α) :
+    (∀ row, multilabelRow new (multilabelRow old row) = multilabelRow new row) ↔
+      ∀ key ∈ new, key ∈ old := by
+  constructor
+  · intro agree key present
+    have known : key ∈ multilabelRow new (multilabelRow old [key]) := by
+      rw [agree]
+      simp [multilabelRow, present]
+    simp [multilabelRow] at known
+    exact known.2
+  · intro covers row
+    induction new with
+    | nil => rfl
+    | cons head rest ih =>
+      have first : head ∈ old := covers head (by simp)
+      have tail := ih (fun k hk => covers k (by simp [hk]))
+      simp [multilabelRow] at tail
+      simp [multilabelRow, List.filter_cons, first, tail]
+
 -- With ignored unknowns, none denotes a block with no active bit.
 def oneHotLabel {α : Type} (keys : List α) (dropFirst : Bool) : Option Nat → Option α
   | none => if dropFirst then keys.head? else none
@@ -353,6 +633,58 @@ theorem one_hot_zero_gap {α : Type} (first : α) (rest : List α) :
     (∀ j, oneHotLabel (first :: rest) true (some j) = oneHotLabel rest false (some j)) ∧
     oneHotLabel (first :: rest) true none ≠ oneHotLabel rest false none := by
   simp [oneHotLabel]
+
+-- A Python key outside both 64-bit ranges lies on the same side of
+-- every compact integer. Comparing its sign is sufficient in this case.
+theorem wide_category_order (wide compact : Int)
+    (outside : wide < -(2^63) ∨ 2^64 ≤ wide)
+    (inside : -(2^63) ≤ compact ∧ compact < 2^64) :
+    (wide < compact ↔ wide < 0) ∧ (compact < wide ↔ 0 < wide) ∧ wide ≠ compact := by
+  omega
+
+-- Each ordinary ordinal code is a position. Which vocabulary changes
+-- preserve the meaning of every previously valid code, even unused ones?
+theorem declared_code_stability {α : Type} (old new : List α) :
+    (∀ i, i < old.length → new[i]? = old[i]?) ↔ ∃ extra, new = old ++ extra := by
+  constructor
+  · induction old generalizing new with
+    | nil => exact fun _ => ⟨new, rfl⟩
+    | cons first rest ih =>
+      intro same
+      have zero := same 0 (by simp)
+      cases new with
+      | nil => simp at zero
+      | cons head other =>
+        have eq : head = first := by simpa using zero
+        obtain ⟨extra, tail⟩ := ih other (by
+          intro i hi
+          simpa using same (i + 1) (by simpa using hi))
+        exact ⟨extra, by simp [eq, tail]⟩
+  · rintro ⟨extra, rfl⟩ i hi
+    exact List.getElem?_append_left hi
+
+-- Mark pooled positions true. A retained position counts its retained
+-- predecessors. Every pooled position uses the total number retained.
+def frequencyCode (mask : List Bool) (i : Nat) : Nat :=
+  if mask[i]? = some true then mask.count false else (mask.take i).count false
+
+-- For any fitted membership mask, two different ordinary positions
+-- collide exactly when both belong to the pool. Neither an unknown nor
+-- an ordinal missing token is an ordinary position in this statement.
+theorem frequency_pool_collision (mask : List Bool) (i j : Nat)
+    (before : i < j) (bound : j < mask.length) :
+    frequencyCode mask i = frequencyCode mask j ↔
+      mask[i]? = some true ∧ mask[j]? = some true := by
+  have earlier : i < mask.length := by omega
+  have step : (mask.take (i + 1)).count false ≤ (mask.take j).count false := by
+    have sub := (List.take_sublist (i + 1) (mask.take j)).count_le false
+    rwa [List.take_take, Nat.min_eq_left before] at sub
+  have total := (List.take_sublist (j + 1) mask).count_le false
+  rw [List.take_succ_eq_append_getElem earlier, List.count_append] at step
+  rw [List.take_succ_eq_append_getElem bound, List.count_append] at total
+  cases hi : mask[i] <;> cases hj : mask[j] <;>
+    simp [frequencyCode, List.getElem?_eq_getElem earlier, List.getElem?_eq_getElem bound,
+      hi, hj] at step total ⊢ <;> omega
 
 -- In a column with n ordinary levels and a learned NaN at index n,
 -- restore the missing index before checking for an unknown. The input

@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 
 mod categorical;
 mod discrete;
+mod gaussian;
 pub use categorical::{CategoricalModel, CategoricalNB};
 pub use discrete::{BernoulliNB, ComplementNB, DiscreteModel, DiscreteOptions, MultinomialNB};
+pub use gaussian::GaussianBatch;
 
 #[cfg(feature = "full")]
 pub use ferrolearn_bayes as backend;
@@ -25,20 +27,74 @@ fn declared_classes(ids: &[usize]) -> Result<Vec<usize>> {
     Ok(labels)
 }
 
+// The binding resolves the optional floor before passing a scalar to Rust.
+// An unsmoothed table still needs a positive total for every distribution.
+fn check_alpha(alpha: f64) -> Result<()> {
+    if !alpha.is_finite() || alpha < 0. {
+        return Err("alpha must be finite and nonnegative");
+    }
+    Ok(())
+}
+
+const EMPTY_LIKELIHOOD: &str = "zero likelihood denominator; use a positive alpha";
+
+// Discrete estimators expose the logs of the supplied masses, even if
+// they don't sum to one. Normalization happens after scoring a query.
+fn check_prior(prior: Option<&[f64]>, classes: usize) -> Result<()> {
+    if let Some(p) = prior {
+        if p.len() != classes {
+            return Err("expected one prior per class");
+        }
+        if p.iter().any(|&v| !v.is_finite() || v < 0.) || !p.iter().any(|&v| v > 0.) {
+            return Err("class priors must be finite, nonnegative and not all zero");
+        }
+    }
+    Ok(())
+}
+
+fn log_prior(counts: &Vector, fit: bool, prior: Option<&[f64]>) -> Vector {
+    if let Some(p) = prior {
+        Vector::from_iter(p.iter().map(|v| v.ln()))
+    } else if fit {
+        let n = counts.sum();
+        counts.mapv(|v| {
+            let p = v / n;
+            if p < f64::MIN_POSITIVE && v > 0. {
+                // Dividing first can round away some or all of a tiny prior.
+                // Its log still participates in posterior odds.
+                v.ln() - n.ln()
+            } else {
+                p.ln()
+            }
+        })
+    } else {
+        Vector::from_elem(counts.len(), -(counts.len() as f64).ln())
+    }
+}
+
 #[cfg(feature = "serde")]
-fn valid_class_counts(labels: &[usize], counts: &Vector) -> bool {
-    // Training increments the counts one row at a time. Declared classes
-    // may still be absent, but at least one class has to have been seen.
-    labels.len() == counts.len()
-        && labels.windows(2).all(|pair| pair[0] < pair[1])
-        && counts.iter().any(|&n| n > 0.)
-        && counts
-            .iter()
-            .all(|&n| (0.0..=2_f64.powi(53)).contains(&n) && n.fract() == 0.)
+fn valid_class_counts(labels: &[usize], counts: &Vector, weighted: bool) -> bool {
+    use crate::sample_weight;
+
+    // Old snapshots and unit increments still require exact row counts.
+    labels.windows(2).all(|pair| pair[0] < pair[1])
+        && sample_weight::check(
+            Some(counts),
+            labels.len(),
+            sample_weight::Rules::FINITE_MASS,
+        )
+        .is_ok()
+        && (weighted
+            || counts
+                .iter()
+                .all(|&n| n <= 2_f64.powi(53) && n.fract() == 0.))
 }
 
 fn normalize_log(mut scores: ArrayViewMut1<'_, f64>) -> Result<()> {
     let best = scores[argmax(scores.view())];
+    if best == f64::NEG_INFINITY {
+        return Err("no class gives this observation positive probability");
+    }
     if !best.is_finite() {
         return Err("score overflow; rescale counts");
     }
@@ -194,7 +250,7 @@ impl GaussianNB {
     #[inline]
     fn distance(
         x: ArrayView1<'_, f64>,
-        mean: &Vector,
+        mean: ArrayView1<'_, f64>,
         variance: impl Iterator<Item = f64>,
         constant: Option<&impl Fn(usize) -> bool>,
         mut include_variance: impl FnMut(f64),
@@ -256,7 +312,7 @@ impl GaussianNB {
                 let mut log_var = 0.;
                 let d = Self::distance(
                     x,
-                    g.mean(),
+                    g.mean().view(),
                     g.variances().map(|v| v + epsilon),
                     Some(&constant),
                     |v| log_var += v.ln(),
@@ -340,7 +396,7 @@ impl GaussianNB {
             .try_for_each(|(i, mut scores)| {
                 let row = x.row(i);
                 for (j, (mu, var, base)) in params.iter().enumerate() {
-                    let d = Self::distance(row, mu, var.iter().copied(), constant, |_| {});
+                    let d = Self::distance(row, mu.view(), var.iter().copied(), constant, |_| {});
                     scores[j] = base - 0.5 * d;
                     if !scores[j].is_finite() {
                         return Err("likelihood overflow; scale X");

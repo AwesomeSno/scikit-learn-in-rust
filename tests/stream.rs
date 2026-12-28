@@ -1,6 +1,44 @@
 use sklearn_rust::{linear_model::*, preprocessing::StandardScaler, *};
 
 #[test]
+fn ridge_centers_before_rounding_the_absolute_mean() -> Result<()> {
+    let b = 2f64.powi(52);
+    for (x0, y0) in [(0., b), (b, 0.), (b, b), (-b, b)] {
+        for order in [[0., 1.], [1., 0.]] {
+            let x = Matrix::from_shape_fn((2, 2), |(i, j)| if j == 0 { x0 + order[i] } else { 3. });
+            let y = Vector::from_iter(order.map(|v| y0 + v));
+            for alpha in [0.125, 0.5, 2.] {
+                let fit = Ridge::new(alpha).fit(&x, &y)?;
+                assert!((fit.coef[0] - 0.5 / (0.5 + alpha)).abs() < 1e-12);
+                assert_eq!(fit.coef[1], 0.);
+            }
+            let mut state = RidgeStats::from_batch(&x, &y)?;
+            state.partial_fit(&array![[x0 + 2., 3.]], &array![y0 + 2.])?;
+            assert!((state.solve(0.5)?.coef[0] - 0.8).abs() < 1e-12);
+        }
+    }
+    let fit = Ridge::new(0.5).fit(&array![[b], [b + 1.]], &array![0., 1.])?;
+    assert_eq!(fit.intercept, -b / 2. + 0.25);
+    // No centering can recover a difference lost before fitting.
+    assert_eq!(2. * b, 2. * b + 1.);
+    let fit = Ridge::new(0.5).fit(&array![[2. * b], [2. * b + 1.]], &array![0., 1.])?;
+    assert_eq!(fit.coef[0], 0.);
+    Ok(())
+}
+
+#[test]
+fn ridge_singleton_merges_retain_fractional_means() -> Result<()> {
+    let b = 2f64.powi(52);
+    let mut state = RidgeStats::from_batch(&array![[b]], &array![0.])?;
+    state.partial_fit(&array![[b + 1.]], &array![1.])?;
+    assert!(state.partial_fit(&array![[1e200]], &array![1.]).is_err());
+    assert_eq!(state.count(), 2);
+    state.partial_fit(&array![[b + 2.]], &array![2.])?;
+    assert!((state.solve(0.5)?.coef[0] - 0.8).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
 fn parallel_shards_match_an_uneven_stream() -> Result<()> {
     let mut x = Matrix::from_shape_fn((16_391, 4), |(i, j)| ((i * (j + 1)) as f64).sin());
     let y = x.dot(&array![1., 2., 3., 4.]) + 8.;

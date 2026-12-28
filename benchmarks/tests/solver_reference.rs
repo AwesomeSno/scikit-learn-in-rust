@@ -7,12 +7,20 @@ use sklearn_rust::{
     Axis, Matrix, Vector, array,
     csr::Features,
     linear_model::{
-        LogisticRegression, Ridge, SGDClassifier, SGDOneClassSVM, SGDRegressor, SgdLoss,
-        SgdOptions, SgdPenalty, SgdRate, SolverStop,
+        ElasticNet, GlmOptions, HuberRegressor, LogisticRegression, Ridge, SGDClassifier,
+        SGDOneClassSVM, SGDRegressor, SgdLoss, SgdOptions, SgdPenalty, SgdRate, SolverStop,
+        TweedieRegressor,
     },
 };
 
 fn reference(check: impl FnOnce(Python<'_>) -> PyResult<()>) -> PyResult<()> {
+    // On CPython 3.12, catch_warnings changes process-wide filters. A fit
+    // can release the GIL inside that context. Take the lock *before*
+    // attaching so a waiting test cannot keep the active fit from returning.
+    static WARNINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WARNINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Python::initialize();
     Python::attach(|py| {
         let version = py
@@ -188,6 +196,236 @@ fn weighted_lsqr_residuals_before_and_at_convergence() -> PyResult<()> {
             } else {
                 assert!(g.dot(&g) < 1e-24);
                 assert_eq!(report.stop_reason, SolverStop::Converged);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires the pinned scikit-learn benchmark environment"]
+fn common_sign_cancels_but_mixed_weights_can_reverse_curvature() -> PyResult<()> {
+    reference(|py| {
+        let x = array![[0.], [1.], [3.]];
+        let y = array![0., 2., 0.];
+        let q = array![[2.]];
+        let csr = Features::from(&x).to_csr().unwrap();
+        let dense = x.clone().into_pyarray(py).into_any();
+        let sparse = py
+            .import("scipy.sparse")?
+            .getattr("csr_matrix")?
+            .call1((&dense,))?;
+        let target = y.clone().into_pyarray(py);
+        let query = q.clone().into_pyarray(py);
+        let options = PyDict::new(py);
+        options.set_item("alpha", 0.25)?;
+        options.set_item("fit_intercept", false)?;
+        options.set_item("max_iter", 20)?;
+        for (name, ratio, slope) in [("Lasso", 1., 1.5), ("ElasticNet", 0.5, 1.4)] {
+            let cfg = ElasticNet::new()
+                .with_l1_ratio(ratio)
+                .with_alpha(0.25)
+                .with_fit_intercept(false)
+                .with_max_iter(20);
+            for (input, data) in [
+                (Features::from(&x), &dense),
+                (Features::from(&csr), &sparse),
+            ] {
+                for w in [array![1., 1., 0.], array![-1., -1., -0.]] {
+                    let (model, warned) = fit(name, &options, data, &target, Some(&w))?;
+                    let native = cfg.fit_with_sample_weight(input, &y, &w).unwrap();
+                    assert!(native.converged && !warned);
+                    near(values(&model.getattr("coef_")?)?[0], slope, 1e-13);
+                    near(native.coef[0], slope, 1e-13);
+                    let held_out = values(&model.call_method1("predict", (&query,))?)?;
+                    near(native.predict(&q).unwrap()[0], held_out[0], 1e-13);
+                }
+                // Same total as [1, 1, 0], but weighted curvature is -4
+                // before adding at most 1/8 from the L2 penalty.
+                let mixed = array![2., 1., -1.];
+                let (model, warned) = fit(name, &options, data, &target, Some(&mixed))?;
+                assert!(warned);
+                let gap = model.getattr("dual_gap_")?.extract::<f64>()?;
+                match input {
+                    Features::Dense(_) => assert!(gap.is_nan()),
+                    Features::Sparse(_) => assert!(gap.is_finite() && gap > 0.),
+                }
+                assert!(cfg.fit_with_sample_weight(input, &y, &mixed).is_err());
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires the pinned scikit-learn benchmark environment"]
+fn signed_huber_can_stop_at_a_saddle_without_warning() -> PyResult<()> {
+    reference(|py| {
+        let x = array![[0.], [0.], [1.]];
+        let y = array![1., 0., 0.];
+        let csr = Features::from(&x).to_csr().unwrap();
+        let dense = x.clone().into_pyarray(py).into_any();
+        let sparse = py
+            .import("scipy.sparse")?
+            .call_method1("csr_matrix", (&dense,))?;
+        let target = y.clone().into_pyarray(py);
+        let cfg = HuberRegressor::new()
+            .with_fit_intercept(false)
+            .with_alpha(0.)
+            .with_epsilon(2.)
+            .with_tol(1e-9)
+            .with_max_iter(12);
+        let options = PyDict::new(py);
+        options.set_item("fit_intercept", cfg.fit_intercept)?;
+        options.set_item("alpha", cfg.alpha)?;
+        options.set_item("epsilon", cfg.epsilon)?;
+        options.set_item("tol", cfg.tol)?;
+        options.set_item("max_iter", cfg.max_iter)?;
+        let objective = py
+            .import("sklearn.linear_model._huber")?
+            .getattr("_huber_loss_and_gradient")?;
+        for (input, data) in [
+            (Features::from(&x), &dense),
+            (Features::from(&csr), &sparse),
+        ] {
+            let positive = array![1., 0.5, 0.5];
+            let native = cfg.fit_with_sample_weight(input, &y, &positive).unwrap();
+            let (model, warned) = fit("HuberRegressor", &options, data, &target, Some(&positive))?;
+            assert!(native.converged && !warned);
+            near(native.scale, 0.5_f64.sqrt(), 1e-14);
+            near(native.scale, model.getattr("scale_")?.extract()?, 1e-8);
+            near(native.coef[0], values(&model.getattr("coef_")?)?[0], 1e-14);
+
+            // The same total mass 2 now rewards missing the last target.
+            let mixed = array![2., 1., -1.];
+            assert!(cfg.fit_with_sample_weight(input, &y, &mixed).is_err());
+            let (model, warned) = fit("HuberRegressor", &options, data, &target, Some(&mixed))?;
+            assert!(!warned && model.getattr("n_iter_")?.extract::<usize>()? == 0);
+            assert_eq!(values(&model.getattr("coef_")?)?[0], 0.);
+            assert_eq!(model.getattr("scale_")?.extract::<f64>()?, 1.);
+            // Check the actual upstream objective on both sides of clipping.
+            let weights = mixed.into_pyarray(py);
+            for (b, loss) in [(0., 4.), (1., 3.), (2., 0.), (3., -4.), (4., -8.)] {
+                let params = array![b, 1.].into_pyarray(py);
+                let point =
+                    objective.call1((params, data, &target, cfg.epsilon, cfg.alpha, &weights))?;
+                assert_eq!(point.get_item(0)?.extract::<f64>()?, loss);
+                if b == 0. {
+                    assert_eq!(values(&point.get_item(1)?)?, array![0., 0.]);
+                }
+            }
+
+            // With every weight negative the loss also falls as scale grows.
+            let negative = array![-1., -1., -1.];
+            assert!(cfg.fit_with_sample_weight(input, &y, &negative).is_err());
+            let (model, warned) = fit("HuberRegressor", &options, data, &target, Some(&negative))?;
+            assert!(warned && model.getattr("scale_")?.extract::<f64>()? > 1.);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires the pinned scikit-learn benchmark environment"]
+fn common_sign_glm_weights_and_a_stationary_maximum() -> PyResult<()> {
+    reference(|py| {
+        let x = array![[0.], [0.], [1.]];
+        let csr = Features::from(&x).to_csr().unwrap();
+        let dense = x.clone().into_pyarray(py).into_any();
+        let sparse = py
+            .import("scipy.sparse")?
+            .call_method1("csr_matrix", (&dense,))?;
+        let query = array![[0.25], [0.75], [1.5]];
+        let test = query.clone().into_pyarray(py);
+        let target = array![1., 3., 2.];
+        let eval = array![1., 2., 3.];
+        let negative = array![-1., -3., -0.5];
+        let mixed = array![2., 1., -1.];
+        for (name, power) in [
+            ("PoissonRegressor", 1.),
+            ("GammaRegressor", 2.),
+            ("TweedieRegressor", 1.5),
+        ] {
+            let options = PyDict::new(py);
+            if name == "TweedieRegressor" {
+                options.set_item("power", power)?;
+            }
+            let mut cfg = TweedieRegressor {
+                power,
+                options: GlmOptions {
+                    tol: 1e-9,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            options.set_item("tol", cfg.options.tol)?;
+            for (input, data) in [
+                (Features::from(&x), &dense),
+                (Features::from(&csr), &sparse),
+            ] {
+                cfg.options.alpha = 0.125;
+                cfg.options.fit_intercept = true;
+                options.set_item("alpha", cfg.options.alpha)?;
+                options.set_item("fit_intercept", true)?;
+                let (model, warned) = fit(
+                    name,
+                    &options,
+                    data,
+                    &target.clone().into_pyarray(py),
+                    Some(&negative),
+                )?;
+                assert!(!warned);
+                let fitted = cfg
+                    .fit_with_sample_weight(input, &target, &negative)
+                    .unwrap();
+                let expected = values(&model.call_method1("predict", (&test,))?)?;
+                for (&a, &b) in fitted.predict(&query).unwrap().iter().zip(&expected) {
+                    near(a, b, 1e-6);
+                }
+                near(
+                    fitted
+                        .score_with_sample_weight(&query, &eval, &negative)
+                        .unwrap(),
+                    model
+                        .call_method1(
+                            "score",
+                            (
+                                &test,
+                                eval.clone().into_pyarray(py),
+                                negative.clone().into_pyarray(py),
+                            ),
+                        )?
+                        .extract()?,
+                    1e-6,
+                );
+
+                cfg.options.alpha = 0.;
+                cfg.options.fit_intercept = false;
+                options.set_item("alpha", 0.)?;
+                options.set_item("fit_intercept", false)?;
+                let y = Vector::ones(3);
+                assert!(cfg.fit_with_sample_weight(input, &y, &mixed).is_err());
+                let y = y.into_pyarray(py);
+                let (model, warned) = fit(name, &options, data, &y, Some(&mixed))?;
+                assert!(!warned && model.getattr("n_iter_")?.extract::<usize>()? == 0);
+                assert_eq!(values(&model.getattr("coef_")?)?[0], 0.);
+                // Compare changes: each upstream loss omits a target-only constant.
+                let loss = model.getattr("_base_loss")?;
+                let weights = mixed.clone().into_pyarray(py);
+                let value = |b: f64| -> PyResult<f64> {
+                    loss.call1((&y, array![0., 0., b].into_pyarray(py), &weights))?
+                        .extract()
+                };
+                let start = value(0.)?;
+                for t in [1_f64, 2., 3., 4.] {
+                    let b = if power == 2. { -t } else { t };
+                    let change = if power == 1.5 {
+                        2. - (0.5 * t).exp() - (-0.5 * t).exp()
+                    } else {
+                        (1. + t - t.exp()) / 2.
+                    };
+                    near(value(b)? - start, change, 1e-12);
+                }
             }
         }
         Ok(())
@@ -372,6 +610,66 @@ fn weighted_sgd_epochs_and_patience() -> PyResult<()> {
             assert_eq!(rust.n_iter(), model.getattr("n_iter_")?.extract::<usize>()?);
             let prediction = values(&model.call_method1("predict", (&design,))?)?;
             near(rust.predict(&x).unwrap()[0], prediction[0], 1e-14);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires the pinned scikit-learn benchmark environment"]
+fn signed_sgd_matches_the_epoch_clock_and_error_contraction() -> PyResult<()> {
+    reference(|py| {
+        let x = array![[1.], [1.]];
+        let y = array![1., 1.];
+        let weights = array![1., -1.];
+        let options = PyDict::new(py);
+        options.set_item("penalty", py.None())?;
+        options.set_item("fit_intercept", false)?;
+        options.set_item("learning_rate", "constant")?;
+        options.set_item("eta0", 0.5)?;
+        options.set_item("shuffle", false)?;
+        options.set_item("max_iter", 50)?;
+        options.set_item("n_iter_no_change", 2)?;
+        options.set_item("tol", 1e-4)?;
+        let cfg = SGDRegressor {
+            options: SgdOptions {
+                penalty: SgdPenalty::None,
+                fit_intercept: false,
+                learning_rate: SgdRate::Constant(0.5),
+                shuffle: false,
+                max_iter: 50,
+                n_iter_no_change: 2,
+                tol: Some(1e-4),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let csr = Features::from(&x).to_csr().unwrap();
+        let dense = x.clone().into_pyarray(py);
+        let sparse = py
+            .import("scipy.sparse")?
+            .getattr("csr_matrix")?
+            .call1((&dense,))?;
+        let target = y.clone().into_pyarray(py);
+        for (design, input) in [
+            (Features::from(&x), dense.as_any()),
+            (Features::from(&csr), &sparse),
+        ] {
+            let (model, warned) = fit("SGDRegressor", &options, input, &target, Some(&weights))?;
+            let rust = cfg.fit_with_sample_weight(design, &y, &weights).unwrap();
+            assert!(!warned);
+            assert_eq!(rust.stop_reason(), SolverStop::Converged);
+            assert_eq!(rust.n_iter(), model.getattr("n_iter_")?.extract::<usize>()?);
+            assert_eq!(
+                (rust.samples_seen() + 1) as f64,
+                model.getattr("t_")?.extract::<f64>()?
+            );
+            near(rust.coef[0], values(&model.getattr("coef_")?)?[0], 1e-14);
+            near(
+                1. - rust.coef[0],
+                0.75_f64.powi(rust.n_iter() as i32),
+                1e-14,
+            );
         }
         Ok(())
     })

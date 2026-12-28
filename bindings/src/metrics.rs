@@ -1,5 +1,5 @@
 use super::{Classes, X, Y, invalid};
-use numpy::{IntoPyArray, PyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::prelude::*;
 use sklearn_rust::metrics::native::*;
 
@@ -87,18 +87,180 @@ pub fn tweedie(
 }
 
 #[pyfunction]
-pub fn classification_score(
+#[pyo3(signature = (a, b, sample_weight=None))]
+pub fn accuracy(
     py: Python<'_>,
-    metric: &str,
     a: Classes<'_>,
     b: Classes<'_>,
+    sample_weight: Option<Y<'_>>,
 ) -> PyResult<f64> {
     let (a, b) = (a.as_array().to_owned(), b.as_array().to_owned());
-    py.detach(|| match metric {
-        "accuracy" => accuracy_score(&a, &b),
-        "balanced_accuracy" => balanced_accuracy_score(&a, &b),
-        "f1" => f1_score(&a, &b, 1),
-        _ => Err("unknown classification score"),
+    let w = sample_weight.map(|v| v.as_array().to_owned());
+    py.detach(|| match w.as_ref() {
+        Some(w) => accuracy_score_with_sample_weight(&a, &b, w),
+        None => accuracy_score(&a, &b),
+    })
+    .map_err(invalid)
+}
+
+#[pyfunction]
+#[pyo3(signature = (labels, scores, k, normalize, sample_weight=None))]
+pub fn top_k(
+    py: Python<'_>,
+    labels: Classes<'_>,
+    scores: X<'_>,
+    k: usize,
+    normalize: bool,
+    sample_weight: Option<Y<'_>>,
+) -> PyResult<f64> {
+    let labels = labels.as_array().to_owned();
+    let scores = scores.as_array().to_owned();
+    let weights = sample_weight.map(|w| w.as_array().to_owned());
+    py.detach(|| top_k_accuracy_score(&labels, &scores, k, normalize, weights.as_ref()))
+        .map_err(invalid)
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, sample_weight=None))]
+pub fn matthews(
+    py: Python<'_>,
+    a: Classes<'_>,
+    b: Classes<'_>,
+    sample_weight: Option<Y<'_>>,
+) -> PyResult<f64> {
+    let (a, b) = (a.as_array().to_owned(), b.as_array().to_owned());
+    let w = sample_weight.map(|v| v.as_array().to_owned());
+    py.detach(|| matthews_corrcoef(&a, &b, w.as_ref()))
+        .map_err(invalid)
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, labels, weights=None, sample_weight=None))]
+pub fn kappa(
+    py: Python<'_>,
+    a: Classes<'_>,
+    b: Classes<'_>,
+    labels: Classes<'_>,
+    weights: Option<&str>,
+    sample_weight: Option<Y<'_>>,
+) -> PyResult<f64> {
+    let mode = match weights {
+        None => KappaWeight::Nominal,
+        Some("linear") => KappaWeight::Linear,
+        Some("quadratic") => KappaWeight::Quadratic,
+        _ => return Err(invalid("weights must be None, 'linear' or 'quadratic'")),
+    };
+    let (a, b) = (a.as_array().to_owned(), b.as_array().to_owned());
+    let labels = labels.as_array().to_owned();
+    let w = sample_weight.map(|v| v.as_array().to_owned());
+    py.detach(|| cohen_kappa_score(&a, &b, &labels, mode, w.as_ref()))
+        .map_err(invalid)
+}
+
+#[pyfunction]
+#[pyo3(signature = (a, b, labels, beta, micro, sample_weight=None))]
+pub fn class_prf<'py>(
+    py: Python<'py>,
+    a: Classes<'_>,
+    b: Classes<'_>,
+    labels: Classes<'_>,
+    beta: f64,
+    micro: bool,
+    sample_weight: Option<Y<'_>>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let (a, b) = (a.as_array().to_owned(), b.as_array().to_owned());
+    let labels = labels.as_array().to_owned();
+    let weights = sample_weight.map(|v| v.as_array().to_owned());
+    let rows = py
+        .detach(|| precision_recall_fscore_support(&a, &b, &labels, weights.as_ref(), beta, micro))
+        .map_err(invalid)?;
+    let mut out = sklearn_rust::Matrix::zeros((4, rows.len()));
+    for (mut column, scores) in out.columns_mut().into_iter().zip(rows) {
+        column[0] = scores.precision;
+        column[1] = scores.recall;
+        column[2] = scores.f_score;
+        column[3] = scores.support;
+    }
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(signature = (labels, probabilities, metric, option, epsilon, sample_weight=None))]
+pub fn probability_score(
+    py: Python<'_>,
+    labels: Classes<'_>,
+    probabilities: X<'_>,
+    metric: &str,
+    option: bool,
+    epsilon: f64,
+    sample_weight: Option<Y<'_>>,
+) -> PyResult<f64> {
+    let loss = match metric {
+        "log" => ProbabilityLoss::Log {
+            epsilon,
+            normalize: option,
+        },
+        "brier" => ProbabilityLoss::Brier {
+            scale_by_half: option,
+        },
+        _ => return Err(invalid("unknown probability loss")),
+    };
+    let y = labels.as_array().to_owned();
+    let p = probabilities.as_array().to_owned();
+    let w = sample_weight.map(|v| v.as_array().to_owned());
+    py.detach(|| probability_loss(&y, &p, w.as_ref(), loss))
+        .map_err(invalid)
+}
+
+type Counts<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+);
+
+#[pyfunction]
+#[pyo3(signature = (labels, scores, sample_weight=None))]
+pub fn threshold_counts<'py>(
+    py: Python<'py>,
+    labels: Classes<'_>,
+    scores: Y<'_>,
+    sample_weight: Option<Y<'_>>,
+) -> PyResult<Counts<'py>> {
+    let labels = labels.as_array().to_owned();
+    let scores = scores.as_array().to_owned();
+    let weights = sample_weight.map(|w| w.as_array().to_owned());
+    let counts = py
+        .detach(|| binary_threshold_counts(&labels, &scores, weights.as_ref()))
+        .map_err(invalid)?;
+    Ok((
+        counts.false_positives.into_pyarray(py),
+        counts.true_positives.into_pyarray(py),
+        counts.thresholds.into_pyarray(py),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (metric, labels, scores, sample_weight=None, max_fpr=None))]
+pub fn ranking_score(
+    py: Python<'_>,
+    metric: &str,
+    labels: Classes<'_>,
+    scores: Y<'_>,
+    sample_weight: Option<Y<'_>>,
+    max_fpr: Option<f64>,
+) -> PyResult<f64> {
+    let labels = labels.as_array().to_owned();
+    let scores = scores.as_array().to_owned();
+    let weights = sample_weight.map(|w| w.as_array().to_owned());
+    py.detach(|| match (metric, weights.as_ref(), max_fpr) {
+        ("average_precision", Some(w), None) => {
+            average_precision_score_with_sample_weight(&labels, &scores, w)
+        }
+        ("average_precision", None, None) => average_precision_score(&labels, &scores),
+        ("roc_auc", w, Some(limit)) => partial_roc_auc_score(&labels, &scores, w, limit),
+        ("roc_auc", Some(w), None) => roc_auc_score_with_sample_weight(&labels, &scores, w),
+        ("roc_auc", None, None) => roc_auc_score(&labels, &scores),
+        _ => Err("unknown binary ranking score"),
     })
     .map_err(invalid)
 }

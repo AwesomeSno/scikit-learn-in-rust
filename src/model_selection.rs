@@ -10,14 +10,20 @@ use crate::{
 };
 
 mod classification;
+pub mod panel;
 mod randomized;
+mod stratified_groups;
 #[path = "model_selection/threshold.rs"]
 mod thresholds;
 pub(crate) use classification::cross_fit;
 pub use randomized::{RandomizedSearchCV, RandomizedSearchResult, sample_parameter_indices};
+pub use stratified_groups::{
+    FoldCoverage, GroupCoverageError, StratifiedGroupFolds, stratified_group_k_fold,
+    stratified_group_k_fold_with_coverage,
+};
 pub use thresholds::{
-    FittedThresholdClassifier, FixedThresholdClassifier, TunedThresholdClassifierCV,
-    TunedThresholdResult,
+    FittedThresholdClassifier, FixedThresholdClassifier, ThresholdAveraging,
+    TunedThresholdClassifierCV, TunedThresholdResult,
 };
 
 // Keep the optional splitters available without importing other estimator
@@ -338,11 +344,25 @@ impl CandidateResult {
 // Dividing each score first can lose a small fold twice: once to rounding
 // the division, then to cancellation. Keep low parts through the final divide.
 fn fold_mean(scores: &[f64]) -> f64 {
-    let n = scores.len() as f64;
+    weighted_fold_mean(scores, None)
+}
+
+fn weighted_fold_mean(scores: &[f64], sizes: Option<&[usize]>) -> f64 {
+    // Validation appearances are backed by the owned test-index vectors.
+    let count = sizes.map_or(scores.len(), |w| w.iter().sum());
+    let n = count as f64;
     let reduce = |scale: f64| {
         let (mut sum, mut tail) = (0., 0.);
-        for &score in scores {
-            let term = score * scale;
+        for (i, &score) in scores.iter().enumerate() {
+            let value = score * scale;
+            let term = if let Some(w) = sizes {
+                let size = w[i] as f64;
+                let product = value * size;
+                tail += value.mul_add(size, -product);
+                product
+            } else {
+                value
+            };
             let next = sum + term;
             tail += roundoff(sum, term, next);
             sum = next;
@@ -358,7 +378,7 @@ fn fold_mean(scores: &[f64]) -> f64 {
     }
     // A finite mean need not have a representable sum. Only on overflow,
     // retry in power-of-two units with enough headroom for every partial sum.
-    reduce(0.5 / scores.len().next_power_of_two() as f64)
+    reduce(0.5 / count.next_power_of_two() as f64)
 }
 
 fn best_candidate(candidates: &mut [CandidateResult], direction: Direction) -> Result<usize> {

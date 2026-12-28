@@ -4,6 +4,48 @@ use serde_json::{Value, from_value, json, to_value};
 use sklearn_rust::{Matrix, array, neighbors::*};
 
 #[test]
+fn reload_rebuilds_the_requested_route_without_serializing_pivots()
+-> Result<(), Box<dyn std::error::Error>> {
+    use DistanceMetric::{Euclidean, Manhattan, SquaredEuclidean};
+    use SearchAlgorithm::{Auto, Brute, KdTree};
+    let rule = NearestNeighbors::new().with_n_neighbors(4);
+    for width in [2, 17] {
+        let x = Matrix::from_shape_fn((129, width), |(i, j)| ((i * (j + 1)) % 13) as f64);
+        for metric in [Euclidean, Manhattan, SquaredEuclidean] {
+            let scan = rule.fit_owned_with_algorithm(x.clone(), metric, Brute)?;
+            let nearest = scan.kneighbors(None, None)?;
+            let closed = scan.radius_neighbors(Some(&x), Some(5.))?;
+            for algorithm in [Auto, Brute, KdTree] {
+                if algorithm == KdTree && metric == SquaredEuclidean {
+                    continue;
+                }
+                let index = rule.fit_owned_with_algorithm(x.clone(), metric, algorithm)?;
+                let mut state = to_value(&index)?;
+                assert!(state.get("order").is_none());
+                assert_eq!(state.get("algorithm").is_none(), algorithm == Auto);
+                let loaded: Index = from_value(state.clone())?;
+                let expected = match algorithm {
+                    Auto if width == 2 && metric != SquaredEuclidean => KdTree,
+                    Auto => Brute,
+                    explicit => explicit,
+                };
+                assert_eq!(loaded.effective_algorithm(), expected);
+                assert_eq!(loaded.effective_metric(), metric);
+                assert_eq!(loaded.kneighbors(None, None)?, nearest);
+                assert_eq!(loaded.radius_neighbors(Some(&x), Some(5.))?, closed);
+                state["algorithm"] = json!("BallTree");
+                assert!(from_value::<Index>(state.clone()).is_err());
+                if metric == SquaredEuclidean {
+                    state["algorithm"] = json!("KdTree");
+                    assert!(from_value::<Index>(state).is_err());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn version_one_rows_load_with_or_without_a_length_hint() -> Result<(), Box<dyn std::error::Error>> {
     // A search can be fitted before its default k is usable. An explicit
     // smaller query still works; the row order breaks the tie at [1, 4].
@@ -31,6 +73,23 @@ fn version_one_rows_load_with_or_without_a_length_hint() -> Result<(), Box<dyn s
         bad["train"][field] = value;
         assert!(from_value::<Index>(bad).is_err(), "{field}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_restart_keeps_the_fitted_norm_but_rejects_unknown_distances()
+-> Result<(), Box<dyn std::error::Error>> {
+    let x = array![[3., 0.], [2., 2.]];
+    let q = array![[0., 0.]];
+    let fit = NearestNeighbors::new()
+        .with_n_neighbors(1)
+        .fit_with_metric(&x, DistanceMetric::Minkowski(1.))?;
+    let mut state = to_value(fit)?;
+    let saved: Index = from_value(state.clone())?;
+    assert_eq!(saved.effective_metric(), DistanceMetric::Manhattan);
+    assert_eq!(saved.kneighbors(Some(&q), None)?[0], [(0, 3.)]);
+    state["metric"] = json!("Chebyshev");
+    assert!(from_value::<Index>(state).is_err());
     Ok(())
 }
 
@@ -103,6 +162,10 @@ fn outlier_statistics_have_one_entry_per_training_row() -> Result<(), Box<dyn st
     let saved: FittedLocalOutlierFactor = from_value(state.clone())?;
     assert_eq!(saved.training_labels(), fit.training_labels());
     assert_eq!(saved.score_samples(&x)?, fit.score_samples(&x)?);
+    // The saved reachability distances were computed in Euclidean space.
+    let mut bad = state.clone();
+    bad["index"]["metric"] = json!("Manhattan");
+    assert!(from_value::<FittedLocalOutlierFactor>(bad).is_err());
     for (path, value) in [
         ("/distances/data/0", json!(-1.)),
         ("/density/data/1", json!(0.)),
@@ -117,6 +180,27 @@ fn outlier_statistics_have_one_entry_per_training_row() -> Result<(), Box<dyn st
             from_value::<FittedLocalOutlierFactor>(bad).is_err(),
             "{path}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn compressed_training_keeps_the_dense_centroid_checkpoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    use sklearn_rust::csr::Features;
+
+    let x = array![[4., 1.], [0., 0.], [6., 3.], [2., 0.]];
+    let y = array![97, 41, 97, 41];
+    let rows = Features::from(&x).to_csr()?;
+    let state = to_value(NearestCentroid::fit_sparse(&rows, &y)?)?;
+    assert_eq!(state, to_value(NearestCentroid::fit(&x, &y)?)?);
+    let saved: NearestCentroid = from_value(state.clone())?;
+    assert_eq!(saved.predict_sparse(&rows)?, y);
+    assert_eq!(saved.predict(&array![[3., 1.]])?, array![41]);
+    for labels in [json!([41]), json!([41, 41]), json!([97, 41])] {
+        let mut bad = state.clone();
+        bad["labels"] = labels;
+        assert!(from_value::<NearestCentroid>(bad).is_err());
     }
     Ok(())
 }

@@ -1,10 +1,12 @@
 use super::{
-    ClassificationCriterion, MaxFeatures, Tree, TreeOptions, check_features, encode,
+    ClassificationCriterion, MaxFeatures, Node, Tree, TreeOptions, check_features, encode,
     split::{self, Target},
 };
 use crate::{
     Array2, Axis, Labels, Matrix, Result, Vector, argmax,
     metrics::native::{accuracy_score, r2_score},
+    reduction::column_sums,
+    sample_weight::{self, Rules},
 };
 use rand::{
     Rng, SeedableRng,
@@ -17,11 +19,26 @@ use std::ops::Deref;
 #[cfg(feature = "serde")]
 mod checkpoint;
 
+/// Balance classes before sampling or independently inside each sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ForestClassWeight {
+    #[default]
+    None,
+    /// Give each class equal total weight in the training population.
+    Balanced,
+    /// Balance the classes present in each bootstrap draw. Without bootstrap,
+    /// use the same population weights as `Balanced`.
+    BalancedSubsample,
+}
+
 /// Shared settings for a collection of independently seeded trees.
 #[derive(Clone, Copy, Debug)]
 pub struct ForestOptions {
     pub tree: TreeOptions,
     pub n_estimators: usize,
+    /// If true, nonzero sample weights may share either sign: only their
+    /// ratios determine the draw probabilities. Otherwise trees use the
+    /// weights directly and require nonnegative values.
     pub bootstrap: bool,
     pub max_samples: Option<usize>,
     pub oob_score: bool,
@@ -105,6 +122,49 @@ impl Deref for FittedForestRegressor {
     }
 }
 
+// Keep independent paths in flight even when the first row reaches a leaf.
+// A finished lane keeps its leaf id until the whole group is ready to vote.
+fn add_votes(tree: &Tree, queries: &[f64], p: usize, scores: &mut [f64], outputs: usize) {
+    const LANES: usize = 8;
+    for (rows, dst) in queries
+        .chunks(LANES * p)
+        .zip(scores.chunks_mut(LANES * outputs))
+    {
+        let mut ids = [0; LANES];
+        if rows.len() == LANES * p {
+            loop {
+                let mut advanced = false;
+                for (i, id) in ids.iter_mut().enumerate() {
+                    if let Node::Split {
+                        feature,
+                        threshold,
+                        missing_left,
+                        right,
+                    } = tree.nodes[*id]
+                    {
+                        let left = super::raw_left(rows[i * p + feature], threshold, missing_left);
+                        *id = if left { *id + 1 } else { right };
+                        advanced = true;
+                    }
+                }
+                if !advanced {
+                    break;
+                }
+            }
+        }
+        for ((row, score), id) in rows
+            .chunks_exact(p)
+            .zip(dst.chunks_exact_mut(outputs))
+            .zip(ids)
+        {
+            let (_, values) = tree.leaf_from(row.into(), id);
+            for (v, &w) in score.iter_mut().zip(values) {
+                *v += w;
+            }
+        }
+    }
+}
+
 impl Forest {
     pub fn trees(&self) -> &[Tree] {
         &self.trees
@@ -119,19 +179,38 @@ impl Forest {
     pub fn apply(&self, x: &Matrix) -> Result<Array2<usize>> {
         super::apply_trees(&self.trees, x)
     }
-    // Parallelize over queries. Per-row summation always follows estimator order.
+    // Walk one tree over a block of queries while its upper nodes are hot.
+    // Blocks are independent; each prediction still sums in estimator order.
     fn average(&self, x: &Matrix, outputs: usize) -> Result<Matrix> {
+        const BLOCK: usize = 512;
         check_features(x, self.n_features())?;
         let mut result = Matrix::zeros((x.nrows(), outputs));
         result
-            .axis_iter_mut(Axis(0))
-            .into_par_iter()
+            .as_slice_mut()
+            .unwrap()
+            .par_chunks_mut(BLOCK * outputs)
             .enumerate()
-            .for_each(|(i, mut row)| {
-                for t in &self.trees {
-                    row += t.leaf(x.row(i)).1;
+            .for_each(|(block, scores)| {
+                if let Some(data) = x.as_slice() {
+                    let p = x.ncols();
+                    let first = block * BLOCK * p;
+                    let queries = &data[first..first + scores.len() / outputs * p];
+                    for t in &self.trees {
+                        add_votes(t, queries, p, scores, outputs);
+                    }
+                } else {
+                    for t in &self.trees {
+                        for (i, row) in scores.chunks_exact_mut(outputs).enumerate() {
+                            let (_, values) = t.leaf(x.row(block * BLOCK + i));
+                            for (dst, &v) in row.iter_mut().zip(values) {
+                                *dst += v;
+                            }
+                        }
+                    }
                 }
-                row /= self.trees.len() as f64;
+                for v in scores {
+                    *v /= self.trees.len() as f64;
+                }
             });
         Ok(result)
     }
@@ -167,6 +246,26 @@ struct Bootstrap {
 }
 
 impl Bootstrap {
+    fn distribution(weights: &Vector, mass: f64) -> Result<Option<WeightedIndex<f64>>> {
+        if weights.iter().all(|&v| v == weights[0]) {
+            return Ok(None);
+        }
+        // After the sign check, |wᵢ| / Σ|w| = wᵢ / Σw. Feed magnitudes
+        // directly to the sampler without a second row-sized buffer.
+        let values = weights.iter().map(|v| v.abs());
+        let mass = mass.abs();
+        let dist = if mass.is_subnormal() || mass > f64::MAX / 2. {
+            // The sampler sums in row order, which can overflow even if
+            // the checked reduction was finite. A subnormal total has the
+            // opposite problem: too few distinct draw positions.
+            WeightedIndex::new(values.map(|v| v / mass))
+        } else {
+            WeightedIndex::new(values)
+        };
+        dist.map(Some)
+            .map_err(|_| "invalid bootstrap probabilities")
+    }
+
     fn counts(&self, seed: u64) -> Vector {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut counts = Vector::zeros(self.n);
@@ -221,28 +320,108 @@ impl Bootstrap {
     }
 }
 
+// NumPy sums the logical vector in buffers. A one-ULP change can cost a
+// whole draw when truncating a fractional max_samples at an integer.
+fn population_sum(weights: ndarray::ArrayView1<'_, f64>) -> f64 {
+    weights
+        .axis_chunks_iter(Axis(0), 8192)
+        .map(|block| column_sums(block, |w| [w])[0])
+        .sum()
+}
+
+fn balance(weights: &mut Vector, codes: &Labels, classes: usize, sampled: bool) -> Result<()> {
+    let mut totals = vec![0.; classes];
+    for (&code, &weight) in codes.iter().zip(weights.iter()) {
+        totals[code] += weight;
+    }
+    let present = totals.iter().filter(|&&mass| mass > 0.).count();
+    let total = if sampled {
+        totals.iter().sum()
+    } else {
+        population_sum(totals.as_slice().into())
+    };
+    if !total.is_finite() || (!sampled && present != classes) {
+        return Err("balanced class_weight needs positive weight for every class");
+    }
+    // Match the reference's order of operations: a different rounding of
+    // the class multiplier can change the winning label in a tied leaf.
+    let k = present as f64;
+    for (&code, weight) in codes.iter().zip(weights) {
+        if *weight > 0. {
+            let mass = totals[code];
+            let factor = total / (k * mass);
+            *weight = if factor.is_finite() && factor > 0. {
+                *weight * factor
+            } else {
+                // A tiny class may need a multiplier larger than f64::MAX.
+                (*weight / mass) * (total / k)
+            };
+        }
+    }
+    Ok(())
+}
+
 fn train(
     x: &Matrix,
     y: Target<'_>,
     weights: &Vector,
     options: ForestOptions,
     extra: bool,
-) -> Result<Forest> {
+    class_weight: ForestClassWeight,
+    fraction: Option<f64>,
+) -> Result<(Forest, usize)> {
     let n = x.nrows();
-    split::validate(x, y, weights, options.tree)?;
+    let rules = if options.bootstrap {
+        Rules::COMMON_SIGN
+    } else {
+        Rules::FINITE_MASS
+    };
+    let mass = split::validate(x, y, weights, options.tree, rules)?;
     if options.n_estimators == 0
-        || (!options.bootstrap && (options.max_samples.is_some() || options.oob_score))
+        || (!options.bootstrap
+            && (options.max_samples.is_some() || fraction.is_some() || options.oob_score))
     {
         return Err("need at least one tree; max_samples and out-of-bag scoring require bootstrap");
     }
-    let draws = options.max_samples.unwrap_or(n);
-    if draws == 0 {
+    if fraction.is_some_and(|f| !(f > 0. && f <= 1.) || options.max_samples.is_some()) {
+        return Err("expected a fraction in (0, 1] instead of an integer max_samples");
+    }
+    if options.max_samples == Some(0) {
         return Err("max_samples must be positive");
     }
+    let per_draw = options.bootstrap && class_weight == ForestClassWeight::BalancedSubsample;
+    let mut balanced;
+    let weights = if !per_draw
+        && class_weight != ForestClassWeight::None
+        && let Target::Classes(codes, k, _) = y
+    {
+        // Global balancing preserves a common sign: both the total and
+        // each represented class mass change sign together.
+        balanced = weights.mapv(f64::abs);
+        balance(&mut balanced, codes, k, false)?;
+        sample_weight::check(Some(&balanced), n, Rules::FINITE_MASS)?;
+        &balanced
+    } else {
+        weights
+    };
+    // The count uses the signed total, after any global class adjustment.
+    // A negative total always hits the one-draw minimum. The default
+    // (one draw per row) is therefore distinct from the fraction 1.0.
+    let draws = match fraction {
+        None => options.max_samples.unwrap_or(n),
+        Some(_) if mass < 0. => 1,
+        Some(f) => {
+            let count = f * population_sum(weights.view());
+            if count >= usize::MAX as f64 {
+                return Err("fractional bootstrap sample count overflow");
+            }
+            (count as usize).max(1)
+        }
+    };
     // With bootstrap, weights specify draw probabilities. Otherwise the tree
     // directly uses the original row weights, as in scikit-learn 1.10.
-    let distribution = if options.bootstrap && weights.iter().any(|&v| v != weights[0]) {
-        Some(WeightedIndex::new(weights).map_err(|_| "invalid bootstrap probabilities")?)
+    let distribution = if options.bootstrap {
+        Bootstrap::distribution(weights, mass)?
     } else {
         None
     };
@@ -260,9 +439,14 @@ fn train(
                 random_state,
                 ..options.tree
             };
-            let counts;
+            let mut counts;
             let w = if options.bootstrap {
                 counts = sampling.counts(seed);
+                // Reweight the observed counts, never the sampling distribution:
+                // OOB membership must still replay the original draws.
+                if per_draw && let Target::Classes(codes, k, _) = y {
+                    balance(&mut counts, codes, k, true)?;
+                }
                 &counts
             } else {
                 weights
@@ -282,11 +466,12 @@ fn train(
         .oob_score
         .then(|| sampling.out_of_bag(x, y, &trees, &seeds))
         .transpose()?;
-    Ok(Forest {
+    let forest = Forest {
         trees,
         importance,
         out_of_bag,
-    })
+    };
+    Ok((forest, draws))
 }
 
 macro_rules! builders {
@@ -366,10 +551,38 @@ macro_rules! classifier {
                 y: &Labels,
                 w: &Vector,
             ) -> Result<FittedForestClassifier> {
+                self.fit_with_class_weight(x, y, w, ForestClassWeight::None)
+            }
+
+            /// Combine row weights with a population or per-bootstrap class balance.
+            pub fn fit_with_class_weight(
+                &self,
+                x: &Matrix,
+                y: &Labels,
+                w: &Vector,
+                class_weight: ForestClassWeight,
+            ) -> Result<FittedForestClassifier> {
+                self.fit_with_sampling(x, y, w, class_weight, None)
+                    .map(|(fit, _)| fit)
+            }
+
+            /// Fit and return the number of rows drawn per tree (all rows without
+            /// bootstrap). A fraction in (0, 1] replaces an unset `max_samples`
+            /// and multiplies the signed mass after global class balancing.
+            /// Truncate to an integer with a minimum of one draw.
+            pub fn fit_with_sampling(
+                &self,
+                x: &Matrix,
+                y: &Labels,
+                w: &Vector,
+                class_weight: ForestClassWeight,
+                fraction: Option<f64>,
+            ) -> Result<(FittedForestClassifier, usize)> {
                 let (classes, codes) = encode(y);
                 let target = Target::Classes(&codes, classes.len(), self.criterion);
-                let forest = train(x, target, w, self.options, $extra)?;
-                Ok(FittedForestClassifier { forest, classes })
+                let (forest, draws) =
+                    train(x, target, w, self.options, $extra, class_weight, fraction)?;
+                Ok((FittedForestClassifier { forest, classes }, draws))
             }
         }
     };
@@ -394,7 +607,29 @@ macro_rules! regressor {
                 y: &Vector,
                 w: &Vector,
             ) -> Result<FittedForestRegressor> {
-                train(x, Target::Numbers(y), w, self.options, $extra).map(FittedForestRegressor)
+                self.fit_with_sampling(x, y, w, None).map(|(fit, _)| fit)
+            }
+
+            /// Fit and return the number of rows drawn per tree (all rows without
+            /// bootstrap). A fraction in (0, 1] replaces an unset `max_samples`
+            /// and multiplies the signed weight sum, with a minimum of one draw.
+            pub fn fit_with_sampling(
+                &self,
+                x: &Matrix,
+                y: &Vector,
+                w: &Vector,
+                fraction: Option<f64>,
+            ) -> Result<(FittedForestRegressor, usize)> {
+                train(
+                    x,
+                    Target::Numbers(y),
+                    w,
+                    self.options,
+                    $extra,
+                    ForestClassWeight::None,
+                    fraction,
+                )
+                .map(|(forest, draws)| (FittedForestRegressor(forest), draws))
             }
         }
     };

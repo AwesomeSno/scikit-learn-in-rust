@@ -11,12 +11,14 @@ pub use birch::{Birch, BirchClusters};
 mod bisect;
 pub use bisect::{BisectingClusters, BisectingKMeans, BisectingNode, BisectingStrategy};
 mod centroid;
-pub use centroid::{CentroidInit, Clusters, KMeans};
+#[doc(hidden)]
+pub use centroid::DenseKMeansPrediction;
+pub use centroid::{CentroidInit, Clusters, DenseKMeansInput, KMeans};
 mod cut;
 pub use crate::manifold::SpectralAffinity;
 pub use cut::{AssignLabels, SpectralClustering, SpectralClusters};
 mod density;
-pub use density::{DBSCAN, DensityClusters};
+pub use density::{DBSCAN, DensityClusters, DensityPartition};
 mod distance;
 pub use distance::DistanceMetric;
 pub(crate) use distance::{Distances, nearest_rows};

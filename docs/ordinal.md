@@ -28,6 +28,211 @@ Try lesson 102 in the [playbook](https://dmoliveira.github.io/scikit-learn-in-ru
 Replace `8` with a blank, refit, and check which code changes. Fitting on
 the test forms too would erase the distinction the example is measuring.
 
+## Why do S and XL both decode as S?
+
+A shop sells **S, M, L**, in that order. This week's orders contain
+only M and L. Can you keep a column for each size without looking at
+next week's orders? Yes: use the shop's catalog. Now try dropping the
+first column and ignoring unknown sizes.
+
+| Next order | Ordinal code | Kept bits `[M, L]` | Decoded bits |
+|---|---:|---|---|
+| S | 0 | `[0, 0]` | S |
+| M | 1 | `[1, 0]` | M |
+| L | 2 | `[0, 1]` | L |
+| XL | −1 | `[0, 0]` | S |
+
+**S is known but absent. XL is unknown.** Dropping S makes the two
+orders indistinguishable from their bits. You can still tell them
+apart during the forward pass:
+
+```rust
+use sklearn_rust::{array, preprocessing::{DropCategory, OneHotEncoder, OrdinalEncoder}};
+
+fn main() -> sklearn_rust::Result<()> {
+    let catalog = vec![vec!["S", "M", "L"]];
+    let orders = array![["M"], ["L"]];
+    let next = array![["S"], ["XL"]];
+    let sizes = OrdinalEncoder::from_declared_categories(catalog.clone())?
+        .with_unknown_value(-1.)?;
+    sizes.validate_input(&orders)?;
+    assert_eq!(sizes.transform(&next)?, array![[0.], [-1.]]);
+
+    let bits = OneHotEncoder::from_declared_categories(catalog, DropCategory::First, true)?;
+    bits.validate_input(&orders)?;
+    let mut unknowns = 0;
+    let z = bits.transform_sparse_with_unknowns(&next, |_| unknowns += 1)?;
+    assert_eq!(unknowns, 1);
+    assert_eq!(z.to_dense(), array![[0., 0.], [0., 0.]]);
+    assert_eq!(bits.inverse_transform(&z)?, array![[Some("S")], [Some("S")]]);
+    Ok(())
+}
+```
+
+**Try it:** append XL to the catalog. The second ordinal code becomes
+3 and the second row gains a 1 in the new column. The unknown count
+falls to zero. What if you insert XS at the front instead? Every old
+code now identifies a different size. The [Lean proof](../proofs/Baselines.lean)
+`declared_code_stability` shows that **every** old ordinary code keeps
+its meaning exactly when the original list is a prefix of the new one.
+This applies to one ungrouped field. Widening its one-hot block shifts
+the columns of later fields.
+
+In Python, try `OneHotEncoder(categories=[["S", "M", "L"]], drop="first",
+handle_unknown="ignore")`. It warns once about columns with unknowns.
+Without a drop policy, use `"warn"` to get the same warning. With no
+frequency grouping, `"infrequent_if_exist"` encodes unknowns as zeros.
+The default `"error"` rejects unknowns during both fit and transform.
+Use `OrdinalEncoder(categories=[["S", "M", "L"]],
+handle_unknown="use_encoded_value", unknown_value=-1)` for the codes.
+
+Declare one nonempty list of distinct categories per field. Python
+numeric arrays require increasing values. String and object columns
+can use catalog order. Put NaN last to reserve a missing value even
+if none occurs during training. Without that declaration or an observed
+NaN, a blank follows the unknown policy.
+
+The [large comparison](../benchmarks/tests/ordinal_reference/declared.rs)
+permutes 131,073 adjacent IDs ending at `u64::MAX`. After validating
+32,768 training rows, it checks 32,769 new rows and **independently**
+builds 4,097 inverse probes. The one-hot comparison checks every CSR
+offset, index and value after reloading each of the three drop policies.
+The widest dense result would take over 32 GiB in doubles.
+Run `cargo xtask reference ordinal_reference` or inspect the
+[recorded run](reliability/runs/categories-dfcad86.txt) in the
+[one-hot](https://dmoliveira.github.io/scikit-learn-in-rust/reliability/?model=preprocessing.OneHotEncoder)
+and [ordinal](https://dmoliveira.github.io/scikit-learn-in-rust/reliability/?model=preprocessing.OrdinalEncoder)
+evidence panels.
+
+## Which order did the customer place?
+
+Two orders have consecutive IDs, `2**90` and `2**90 + 1`. The second
+order comes back for a refund. If a spreadsheet has already converted
+the IDs to double precision, **both look like the first order**. At
+`2**90` the next larger representable double is `2**38` units away.
+Keep the IDs as Python integers. The encoder only has to return small
+codes, so those can still be doubles.
+
+```python
+import pandas as pd
+from sklearn_rust import OrdinalEncoder
+
+n = 2**90
+assert float(n) == float(n + 1)
+sales = pd.DataFrame({"order": [n, n + 1]}, index=[81, 82], dtype=object)
+refund = pd.DataFrame({"order": [n + 1]}, index=[301], dtype=object)
+enc = OrdinalEncoder().set_output(transform="pandas").fit(sales)
+codes = enc.transform(refund)
+assert codes.loc[301, "order"] == 1
+assert enc.inverse_transform(codes).tolist() == [[n + 1]]
+```
+
+**Try it:** put `float(n + 1)` in the refund. The code changes to **0**.
+The encoder can compare a float and an integer exactly, but cannot undo
+rounding that happened before the call. The [ordering proof](../proofs/Baselines.lean)
+`wide_category_order` shows why the sign alone settles a comparison
+between a wide integer and a signed or unsigned 64-bit ID.
+
+The optional `pandas` extra enables frame output. A fit remembers string
+column names and requires the same order on a named query. The **query**
+supplies the index, even if labels repeat. For one-hot columns use
+`OneHotEncoder(sparse_output=False).set_output(transform="pandas")`.
+Use `set_output(transform="default")` to override a scikit-learn
+`config_context` and return to arrays or sparse indicators. Both encoders
+take dense features. Only the one-hot inverse accepts sparse indicators.
+
+The [installed-wheel checks](../tests/test_encoder_inputs.py) also try
+a 16,385-bit key and a sparse inverse whose dense equivalent would take
+2 GiB. In a [separate comparison](../CONTRIBUTING.md#replay-the-encoder-suite)
+on the same 267 scikit-learn 1.10.0 cases, the grouping build
+(`d316a8c6`) passed 243; `ee8354e4` and scikit-learn passed all 267.
+Those cases don't cover every inverse: try the grouped blank below.
+
+## Which size wins a tie?
+
+The shop now lists **S, M, L, XL**. It sold one S, two M and one L.
+You have room for **three codes**, including one for rare sizes. XL
+has no orders, so it enters the pool first. S and L tie for the next
+place in the pool. Which one keeps its own code?
+
+**L keeps it.** On equal counts the earlier catalog position enters
+the pool first. Then the survivors keep their original relative order:
+M, L, followed by the pool. Drop M as the one-hot baseline and route
+unknown sizes to the pool when one exists.
+
+| Query | Training count | Ordinal | Bits `[L, pool]` | What the bits tell us |
+|---|---:|---:|---|---|
+| S | 1 | 2 | `[0, 1]` | A pooled or unseen size |
+| M | 2 | 0 | `[0, 0]` | M |
+| L | 1 | 1 | `[1, 0]` | L |
+| XL | 0 | 2 | `[0, 1]` | A pooled or unseen size |
+| XXL | outside catalog | −1 | `[0, 1]` | A pooled or unseen size |
+
+```rust
+use sklearn_rust::{array, preprocessing::{
+    CategoryOptions, DecodedCategory, DropCategory, MinFrequency, UnknownCategory,
+}};
+
+fn main() -> sklearn_rust::Result<()> {
+    let options = CategoryOptions {
+        categories: Some(vec![vec!["S", "M", "L", "XL"]]),
+        min_frequency: Some(MinFrequency::Count(1)),
+        max_categories: Some(3),
+    };
+    let train = array![["S"], ["M"], ["M"], ["L"]];
+    let query = array![["S"], ["M"], ["L"], ["XL"], ["XXL"]];
+    let codes = options.clone().fit_ordinal(&train, Some(-1.))?;
+    assert_eq!(codes.transform(&query)?, array![[2.], [0.], [1.], [2.], [-1.]]);
+    let bits = options
+        .fit_one_hot(&train, DropCategory::None, UnknownCategory::InfrequentIfExist)?
+        .with_dropped_categories(&["M"])?;
+    assert_eq!(bits.drop_indices(), Some(vec![Some(1)]));
+    let z = bits.transform_sparse(&query)?;
+    assert_eq!(z.to_dense(), array![[0., 1.], [0., 0.], [1., 0.], [0., 1.], [0., 1.]]);
+    let back = bits.recover_categories(&z)?;
+    assert_eq!(back[[1, 0]], DecodedCategory::Value(&"M"));
+    assert_eq!(back[[4, 0]], DecodedCategory::Infrequent);
+    Ok(())
+}
+```
+
+**Try it:** swap S and L in the catalog alone. L now shares XL's
+code, S gets code 1, and the baseline stays M. The
+[Lean proof](../proofs/Baselines.lean) `frequency_pool_collision`
+shows exactly when two ordinary positions share a code for **any**
+fitted membership mask. Routing unknowns can add further collisions.
+
+In Python, use `OneHotEncoder(categories=[["S", "M", "L", "XL"]],
+min_frequency=1, max_categories=3, drop=["M"],
+handle_unknown="infrequent_if_exist")`. Read `infrequent_categories_[0]`
+for S and XL. `drop_idx_[0]` is **1**, M's original position, even
+though M got compact code 0. You may drop a retained label, but cannot
+drop just one member of a shared column. `"if_binary"` looks at the
+width **after** grouping. `"warn"` reports which fields sent unknowns
+to a pool and which had to use zeros.
+
+`min_frequency` accepts a positive integer count or a fraction between
+zero and one, excluding both endpoints. A count exactly at the threshold
+survives the minimum. Fractions use **all training rows** in the
+denominator, including blanks and ignored values. The cap reserves room
+for the pool when reached, even if this puts only one label in it.
+An ordinal missing marker stays separate, as does the unknown code.
+
+**A difference to check:** train on `3, 3, 1, 2, NaN` with a minimum
+of two, missing code 3 and unknown code 2. For `1, NaN, 3, 0` both
+encoders return `1, 3, 0, 2`. The scikit-learn 1.10.0 ordinal inverse
+then tries to read position 3 from two remaining labels and raises
+`IndexError`. [Our inverse](../tests/test_category_frequency.py) reads
+the saved missing marker separately and returns `"infrequent_sklearn"`,
+NaN, 3 and `None`. Keep distinct codes if you need to tell them apart.
+
+**Scale it up:** the [comparison](../benchmarks/tests/ordinal_reference/frequency.rs)
+fits 98,304 rows. Of 32,768 equally frequent IDs, just 8,192 keep
+individual codes. Rust selects the boundary by **(count, position)**
+without sorting all counts. The [recorded run](reliability/runs/frequency-8f284b0.txt)
+checks membership, 65,539 query rows and 4,097 independent inverse
+probes per configuration. Run `cargo xtask reference ordinal_reference`.
+
 ## Can we recover the original form?
 
 A column with two ordinary levels uses indices 0 and 1. If it saw a
@@ -35,8 +240,8 @@ blank, NaN appears last in `categories_`, at index 2. **It doesn't use
 up an ordinary output code.** A learned Python `None`, by contrast, is
 an ordinary level. An all-NaN column has no ordinary levels.
 
-The inverse first restores the missing position, then checks for the
-unknown token. With codes −2 and −1, this gives `Some(NaN)` and `None`
+Without grouping, the inverse first restores the missing position, then
+checks for the unknown token. With −2 and −1 this gives `Some(NaN)` and `None`
 in Rust. An unknown token cannot tell us *which* unseen value was sent.
 Two other choices can discard information even earlier:
 

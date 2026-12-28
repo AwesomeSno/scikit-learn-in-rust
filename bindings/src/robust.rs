@@ -1,17 +1,19 @@
-use super::{Linear, X, Y, features::Input, invalid, state};
+use super::{Classes, Linear, X, Y, features::Input, invalid, state};
 use numpy::{IntoPyArray, PyArray1, PyArray2, ToPyArray};
 use pyo3::prelude::*;
 use sklearn_rust::{
     Axis,
+    csr::Features,
     linear_model::{
         HuberRegressor, LinearModel, LinearRegression, MultiLinearModel, QuantileRegressor,
         RANSACRegressor, RansacLoss, TheilSenOptions, TheilSenRegressor,
     },
+    svm::{ClassWeight, LinearOptions, LinearSVC, LinearSVCFit},
 };
 
 #[pyclass(frozen, module = "sklearn_rust._native")]
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct Responses(MultiLinearModel);
+pub struct Responses(pub(super) MultiLinearModel);
 
 type Parameters<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<f64>>);
 type Mask<'py> = Bound<'py, PyArray1<bool>>;
@@ -28,6 +30,58 @@ impl Responses {
 
     fn parameters<'py>(&self, py: Python<'py>) -> Parameters<'py> {
         (self.0.coef.to_pyarray(py), self.0.intercept.to_pyarray(py))
+    }
+
+    #[staticmethod]
+    fn svc(
+        py: Python<'_>,
+        x: &Input,
+        y: Classes<'_>,
+        loss: (f64, bool),
+        solver: (bool, f64, f64, usize),
+        class_weight: Option<Y<'_>>,
+        sample_weight: Option<Y<'_>>,
+    ) -> PyResult<(Self, usize, f64, bool)> {
+        let (c, squared) = loss;
+        let (fit_intercept, intercept_scaling, tol, max_iter) = solver;
+        let cfg = LinearSVC {
+            squared,
+            class_weight: class_weight.map_or(ClassWeight::Uniform, |w| {
+                ClassWeight::Values(w.as_array().to_vec())
+            }),
+            options: LinearOptions {
+                c,
+                fit_intercept,
+                intercept_scaling,
+                tol,
+                max_iter,
+                ..Default::default()
+            },
+        };
+        let y = y.as_array().to_owned();
+        let w = sample_weight.map(|w| w.as_array().to_owned());
+        let fit = py
+            .detach(|| match w {
+                Some(w) => cfg.fit_with_sample_weight(x.view(), &y, &w),
+                None => cfg.fit(x.view(), &y),
+            })
+            .map_err(invalid)?;
+        let steps = fit.status.iter().map(|s| s.n_iter).max().unwrap_or(0);
+        let violation = fit.status.iter().map(|s| s.violation).fold(0., f64::max);
+        let converged = fit.status.iter().all(|s| s.converged);
+        // Only the fitted hyperplanes are needed after training.
+        let model = MultiLinearModel {
+            coef: fit.coef,
+            intercept: fit.intercept,
+        };
+        Ok((Self(model), steps, violation, converged))
+    }
+
+    fn decision_svc<'py>(&self, py: Python<'py>, x: &Input) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        Ok(py
+            .detach(|| LinearSVCFit::decision_primal(x.view(), &self.0.coef, &self.0.intercept))
+            .map_err(invalid)?
+            .into_pyarray(py))
     }
 
     fn predict<'py>(&self, py: Python<'py>, x: &Input) -> PyResult<Bound<'py, PyArray2<f64>>> {
@@ -63,14 +117,26 @@ pub fn least_squares<'py>(
     x: &Input,
     y: X<'_>,
     single: bool,
-    intercept: bool,
-    tol: f64,
+    settings: (bool, f64, bool),
     w: Option<Y<'_>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let (intercept, tol, positive) = settings;
     let y = y.as_array().to_owned();
     let w = w.map(|w| w.as_array().to_owned());
     let model = py
-        .detach(|| LinearRegression.solve(x.view(), y.view(), w.as_ref(), intercept, tol))
+        .detach(|| {
+            if positive {
+                let Features::Dense(x) = x.view() else {
+                    return Err("positive least squares requires dense input");
+                };
+                if !tol.is_finite() || tol < 0. {
+                    return Err("expected finite nonnegative tolerance");
+                }
+                LinearRegression.solve_positive(x, y.view(), w.as_ref(), intercept)
+            } else {
+                LinearRegression.solve(x.view(), y.view(), w.as_ref(), intercept, tol)
+            }
+        })
         .map_err(invalid)?;
     response(py, model, single)
 }

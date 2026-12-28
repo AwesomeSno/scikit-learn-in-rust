@@ -64,6 +64,7 @@ pub(crate) fn nan_distance(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kernel {
     Linear,
     /// Normalized dot product, with zero similarity for a zero row.
@@ -85,13 +86,31 @@ pub enum Kernel {
     Precomputed,
 }
 
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Basis {
-    Dense(Matrix),
+    Dense(#[cfg_attr(feature = "serde", serde(with = "crate::matrix_state::layout"))] Matrix),
     Sparse(CsrMatrix),
     Precomputed(usize),
 }
 
 impl Basis {
+    /// Validate a saved basis before projection can treat it as trusted.
+    #[cfg(feature = "serde")]
+    pub(crate) fn checked_shape(&self, kernel: Kernel) -> Result<(usize, usize)> {
+        match (kernel, self) {
+            (Kernel::Precomputed, Self::Precomputed(n)) if *n > 0 => Ok((*n, *n)),
+            (Kernel::Precomputed, _) | (_, Self::Precomputed(_)) => {
+                Err("kernel and training basis disagree")
+            }
+            _ => {
+                let x = self.view().unwrap();
+                kernel.validate(x)?;
+                Ok(x.shape())
+            }
+        }
+    }
+
     pub(crate) fn training(kernel: Kernel, x: Features<'_>) -> Result<Self> {
         if kernel == Kernel::Precomputed {
             Ok(Self::Precomputed(x.shape().0))
@@ -164,7 +183,9 @@ pub(crate) fn sum(
                 let v = row.next_if(|&(l, _)| l == k).map_or(0., |(_, v)| v);
                 total += term(u, v);
             }
-            total + row.map(|(_, v)| term(0., v)).sum::<f64>()
+            // Keep adding in column order. Grouping the tail into a
+            // subtotal can make K(i,j) and K(j,i) round differently.
+            row.fold(total, |sum, (_, v)| sum + term(0., v))
         }
         _ => {
             let (a, b, swapped) = match (x, y) {
@@ -239,7 +260,7 @@ impl Pairs<'_> {
 }
 
 impl Kernel {
-    pub(crate) fn validate(self, x: Features<'_>) -> Result<()> {
+    pub(crate) fn validate_parameters(self) -> Result<()> {
         let valid = match self {
             Self::Rbf(g) | Self::Laplacian(g) | Self::Chi2(g) => g.is_finite() && g >= 0.,
             Self::Polynomial {
@@ -253,6 +274,11 @@ impl Kernel {
         if !valid {
             return Err("invalid kernel parameters");
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate(self, x: Features<'_>) -> Result<()> {
+        self.validate_parameters()?;
         let nonnegative = matches!(self, Self::Chi2(_) | Self::AdditiveChi2);
         x.validate(|v| !nonnegative || *v >= 0.)
     }

@@ -7,6 +7,26 @@ use sklearn_rust::{
 };
 
 #[test]
+fn sparse_distance_kernels_do_not_regroup_the_longer_rows_tail() -> Result<()> {
+    for (kernel, tiny) in [
+        (Kernel::Rbf(1.), 2_f64.powi(-27)),
+        (Kernel::Laplacian(1.), 2_f64.powi(-54)),
+    ] {
+        // The last three terms each round away when added to one.
+        // Adding their subtotal instead changes the distance by one ulp.
+        let x = array![[1., 0., 0., 0.], [0., tiny, tiny, tiny]];
+        let csr = Features::from(&x).to_csr()?;
+        let dense = kernel.matrix(&x, &x)?;
+        let sparse = kernel.matrix(&csr, &csr)?;
+        assert_eq!(sparse[[0, 1]], sparse[[1, 0]]);
+        assert_eq!(sparse, dense);
+        assert_eq!(sparse, kernel.matrix(&csr, &x)?);
+        assert_eq!(sparse, kernel.matrix(&x, &csr)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn kernel_pca_coordinates_and_centered_cross_kernel() -> Result<()> {
     let x = array![[1., 2.], [1., 3.], [5., 4.], [2., 3.]];
     let q = array![[0., 3.], [4., 3.]];
@@ -61,7 +81,10 @@ fn kernel_ridge_rejects_weights_without_positive_mass() {
     let x = array![[0.], [1.], [3.]];
     let y = array![[1.], [2.], [-1.]];
     let fit = KernelRidge::new(0.2).fit_targets(&x, &y, Some(&array![0., 0., 0.]), None);
-    assert_eq!(fit.err(), Some("sample weights must have positive mass"));
+    assert_eq!(
+        fit.err(),
+        Some("sample weights must have positive mass; all weights are zero")
+    );
 }
 
 #[test]

@@ -76,6 +76,34 @@ fn new_threshold_only_counts_new_rows_but_smoothing_applies_to_both_batches() ->
 }
 
 #[test]
+fn normalized_complements_tie_only_for_a_full_constant_query_in_two_words() -> Result<()> {
+    let x = array![[0., 1.], [0., 0.]];
+    let y = array![7, 41];
+    let model = ComplementNB {
+        norm: true,
+        ..Default::default()
+    }
+    .fit(&x, &y)?;
+    // For 7 the weights are equal. For 41 the first has greater weight.
+    // The sums are both one, even when multiplying rounded weights by
+    // the common count would overflow.
+    let q = array![[3., 3.], [7., 7.], [f64::MAX, f64::MAX], [0., -0.]];
+    let sparse = Features::from(&q).to_csr()?;
+    for rows in [Features::from(&q), Features::from(&sparse)] {
+        assert_eq!(model.predict(rows)?, array![7, 7, 7, 7]);
+        assert_eq!(model.predict_proba(rows)?, Matrix::from_elem((4, 2), 0.5));
+    }
+    // An omitted column is a zero, not another copy of the stored value.
+    let near = array![[3. + 1e-12, 3.], [3., 3. + 1e-12], [3., 0.], [0., 3.]];
+    let csr = Features::from(&near).to_csr()?;
+    assert_eq!(model.predict(&csr)?, array![41, 7, 41, 7]);
+    assert_eq!(model.predict_proba(&near)?, model.predict_proba(&csr)?);
+    let raw = ComplementNB::default().fit(&x, &y)?;
+    assert_eq!(raw.predict(&array![[3., 3.]])?, array![41]);
+    Ok(())
+}
+
+#[test]
 fn rejected_normalizers_leave_all_likelihood_tables_available() -> Result<()> {
     let x = array![[1., 0.], [0., 1.]];
     let y = array![0, 1];
@@ -165,7 +193,52 @@ fn binary_absences_influence_empty_documents() -> Result<()> {
     // P(00|3) = 1/16; P(00|8) = 3/8. Equal priors give P(3|00) = 1/7.
     assert!((probabilities[[0, 0]] - 1. / 7.).abs() < 1e-13);
     assert_eq!(model.predict(&query)?, array![8, 3]);
-    assert!(MultinomialNB::new(0.).fit(&train, &y).is_err());
+    assert!(MultinomialNB::new(-1.).fit(&train, &y).is_err());
     assert!(ComplementNB::default().fit(&(-train), &y).is_err());
+    Ok(())
+}
+
+#[test]
+fn sparse_binary_counts_preserve_dense_decisions_near_a_tie() -> Result<()> {
+    // The class distributions are mirror images. Equal term counts can
+    // leave the two scores one ulp apart after adding the prior.
+    let model = MultinomialNB::new(0.1).fit(&array![[1., 4.], [4., 1.]], &array![7, 41])?;
+    let q = array![
+        [0., 0.],
+        [1.5, 1.5],
+        [1.5, 1.5_f64.next_up()],
+        [1.5_f64.next_up(), 1.5],
+        [0., 4.],
+        [4., 0.]
+    ];
+    let csr = Features::from(&q).to_csr()?;
+    assert_eq!(model.predict_log_proba(&csr)?, model.predict_log_proba(&q)?);
+    assert_eq!(model.predict(&csr)?, model.predict(&q)?);
+    Ok(())
+}
+
+#[test]
+fn unsmoothed_counts_exclude_only_classes_that_miss_a_required_event() -> Result<()> {
+    let x = array![[0., 0.], [0., 1.], [1., 1.], [1., 1.]];
+    let y = array![8, 8, 3, 3];
+    let q = array![[0., 0.], [1., 1.], [0., 1.]];
+    let csr = Features::from(&q).to_csr()?;
+    let bernoulli = BernoulliNB::new(0.).fit(&x, &y)?;
+    let categorical = CategoricalNB::new(0.).fit(&x, &y)?;
+    let multinomial = MultinomialNB::new(0.).fit(&x, &y)?;
+    let probs = array![[0., 1.], [1., 0.], [0., 1.]];
+    assert_eq!(bernoulli.predict_proba(&csr)?, probs);
+    assert_eq!(bernoulli.predict_proba(&q)?, probs);
+    assert_eq!(categorical.predict_proba(&q)?, probs);
+    let impossible = array![[1., 0.]];
+    assert!(bernoulli.predict_proba(&impossible).is_err());
+    assert!(categorical.predict_proba(&impossible).is_err());
+    // The absence of word 1 has no cost in a multinomial model.
+    assert_eq!(multinomial.predict(&impossible)?, array![3]);
+    assert_eq!(
+        multinomial.predict_proba(&csr)?,
+        multinomial.predict_proba(&q)?
+    );
+    assert_eq!(multinomial.predict_proba(&q)?.row(0), array![0.5, 0.5]);
     Ok(())
 }

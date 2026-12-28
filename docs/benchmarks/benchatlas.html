@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>BenchAtlas · Benchmarks</title>
+<script>
+  const url = new URL('./', location.href);
+  url.search = location.search;
+  const p = url.searchParams;
+  const edition = location.hash.match(/^#(v\d+)$/);
+  if (edition) p.set('run',edition[1]);
+  // Unnumbered case links and the first two reports used old Rust by default.
+  if (!p.has('run') && p.has('case')) p.set('run','screen');
+  if (!p.has('vs') && ['screen','v1','v2'].includes(p.get('run'))) p.set('vs','baseline');
+  url.hash = edition ? 'controls' : location.hash;
+  if (!url.search && ['#ridge','#forest'].includes(url.hash)) p.set('run','latest');
+  location.replace(url);
+</script>
+<a href="./">Open the BenchAtlas report →</a>
+</html>

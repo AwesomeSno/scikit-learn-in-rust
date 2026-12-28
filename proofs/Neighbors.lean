@@ -33,6 +33,48 @@ theorem panel_distance {n : Nat} {α : Type} [Add α] [Mul α]
     simp only [List.foldl_cons, List.map_cons]
     exact ih (fun i => sums i + d i * d i)
 
+-- In scaled squared units, each stored column contributes a pair:
+-- its old square in the class norm and its new square in the distance.
+-- Each step must remove a term still present and stay within 2^53.
+def safeReplacements : List (Nat × Nat) → Nat → Prop
+  | [], s => s ≤ 2^53
+  | p :: ps, s => p.1 ≤ s ∧ s ≤ 2^53 ∧ safeReplacements ps (s - p.1 + p.2)
+
+private theorem old_squares_bound (terms : List (Nat × Nat)) (bound : Nat)
+    (small : ∀ p ∈ terms, p.1 ≤ bound ∧ p.2 ≤ bound) :
+    (terms.map Prod.fst).sum ≤ terms.length * bound := by
+  induction terms with
+  | nil => simp
+  | cons p ps ih =>
+    simp only [List.map_cons, List.sum_cons, List.length_cons, Nat.succ_mul]
+    have head := small p (by simp)
+    have rest := ih (fun q h => small q (List.mem_cons_of_mem p h))
+    omega
+
+-- `fixed` is the sum for omitted columns. The budget includes room for
+-- either square at every stored coordinate. This proves the integer
+-- invariant, not floating-point conversion or the final square root.
+theorem centroid_replacements (terms : List (Nat × Nat)) (fixed bound : Nat)
+    (small : ∀ p ∈ terms, p.1 ≤ bound ∧ p.2 ≤ bound)
+    (budget : fixed + terms.length * bound ≤ 2^53) :
+    let start := fixed + (terms.map Prod.fst).sum
+    safeReplacements terms start ∧
+      terms.foldl (fun s p => s - p.1 + p.2) start =
+        fixed + (terms.map Prod.snd).sum := by
+  induction terms generalizing fixed with
+  | nil => simpa [safeReplacements] using budget
+  | cons p ps ih =>
+    have head := small p (by simp)
+    have rest : ∀ q ∈ ps, q.1 ≤ bound ∧ q.2 ≤ bound :=
+      fun q h => small q (List.mem_cons_of_mem p h)
+    have boundTail := old_squares_bound ps bound rest
+    simp only [List.length_cons, Nat.succ_mul] at budget
+    have step := ih (fixed + p.2) rest (by omega)
+    simp only [List.map_cons, List.sum_cons, List.foldl_cons, safeReplacements]
+    rw [show fixed + (p.1 + (ps.map Prod.fst).sum) - p.1 + p.2 =
+        fixed + p.2 + (ps.map Prod.fst).sum by omega, ← Nat.add_assoc fixed p.2]
+    exact ⟨⟨by omega, by omega, step.1⟩, step.2⟩
+
 def before (query candidate : Nat × Nat) : Bool :=
   decide (candidate.1 < query.1 ∨
     (candidate.1 = query.1 ∧ candidate.2 < query.2))
@@ -45,6 +87,16 @@ theorem rebuild_rank (old new : List (Nat × Nat)) (same : old.Perm new)
     (old.filter (fun p => some p.2 != exclude)).countP (before candidate) =
     (new.filter (fun p => some p.2 != exclude)).countP (before candidate) := by
   exact (same.filter (fun p => some p.2 != exclude)).countP_eq (before candidate)
+
+-- Querying a training row explicitly puts its own zero-distance pair
+-- back in the pool. One extra slot keeps every previous top-k neighbor,
+-- even if earlier duplicate rows win ties and the diagonal is not selected.
+theorem extra_graph_edge (pool others : List (Nat × Nat)) (row k : Nat)
+    (candidate : Nat × Nat) (same : pool.Perm ((0, row) :: others))
+    (selected : others.countP (before candidate) < k) :
+    pool.countP (before candidate) < k + 1 := by
+  rw [same.countP_eq (before candidate), List.countP_cons]
+  split <;> omega
 
 -- Plan the initial buffer for the restored rows. Round up on every
 -- halving, including for odd counts. This models doubling, not the
@@ -79,6 +131,18 @@ theorem cutoff_safe (kept rest : List (Nat × Nat)) (k cutoff d i : Nat)
   rw [List.countP_append, all, size]
   omega
 
+-- Model rounded squared distances in pixel units as x/den and y/den.
+-- Strictly separated integer shells stay ordered if each rounded value
+-- is within half a unit of its shell. No ordering follows within a shell.
+-- This is conditional on the error bounds, not a proof of IEEE arithmetic.
+theorem separated_pixel_shells (a b x y den : Nat)
+    (separated : a < b)
+    (upper : 2*x < (2*a + 1)*den)
+    (lower : (2*b - 1)*den < 2*y) : x < y := by
+  have gap : (2*a + 1)*den ≤ (2*b - 1)*den :=
+    Nat.mul_le_mul_right den (by omega)
+  omega
+
 -- Common-denominator integer weights encode exact rational votes. Multiplying
 -- each by the same positive factor preserves both winners and ties.
 theorem vote_order (a b scale : Nat) (positive : 0 < scale) :
@@ -96,6 +160,16 @@ theorem pixel_units (deltas : List Int) (unit : Int) :
   | cons d ds ih =>
     simp only [List.map_cons, List.sum_cons, ih]
     grind
+
+-- Different units per feature can reverse that order. Compare (0,t) with
+-- A=(0,0) and B=(2,200). For feature variances 5 and 10000, multiply both
+-- standardized squared distances by 10000 to work with integers.
+theorem scaled_neighbor_flip (t : Int) :
+    (4 + (t-200)*(t-200) < t*t ∧ t*t < 8000 + (t-200)*(t-200)) ↔
+      101 ≤ t ∧ t ≤ 119 := by
+  have expand : (t-200)*(t-200) = t*t - 400*t + 40000 := by grind
+  rw [expand]
+  omega
 
 -- Factor out a common unit before taking powers. With nonnegative
 -- magnitudes and integer p this identity is exact, including for p > 2.
@@ -139,6 +213,20 @@ theorem radius_window (d radius rest : Int) (hr : 0 ≤ radius) (hs : 0 ≤ rest
     · exact h
     have := Int.mul_pos (show 0 < d-radius by omega) (show 0 < d+radius by omega)
     grind
+
+-- In a separated DBSCAN column, every magnitude is at most inner or
+-- at least outer. Neighbors agree on which side of the radius they
+-- occupy, regardless of signs. Thus their first outer column agrees too.
+theorem radius_strict_gap (a b radius inner outer rest : Int)
+    (hr : 0 ≤ radius) (hs : 0 ≤ rest)
+    (inside : (a-b)*(a-b) + rest ≤ radius*radius)
+    (cut : inner ≤ radius ∧ radius < outer)
+    (gap : radius < outer - inner)
+    (ha : a.natAbs ≤ inner ∨ outer ≤ a.natAbs)
+    (hb : b.natAbs ≤ inner ∨ outer ≤ b.natAbs) :
+    radius < a.natAbs ↔ radius < b.natAbs := by
+  have := radius_window (a-b) radius rest hr hs inside
+  omega
 
 -- A KD-tree can prune the entire opposite branch only when the split
 -- plane is strictly farther than the current radius. Equality can be a tie.

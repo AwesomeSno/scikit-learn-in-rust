@@ -2,18 +2,23 @@
 import numpy as np
 
 from . import _native
-from ._base import _array, _class_factors, _Classifier, _Estimator, _features, _integer, _Regressor, _seed
+from ._base import (
+    _array, _class_factors, _Classifier, _Estimator, _features, _integer, _Regressor, _seed,
+    _weight_vector,
+)
 
 
 class _Online(_Estimator):
-    _params = ("loss", "penalty", "alpha", "l1_ratio", "fit_intercept", "max_iter", "tol",
-               "shuffle", "epsilon", "random_state", "learning_rate", "eta0", "power_t",
-               "n_iter_no_change", "average")
+    _params: tuple[str, ...] = (
+        "loss", "penalty", "alpha", "l1_ratio", "fit_intercept", "max_iter", "tol",
+        "shuffle", "epsilon", "random_state", "learning_rate", "eta0", "power_t",
+        "n_iter_no_change", "average",
+    )
     _offset = False
 
     def _update(self, X, y, weights, partial, classes=None):
         x = _features(X)
-        w = None if weights is None else _array(weights)
+        w = _weight_vector(weights, x.shape[0])
         if w is not None and w.shape != (x.shape[0],):
             raise ValueError("Expected one weight per row")
         previous = getattr(self, "_model", None) if partial else None
@@ -88,7 +93,7 @@ class SGDRegressor(_Online, _Regressor):
 class SGDClassifier(_Online, _Classifier):
     """Binary and one-vs-rest SGD. Declare all classes on the first partial_fit."""
     _sparse_input = True
-    _params = _Online._params + ("class_weight",)
+    _params: tuple[str, ...] = _Online._params + ("class_weight",)
 
     def __init__(self, loss="hinge", *, penalty="l2", alpha=.0001, l1_ratio=.15,
                  fit_intercept=True, max_iter=1000, tol=.001, shuffle=True, epsilon=.1,
@@ -125,6 +130,7 @@ class SGDClassifier(_Online, _Classifier):
         scores = self._fitted().scores(_features(X), False)
         return scores[:, 0] if scores.shape[1] == 1 else scores
 
+    @_Classifier._response_name("predict_proba")
     def _predict_proba(self, X):
         return self._fitted().scores(_features(X), True)
 
@@ -134,6 +140,7 @@ class SGDClassifier(_Online, _Classifier):
             raise AttributeError(f"Probability estimates are not available for loss={self.loss!r}")
         return self._predict_proba
 
+    @_Classifier._response_name("predict_log_proba")
     def _predict_log_proba(self, X):
         with np.errstate(divide="ignore"):
             return np.log(self.predict_proba(X))

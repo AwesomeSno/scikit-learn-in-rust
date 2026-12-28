@@ -6,6 +6,8 @@ use std::{
     fs,
     path::Path,
 };
+mod operations;
+use operations::Operation;
 
 const CURATED: &str = "docs/reliability/curated.json";
 const REPORT: &str = "docs/benchmarks/report.json";
@@ -14,6 +16,8 @@ const DASHBOARD: &str = "docs/reliability/evidence.json";
 #[derive(Clone, Debug, Deserialize)]
 struct CuratedFile {
     estimators: Vec<CuratedEstimator>,
+    operation_reports: Vec<String>,
+    forest_replay: operations::ForestReplay,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -49,6 +53,11 @@ struct BenchmarkRef {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct CheckRecord {
     test: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    // Only the original reference log can identify the measured sources.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
     status: String,
     date: String,
     version: String,
@@ -56,6 +65,21 @@ struct CheckRecord {
     options: String,
     command: String,
     report: String,
+}
+
+fn log_revision(log: &str) -> Result<Option<String>> {
+    let mut ids = log
+        .lines()
+        .filter_map(|s| s.strip_prefix("Source revision:"));
+    let Some(id) = ids.next() else {
+        return Ok(None);
+    };
+    let id = id.trim();
+    ensure!(
+        operations::hex_id(id, 40) && ids.next().is_none(),
+        "expected one full source revision in the reference log"
+    );
+    Ok(Some(id.to_owned()))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -149,6 +173,9 @@ struct Comparison {
 #[derive(Clone, Debug, Serialize)]
 struct Dashboard {
     inventory_count: usize,
+    direct_count: usize,
+    pipeline_count: usize,
+    difference_count: usize,
     imported_count: usize,
     unknown_count: usize,
     untested_count: usize,
@@ -164,6 +191,9 @@ struct DashboardEstimator {
     implementation: String,
     python: bool,
     status: &'static str,
+    evidence: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    operations: Vec<Operation>,
     imported: bool,
     source: Vec<String>,
     tests: Vec<String>,
@@ -235,6 +265,42 @@ fn mentions_identifier(contents: &str, name: &str) -> bool {
     })
 }
 
+// A Rust test log includes the module prefix. Resolve it only through a
+// declared path in the named suite and an independently checked test file.
+fn reference_test(tests: &[String], command: &str, test: &str) -> Result<bool> {
+    let Some(suite) = command.strip_prefix("cargo xtask reference ") else {
+        return Ok(false);
+    };
+    let identifier =
+        |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let path = format!("benchmarks/tests/{suite}.rs");
+    if !identifier(suite) || !tests.contains(&path) {
+        return Ok(false);
+    }
+    let mut source = fs::read_to_string(root()?.join(path))?;
+    let function = if let Some((module, name)) = test.split_once("::") {
+        let file = format!("{suite}/{module}.rs");
+        let child = format!("benchmarks/tests/{file}");
+        if !identifier(module) || !tests.contains(&child) {
+            return Ok(false);
+        }
+        let attribute = format!("#[path = \"{file}\"]");
+        let declaration = format!("mod {module};");
+        if !source
+            .lines()
+            .zip(source.lines().skip(1))
+            .any(|(a, b)| a.trim() == attribute && b.trim() == declaration)
+        {
+            return Ok(false);
+        }
+        source = fs::read_to_string(root()?.join(child))?;
+        name
+    } else {
+        test
+    };
+    Ok(identifier(function) && source.contains(&format!("fn {function}()")))
+}
+
 fn benchmark_command(experiment: &Experiment) -> String {
     let mut command = format!(
         "cargo xtask benchmark {} --seed {} --threads {} --repeats {}",
@@ -290,7 +356,7 @@ fn iso_date(seconds: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn valid_date(date: &str) -> bool {
+pub(crate) fn valid_date(date: &str) -> bool {
     if date.len() != 10
         || date.as_bytes()[4] != b'-'
         || date.as_bytes()[7] != b'-'
@@ -347,6 +413,7 @@ fn build() -> Result<Dashboard> {
     let inventory = super::catalog::entries()?;
     let definitions = super::catalog::definitions()?;
     let curated: CuratedFile = read_json(CURATED)?;
+    let mut measured = operations::load(&curated.operation_reports, &curated.forest_replay)?;
     let report: BenchmarkReport = read_json(REPORT)?;
     ensure!(
         inventory.len() == 207,
@@ -390,7 +457,10 @@ fn build() -> Result<Dashboard> {
     for entry in inventory {
         let key = (entry.module.clone(), entry.name.clone());
         let curated = curated_by_name.remove(&key);
-        let imported = curated.is_some();
+        let operations = measured
+            .remove(&format!("{}.{}", entry.module, entry.name))
+            .unwrap_or_default();
+        let imported = curated.is_some() || !operations.is_empty();
         let mut source = curated
             .as_ref()
             .map_or_else(Vec::new, |row| row.source.clone());
@@ -408,7 +478,7 @@ fn build() -> Result<Dashboard> {
         let theorems = curated
             .as_ref()
             .map_or_else(Vec::new, |row| row.theorems.clone());
-        let checks = curated
+        let mut checks = curated
             .as_ref()
             .map_or_else(Vec::new, |row| row.checks.clone());
         let mut benchmarks = Vec::new();
@@ -441,7 +511,14 @@ fn build() -> Result<Dashboard> {
             );
         }
         let mut recorded = BTreeSet::new();
-        for check in &checks {
+        for check in &mut checks {
+            ensure!(
+                matches!(
+                    check.scope.as_deref(),
+                    None | Some("pipeline" | "stateless" | "declared")
+                ),
+                "unknown legacy reference scope"
+            );
             ensure!(
                 recorded.insert((&check.command, &check.test, &check.date)),
                 "ambiguous result for {} on {}",
@@ -470,24 +547,13 @@ fn build() -> Result<Dashboard> {
             };
             let line = format!("test {} ... {outcome}", check.test);
             let log = fs::read_to_string(repo.join(&check.report))?;
+            check.revision = log_revision(&log)?;
             ensure!(
                 log.lines().any(|row| row == line),
                 "missing recorded result: {line}"
             );
-            let mut found = false;
-            for path in &tests {
-                if let Some(suite) = path
-                    .strip_prefix("benchmarks/tests/")
-                    .and_then(|s| s.strip_suffix(".rs"))
-                    && check.command == format!("cargo xtask reference {suite}")
-                    && fs::read_to_string(repo.join(path))?
-                        .contains(&format!("fn {}()", check.test))
-                {
-                    found = true;
-                }
-            }
             ensure!(
-                found,
+                reference_test(&tests, &check.command, &check.test)?,
                 "unknown reference test or reproduction command: {}",
                 check.test
             );
@@ -592,13 +658,51 @@ fn build() -> Result<Dashboard> {
                 });
             }
         }
-        let current_status = curated.as_ref().map_or("unknown", status);
+        let mut evidence = Vec::new();
+        if entry.python {
+            evidence.push("exported");
+        }
+        if checks
+            .iter()
+            .any(|c| c.scope.as_deref() == Some("pipeline"))
+            || operations.iter().any(|op| op.case == "pipeline")
+        {
+            evidence.push("tested in a pipeline");
+        }
+        if operations.iter().any(|op| op.case != "pipeline") {
+            evidence.push("directly compared");
+        }
+        if operations.iter().any(|op| op.outcome == "known difference") {
+            evidence.push("known difference");
+        }
+        if checks
+            .iter()
+            .any(|c| c.scope.as_deref() != Some("pipeline"))
+        {
+            evidence.push("archived check");
+        }
+        if operations.is_empty() && checks.is_empty() {
+            evidence.push("not assessed");
+        }
+        let legacy = curated.as_ref().map_or("unknown", status);
+        let current_status =
+            if legacy == "failed" || operations.iter().any(|op| op.outcome == "failed") {
+                "failed"
+            } else if operations.iter().any(|op| op.outcome == "passed") {
+                "passed"
+            } else if imported && legacy == "unknown" {
+                "untested"
+            } else {
+                legacy
+            };
         rows.push(DashboardEstimator {
             module: entry.module,
             name: entry.name,
             implementation: entry.source,
             python: entry.python,
             status: current_status,
+            evidence,
+            operations,
             imported,
             source,
             tests,
@@ -611,9 +715,18 @@ fn build() -> Result<Dashboard> {
         curated_by_name.is_empty(),
         "curated evidence was not consumed"
     );
+    ensure!(
+        measured.is_empty(),
+        "unknown operation report estimator: {:?}",
+        measured.keys()
+    );
     let count = |value: &str| rows.iter().filter(|row| row.status == value).count();
+    let paths = |scope: &str| rows.iter().filter(|r| r.evidence.contains(&scope)).count();
     Ok(Dashboard {
         inventory_count: rows.len(),
+        direct_count: paths("directly compared"),
+        pipeline_count: paths("tested in a pipeline"),
+        difference_count: paths("known difference"),
         imported_count: rows.iter().filter(|row| row.imported).count(),
         unknown_count: count("unknown"),
         untested_count: count("untested"),
@@ -661,9 +774,136 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archived_revisions_cannot_be_inferred_from_a_date_or_combined_runs() {
+        let log = "Source revision: a9b1f6cbc86cc81ee5d31b6168d9b0df3094ce3c\n";
+        assert_eq!(log_revision("Rust 1.100.1 • 2026-12-17").unwrap(), None);
+        assert!(log_revision("Source revision: a9b1f6c").is_err());
+        assert!(log_revision(&format!("{log}Source revision: {}\n", "a".repeat(40))).is_err());
+    }
+
+    #[test]
     fn checked_in_evidence_is_complete_and_referenceable() {
         let mut dashboard = build().unwrap();
         assert_eq!(dashboard.inventory_count, 207);
+        assert!(
+            dashboard
+                .estimators
+                .iter()
+                .all(|row| row.evidence.iter().any(|s| *s != "exported"))
+        );
+        for name in [
+            "NuSVR",
+            "SVR",
+            "OneClassSVM",
+            "RidgeClassifierCV",
+            "GridSearchCV",
+            "RandomizedSearchCV",
+            "LinearSVC",
+            "LinearSVR",
+            "MLPClassifier",
+            "MLPRegressor",
+            "BernoulliNB",
+            "MultinomialNB",
+            "ComplementNB",
+            "CategoricalNB",
+            "RidgeClassifier",
+            "SimpleImputer",
+            "MissingIndicator",
+            "CountVectorizer",
+            "NearestCentroid",
+            "OneHotEncoder",
+            "LogisticRegression",
+            "TfidfVectorizer",
+            "TruncatedSVD",
+            "RandomForestClassifier",
+            "RidgeCV",
+            "TargetEncoder",
+            "MiniBatchKMeans",
+        ] {
+            let row = dashboard
+                .estimators
+                .iter()
+                .find(|e| e.name == name)
+                .unwrap();
+            for report in [
+                "docs/reliability/runs/operations-e9d996c.json",
+                "docs/reliability/runs/operations-f5f2ec3.json",
+                "docs/reliability/runs/operations-6da7e9b.json",
+                "docs/reliability/runs/operations-f128103.json",
+                "docs/reliability/runs/operations-fc56490.json",
+                "docs/reliability/runs/operations-a8136a9.json",
+                "docs/reliability/runs/operations-4b44bc8.json",
+                "docs/reliability/runs/operations-e246193.json",
+                "docs/reliability/runs/operations-5d5d67c.json",
+                "docs/reliability/runs/operations-07f7910.json",
+                "docs/reliability/runs/operations-327ad62.json",
+                "docs/reliability/runs/operations-a818efc.json",
+                "docs/reliability/runs/operations-f9bf942.json",
+                "docs/reliability/runs/operations-e91f7e1.json",
+                "docs/reliability/runs/operations-69aa35b.json",
+                "docs/reliability/runs/operations-d5a4ec1.json",
+                "docs/reliability/runs/operations-ab9c0a3.json",
+                "docs/reliability/runs/operations-dc69065.json",
+                "docs/reliability/runs/operations-ab7a597.json",
+                "docs/reliability/runs/operations-d4599b3.json",
+            ] {
+                let learned = report.ends_with("operations-e9d996c.json");
+                let tube = learned || report.ends_with("operations-f5f2ec3.json");
+                let supports = tube || report.ends_with("operations-6da7e9b.json");
+                let slopes = supports
+                    || report.ends_with("operations-f128103.json")
+                    || report.ends_with("operations-fc56490.json");
+                let search = slopes || report.ends_with("operations-a8136a9.json");
+                let svm = search || report.ends_with("operations-4b44bc8.json");
+                let mlp = svm
+                    || report.ends_with("operations-e246193.json")
+                    || report.ends_with("operations-5d5d67c.json");
+                let bayes = mlp || report.ends_with("operations-07f7910.json");
+                let text = bayes || report.ends_with("operations-327ad62.json");
+                let sparse = text || report.ends_with("operations-a818efc.json");
+                if (name == "NuSVR" && !learned)
+                    || (name == "SVR" && !tube)
+                    || (name == "OneClassSVM" && !supports)
+                    || (name == "RidgeClassifierCV" && !slopes)
+                    || (name.ends_with("SearchCV") && !search)
+                    || (matches!(name, "LinearSVC" | "LinearSVR") && !svm)
+                    || (name.starts_with("MLP") && !mlp)
+                    || (name.ends_with("NB") && !bayes)
+                    || (name == "MissingIndicator" && !sparse)
+                    || (matches!(name, "CountVectorizer" | "NearestCentroid") && !text)
+                {
+                    assert!(!row.operations.iter().any(|op| op.report == report));
+                    continue;
+                }
+                for case in ["ordinary", "difficult", "invalid"] {
+                    assert!(
+                        row.operations
+                            .iter()
+                            .any(|op| op.report == report && op.case == case),
+                        "{name}: missing {case} in {report}"
+                    );
+                }
+            }
+        }
+        let ridge = dashboard
+            .estimators
+            .iter()
+            .find(|e| e.name == "RidgeClassifier")
+            .unwrap();
+        assert!(ridge.evidence.contains(&"tested in a pipeline"));
+        assert!(ridge.evidence.contains(&"directly compared"));
+        let scaler = dashboard
+            .estimators
+            .iter()
+            .find(|e| e.name == "StandardScaler")
+            .unwrap();
+        let operations: Vec<_> = scaler
+            .operations
+            .iter()
+            .filter(|op| op.report.ends_with("operations-a818efc.json"))
+            .collect();
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].case, "pipeline");
         assert_eq!(dashboard.unknown_count + dashboard.imported_count, 207);
         assert_eq!(
             dashboard.passed_count + dashboard.failed_count + dashboard.untested_count,
@@ -714,6 +954,8 @@ mod tests {
         let mut with_result = CuratedEstimator {
             checks: vec![CheckRecord {
                 test: "test".into(),
+                scope: None,
+                revision: None,
                 status: "passed".into(),
                 date: "2026-12-14".into(),
                 version: "1".into(),
@@ -759,6 +1001,30 @@ mod tests {
     fn source_references_match_whole_estimator_identifiers() {
         assert!(mentions_identifier("Ridge::new()", "Ridge"));
         assert!(!mentions_identifier("RidgeCV::new()", "Ridge"));
+    }
+
+    #[test]
+    fn nested_evidence_must_belong_to_the_recorded_suite() -> Result<()> {
+        let tests = [
+            "benchmarks/tests/text_restart_reference.rs".into(),
+            "benchmarks/tests/text_restart_reference/vocabulary.rs".into(),
+            "benchmarks/tests/hashing_reference.rs".into(),
+        ];
+        let command = "cargo xtask reference text_restart_reference";
+        let test = "vocabulary::filters_and_declared_columns_preserve_both_splits";
+        assert!(reference_test(&tests, command, test)?);
+        assert!(!reference_test(&tests[..1], command, test)?);
+        assert!(!reference_test(
+            &tests,
+            "cargo xtask reference hashing_reference",
+            test
+        )?);
+        assert!(!reference_test(
+            &tests,
+            command,
+            "vocabulary::restored_words_and_count_columns_agree_on_unseen_documents"
+        )?);
+        Ok(())
     }
 
     #[test]

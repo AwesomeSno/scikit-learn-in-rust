@@ -1,0 +1,144 @@
+/* Narrative, trial sheets and archived report share the chart palette. */
+.line,.links,.versus,.contents {display:flex;align-items:center;flex-wrap:wrap;gap:10px 20px}
+.line {justify-content:space-between}
+:is(.chapter,.lead,.line) a {color:var(--mint);font-weight:550}
+:is(.chapter,.lead,.line) a:hover {text-decoration:underline;text-underline-offset:3px}
+code,pre {font-family:var(--mono)}
+.chapter {padding:34px 0;border-top:1px solid var(--rule);overflow-wrap:anywhere}
+.chapter>p:not(.eyebrow) {max-width:88ch;margin-bottom:14px}
+.chapter :is(p,b),#intro,#reportBody p {color:#c5d0db}
+.chapter .key,.key {color:var(--muted);font-size:13px}
+.eyebrow,.chapter .eyebrow {color:var(--mint);font:12px/1.6 var(--mono);letter-spacing:.07em;text-transform:uppercase;margin:0 0 14px}
+.eyebrow i {display:inline-block;width:8px;height:8px;border-radius:50%;background:currentColor;margin-right:9px}
+.lead {display:grid;grid-template-columns:1.12fr 1fr;gap:5%;align-items:center;padding:14px 0 36px}
+h1 {font-size:clamp(50px,5.95vw,80px);line-height:1.03}
+h1 em {font-style:normal;color:var(--coral)}
+#intro {font-size:clamp(17px,1.4vw,20px);line-height:1.55;margin:22px 0 26px;max-width:48ch}
+.lead .primary {background:var(--coral);color:#181614;border-radius:7px;padding:12px 18px;font-weight:650}
+.lead .primary:hover {background:#ffb092;text-decoration:none}
+#overview {margin:0}
+figcaption,.stories strong,#insights>summary,#reportTitle {font:600 22px/1.2 Space,system-ui,sans-serif;letter-spacing:-.03em;color:var(--ink)}
+.count {margin:14px 0}
+.count .line {gap:4px 12px}
+.count b {font:14px var(--mono);color:var(--mint)}
+.count .line b {margin-left:auto}
+.tiles {display:grid;grid-template-columns:repeat(var(--columns),minmax(0,20px));gap:3px;margin-top:6px}
+.tiles button {aspect-ratio:1;border-radius:2px;background:currentColor}
+.tiles [data-active],.tiles button:is(:hover,:focus-visible) {outline:1px solid var(--ink);outline-offset:1px}
+.tiles button:is(:hover,:focus-visible) {transform:scale(1.3);z-index:1}
+@media(prefers-reduced-motion:no-preference) {
+  .tiles,.bar {animation:reveal .42s ease-out;transform-origin:left}
+  @keyframes reveal {from {transform:scaleX(0);opacity:.4}}
+}
+#legend span:first-child::before {background:var(--mint)}
+#legend span:nth-child(2)::before {background:var(--coral)}
+#legend span:nth-child(3)::before {background:#9aaabd}
+#sharedKey::before,.tiles .shared {background:transparent;border:1px dashed var(--muted)}
+#legend {display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;margin:16px 0 0;font-size:12px}
+#legend span::before {display:inline-block;content:"";width:9px;height:9px;margin-right:6px}
+#tileNote {min-height:3.04em;overflow-wrap:anywhere}
+.stories,.two {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:35px;margin-top:25px}
+.stories article {display:flex;flex-direction:column}
+.stories h2 {font:14px var(--mono);letter-spacing:0}
+.stories strong {display:block;font-size:clamp(22px,2vw,27px);margin-top:16px;line-height:1.14;letter-spacing:-.04em}
+.stories p {margin:14px 0 20px}
+.stories article>a {margin-top:auto}
+.two {grid-template-columns:repeat(2,minmax(0,1fr));gap:6%;margin-top:30px}
+.two p:last-child {margin-bottom:0}
+#measurements {display:grid;grid-template-columns:1fr 1.3fr;gap:16px;margin:24px 0 16px}
+#measurements label {display:grid;gap:6px;min-width:0}
+#measurements select {width:100%;font-size:16px}
+#results>.row {margin-bottom:18px}
+.chapter details,#results>details {border-top:1px solid var(--rule);padding:13px 0}
+.chapter summary {font-size:15px;font-weight:550}
+summary::marker {color:var(--mint)}
+#trialTitle {font-size:clamp(20px,2vw,26px);margin-right:auto}
+#shape {font:14px/1.6 var(--mono);margin:16px 0 0}
+#split,.sheet .key {margin:2px 0 16px}
+caption {text-align:left;font:14px/1.5 system-ui,sans-serif;color:var(--muted);padding:10px 0 6px}
+.chapter td {white-space:normal}
+#trialValues {table-layout:fixed}
+#trialValues th {font-size:16px}
+#trialValues th:first-child {width:29%}
+#trialValues :is(th,td):nth-child(2) {--color:#bec9d2}
+#trialValues :is(th,td):nth-child(3) {--color:var(--mint)}
+#trialValues :is(th,td):nth-child(4) {--color:var(--blue)}
+#trialValues thead th {color:var(--color,var(--muted))}
+#trialValues td {position:relative;padding-block:13px;font-size:clamp(14px,1.6vw,19px)}
+#trialValues .bar {display:block;position:absolute;right:0;bottom:4px;height:3px;width:calc((100% - 12px)*var(--portion));background:var(--color)}
+#comparison {color:var(--ink);font-weight:550;margin:22px 0 6px}
+#check {margin:0 0 16px;font-size:15px}
+.table-wrap {overflow:auto;max-height:65vh}
+.table-wrap thead {position:sticky;top:0;background:#232f3c;z-index:1}
+.table-wrap :is(td,th) {white-space:nowrap;padding:10px}
+#calls {white-space:nowrap}
+#clockControl:not([hidden]) {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}
+#clock {max-width:100%;font-size:16px}
+#spread table {font-size:13px}
+pre {padding:20px;background:#0b0f11;border:1px solid var(--border);border-radius:7px;overflow:auto;color:var(--ink);font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+pre:focus-visible {outline:2px solid var(--mint)}
+#raw {max-height:360px;white-space:pre;font-size:13px}
+.downloads {margin-top:15px;color:var(--muted);justify-content:flex-start}
+.downloads span {margin-right:auto}
+.paired th {font-size:14px}
+#gapTable th,#joint th,#recurringTable th {overflow-wrap:anywhere}
+.versus {margin-top:14px}
+#reportBody {overflow-wrap:anywhere}
+#reportBody :is(h2,h3,h4) {margin:30px 0 10px}
+#reportBody h3 {font-size:21px}
+#reportBody h4 {font-size:16px}
+#reportBody li {margin-block:8px;max-width:100ch;color:#cedae6}
+#reportBody ul {padding-left:20px}
+#reportBody table {text-align:left}
+#reportBody tr:nth-child(even) {background:#19222c}
+#reportBody button {color:var(--mint);text-align:left}
+#reportBody button:hover {text-decoration:underline}
+#reportBody tr:has([data-active]) {background:#1e3d37}
+#reportBody tr:has([data-active]) button {color:var(--ink)}
+#reportBody .contents {border-block:1px solid var(--border);padding:15px 0;margin-top:12px}
+#insights h3 {font-size:20px}
+#insights .two {border-top:1px solid var(--rule);padding-top:24px}
+#insights .two>div {min-width:0}
+#method h2,#replay h2 {margin-bottom:16px}
+#replay h3 {margin:25px 0 12px}
+@media(max-width:890px) {
+  .lead,.stories,.two {grid-template-columns:minmax(0,1fr);gap:32px}
+  h1 {font-size:clamp(40px,11vw,70px)}
+  #intro {max-width:60ch}
+  .stories strong {margin-top:10px;font-size:24px}
+  .stories p {margin:10px 0}
+}
+@media(max-width:620px) {
+  .links {gap:10px 16px}
+  .eyebrow {letter-spacing:.03em;font-size:11px}
+  .lead {gap:24px;padding-block:10px 26px}
+  #intro {margin:15px 0 18px;font-size:16px}
+  #measurements {grid-template-columns:minmax(0,1fr);gap:12px}
+  .sheet {margin-inline:-6px}
+  .count .key {flex-basis:100%;font-size:12px}
+  .tiles {grid-template-columns:repeat(min(18,var(--columns)),minmax(0,22px))}
+  #tileNote {min-height:4.56em}
+  .versus select {font-size:16px}
+  #trialValues th:first-child {width:27%}
+  .chapter :is(th,td) {padding:10px 2px}
+  #trialValues td {font-size:clamp(11px,3vw,15px)}
+  #trialValues th,.paired th,.paired td {font-size:clamp(12px,3.3vw,14px);overflow-wrap:anywhere}
+  #trialValues .bar {right:2px;width:calc((100% - 8px)*var(--portion))}
+  .paired {table-layout:fixed}
+  .paired th:first-child {width:37%}
+  #projection th:first-child,#projection th:last-child {width:20%}
+  #recurringTable th:nth-child(2) {width:12%}
+  #gapTable,#gapTable thead,#gapTable tbody {display:block}
+  #gapTable tr {display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+  #gapTable tr th:first-child {grid-column:1/-1;width:auto;padding:14px 0 0;border:none}
+  #shape,.key,caption {font-size:13px}
+  pre {font-size:12px;padding:12px}
+}
+@media(max-width:360px) {
+  .eyebrow {font-size:10px;letter-spacing:0}
+  #reportTitle {font-size:19px}
+  /* Keep ten-character sub-millisecond medians in their own columns. */
+  #trialValues {margin-inline:-9px;width:calc(100% + 18px)}
+  #trialValues th:first-child {width:24%}
+  #trialValues td {padding-inline:1px}
+}

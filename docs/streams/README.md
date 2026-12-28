@@ -1,6 +1,7 @@
 # Can you beat the last reading?
 
 [Interactive lesson](https://dmoliveira.github.io/scikit-learn-in-rust/streams/) ·
+[Paired replay and frozen replication](replication.md) ·
 [Introductory Rust exercise](../streaming-lesson.html) ·
 [One-row Rust benchmarks](online.md) ·
 [Rust code](../../benchmarks/src/streams/) · [Tracker #40](https://github.com/dmoliveira/scikit-learn-in-rust/issues/40)
@@ -11,11 +12,27 @@ in a synthetic stream, and timed a synthetic workload in separate processes.
 The browser shows a fixed archive. No public feed is called by the page, tests,
 default benchmarks or offline replay.
 
+In [What if we ask five readings ahead?](https://dmoliveira.github.io/scikit-learn-in-rust/streams/#replication-panel)
+select traffic and compare **All scored** with **Transitions**. Decide which
+way the error difference will move before switching. Does the direction
+repeat in the 140-minute recording on 16 December? Now switch to the
+[ten-hour recording](replication.md#what-changed-over-ten-hours-on-16-december).
+It includes the same hours, so compare the scores without pooling them.
+Use **Link to this
+comparison** to save the recording, replay revision, feed, horizon and
+cohort. Try a UTC issue day in the earlier recording
+to see why an answer arriving tomorrow can still count today. The
+[pilot replay](replication.md) checks every scored clock against a Rust
+calendar and both fits against scikit-learn.
+
 The [replay](https://dmoliveira.github.io/scikit-learn-in-rust/streams/#replay)
 starts with three files: the capture manifest, feed reports and timeline.
 Open a question to fetch its results. The drift and load charts load as
-you approach them. If one file is unavailable, use **Retry** there; the
-replay stays usable. A shared window log is fetched just once per page.
+you approach them. If a study file returns HTTP 502, 503 or 504 without
+`Retry-After`, the page tries that file once more after a second and
+reports a recovery beside the chart. Charts that use the same file share
+both attempts. If the file stays unavailable, use **Retry** in that
+panel. The replay stays usable.
 To work without a connection, use `cargo xtask streams view` below.
 
 With a cold browser at 390 px, the [earlier page](https://github.com/dmoliveira/scikit-learn-in-rust/commit/785cf26)
@@ -47,6 +64,12 @@ Markdown table you can paste into an issue. It rebuilds the scores offline
 from the recorded events. Each comparison names both methods, how many
 answers they shared and when scoring began. A negative difference favors
 the first method.
+
+**Can one skipped poll change the conclusion?** Run
+`cargo xtask streams decisions --weather-control 384`, then change 384
+to 383. The predictions agree but two wins disappear.
+[Trace the missing day](replication.md#replay-the-decision-in-rust)
+and compare with the historical pilots and a 36-day synthetic study.
 
 **What happened on 14–15 December 2026?** Repeating the latest reading
 gave the lowest mean absolute error on all three feeds. But the best
@@ -1308,6 +1331,10 @@ proves the minimum on those 19 answers, including ties. This is **not**
 a guarantee of 90% coverage on future data. Time dependence, delayed
 feedback and changing weights all complicate that prediction.
 
+[Who gets a 90% interval?](../research/intervals.md) Compare this window
+with split conformal on simulated data. See why 89.57% overall can hide
+49.63% coverage in the noisier group and what changes when labels arrive late.
+
 ```sh
 cargo xtask streams intervals
 cargo xtask reference stream_reference
@@ -2255,7 +2282,34 @@ cargo xtask streams soak --seconds 21600 --rate 1000 --window-seconds 300 --outp
 cargo xtask streams soak --seconds 30 --rate 0 --window-seconds 5 --output target/streams/unpaced
 ```
 
-The recorder used [baa128d](https://github.com/dmoliveira/scikit-learn-in-rust/commit/baa128dc540b16f4f37dada699cbdd3fbe91e47f)
+### How do I record a UTC day?
+
+Build before the collection window. For the [replication](replication.md)
+use a new directory for each date. Start the second command from 23:45 UTC
+the previous evening through 00:00:30 UTC on the requested date. For example:
+
+```sh
+cargo build --release --locked -p sklearn-bench --bin sklearn-bench
+target/release/sklearn-bench streams capture --utc-day 2026-12-17 --output target/study/2026-12-17
+```
+
+The first requests wait for midnight UTC. The manifest records the actual
+start, including setup time. A late start cannot be backdated. Each of
+the 1,440 slots belongs to its **UTC minute**: even a start at 00:00:20
+leaves the next slot at 00:01:00 and the last at 23:59:00. A slot over
+30 seconds late is skipped. A small backward clock correction can delay
+a poll; it cannot move it into the previous minute. After a suspension
+check the end time before starting another recording. Keep the original
+files, including failures.
+
+The hourly progress line shows counts only. Keep `report.json` closed
+during collection. For an interrupted day, follow [the restart procedure](#what-if-the-recorder-stops)
+with `--minutes 1440` and the checked prefix. `--utc-day` starts a new
+day and cannot be combined with `--minutes` or `--resume`.
+
+### Which builds made the original recordings?
+
+The original 600-minute recorder used [baa128d](https://github.com/dmoliveira/scikit-learn-in-rust/commit/baa128dc540b16f4f37dada699cbdd3fbe91e47f)
 through minute 583 and [c42e86f](https://github.com/dmoliveira/scikit-learn-in-rust/commit/c42e86f)
 after the [interruption](#what-if-the-recorder-stops). The final polls
 used an optimized build, so individual service times and RSS samples
@@ -2265,6 +2319,72 @@ with the ordered SGD optimization. Launch paced runs in separate terminals
 for an overlap, or use the same commands with shorter durations (e.g.
 `--seconds 15 --window-seconds 5`) to check the harness.
 Use the current checkout for timeline export and offline verification.
+
+### Which day gets the answer?
+
+Suppose a question goes out at 23:59 UTC and its answer arrives at
+00:01. Count it against **yesterday's** forecast, but don't train on it
+until **today**. How many questions in the original run crossed midnight?
+
+```sh
+cargo xtask streams calendar docs/streams/capture --output target/calendar.json
+```
+
+Open `feeds.weather.days.2026-12-14.by_issue_horizon` in the JSON.
+Of **15** scored weather forecasts three readings ahead, **3** received
+their label on 15 December. At five readings ahead, **5 of 13** crossed
+midnight. A file boundary that threw away pending questions would change
+the comparison. These are **two partial dates**, not two independent days.
+
+| Feed | Polls attempted / planned, 14 Dec | 15 Dec | Short horizon: scored by issue date | Five readings ahead |
+|---|---:|---:|---:|---:|
+| Weather | 57 / 57 | 140 / 143 | 15 + 59 | 13 + 55 |
+| Traffic | 170 / 170 | 422 / 430 | 101 + 274 | 97 + 264 |
+| Bikes | 170 / 170 | 422 / 430 | 158 + 420 | 154 + 412 |
+
+The [offline audit](../../benchmarks/src/streams/replay/calendar.rs)
+accepts multiple **completed** directories in time order. It verifies each
+manifest, restart prefix, acceptance decision and stored prediction before
+joining files. Don't pass overlapping schedules or two fragments starting
+polls in the same three-minute weather slot. A fresh recorder can accept a
+source tick already seen in the previous file. `repeated_at_join` counts
+such repeats or older ticks separately from rejections within each file.
+
+- The **scheduled** UTC day owns polling attempts, including failures,
+  fetch times and peak process RSS sampled at polls. `skipped` counts
+  missing attempts inside a recording. Subtract `planned` from
+  `polls_per_full_day` for slots outside the recorded schedules. Whole
+  missing days between files are included.
+- The **issue** day owns each forecast. Within a continuous source run,
+  take the first (third for weather) and fifth subsequent accepted reading.
+  Count prior answers available at issue, even across midnight. The
+  [gap and lead rules](#what-counts-as-a-forecast) still apply.
+  `issued = warmup + scored + pending + discarded_at_gap + nonpositive_lead`.
+  Only scored issues enter lead quantiles and the repeat-last MAE.
+- `meets_daily_minima` requires **80% of a full day's** polls attempted
+  and at least **12 scored answers per horizon**, after the 12-update
+  warm-up. Even a complete day on its own cannot establish a model win.
+
+The [frozen comparison](replication.md) starts at **00:00 UTC on 17
+December 2026**. Earlier recordings are pilots. The [calendar checks](../../benchmarks/src/streams/replay/calendar/tests.rs)
+pin the original [manifest](replication.json) and compare the recorder's
+schedule, source gaps, feature scales and learning rate with it. This
+keeps a later change to the recorder from silently changing the question.
+
+To check whether another replay used exactly the same scored questions,
+group its answers by feed, UTC issue date and horizon. In issue order,
+concatenate three little-endian signed 64-bit millisecond clocks per row:
+issue, target measurement and label receipt. Compare the SHA-256 with
+`scored_clocks_sha256` (`null` when empty). For example, in Python:
+
+```python
+import hashlib, struct
+
+def scored_clocks(rows):
+    data = b"".join(struct.pack("<qqq", r["issued_ms"], r["target_ms"], r["available_ms"])
+                    for r in rows if r["ready"])
+    return hashlib.sha256(data).hexdigest() if data else None
+```
 
 ### Check a partial run
 

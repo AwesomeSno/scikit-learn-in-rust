@@ -1,8 +1,35 @@
 use sklearn_rust::{
     Axis, Matrix, Result, Vector, array,
     csr::{CsrMatrix, Features},
-    linear_model::LinearRegression,
+    linear_model::{LinearRegression, Ridge},
 };
+
+#[test]
+fn dependent_columns_keep_the_minimum_norm_stationary_solution() -> Result<()> {
+    // Third feature = first + second. A small training error is not enough:
+    // check stationarity and the component along the exact null direction.
+    let x = array![[1., 3., 4.], [2., 1., 3.], [-2., 2., 0.], [2., -2., 0.]];
+    let y = array![[0., 1.], [2., 3.], [4., 5.], [6., 0.]];
+    for alpha in [0., 1e-12, 1., 100.] {
+        let model = if alpha == 0. {
+            LinearRegression.fit_multiple(&x, &y)?
+        } else {
+            Ridge::new(alpha).fit_multiple(&x, &y)?
+        };
+        let residual = model.predict(&x)? - &y;
+        let gradient = residual.t().dot(&x) + alpha * &model.coef;
+        assert!(gradient.iter().all(|v| v.abs() < 1e-11), "{gradient}");
+        assert!(residual.sum_axis(Axis(0)).iter().all(|v| v.abs() < 1e-11));
+        let null = model.coef.dot(&array![1., 1., -1.]);
+        assert!(null.iter().all(|v| v.abs() < 1e-11));
+    }
+    // A small, nonzero singular direction can still carry a real signal.
+    let x = array![[1., 0.], [0., 1e-16]];
+    let y = array![[0.], [1.]];
+    let fit = Ridge::new(1e-32).solve(&x, y.view(), None, false)?;
+    assert!((fit.predict(&x)?[[1, 0]] - 0.5).abs() < 1e-12);
+    Ok(())
+}
 
 #[test]
 fn weighted_lsqr_and_svd_agree_on_singular_multiple_responses() -> Result<()> {
@@ -53,6 +80,39 @@ fn weighted_lsqr_and_svd_agree_on_singular_multiple_responses() -> Result<()> {
             assert!(r.sum_axis(Axis(0)).mapv(f64::abs).sum() < 1e-7);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn nonnegative_fit_drops_an_initially_useful_column_and_reuses_the_weighted_center() -> Result<()> {
+    // The largest initial correlation belongs to the first column. The
+    // unconstrained solution on both columns is (-1, 4); after dropping
+    // the first column, the second coefficient must be solved again.
+    let x = array![[3., 1.], [1., 0.], [1e180, -1e180]];
+    let y = array![[1., -1., 1e180], [-1., -1., -1e180]];
+    let weights = array![1., 1., 0.];
+    let model = LinearRegression.solve_positive(&x, y.t(), Some(&weights), false)?;
+    assert!(
+        (&model.coef - array![[0., 1.], [0., 0.]])
+            .mapv(f64::abs)
+            .sum()
+            < 1e-12
+    );
+    let constant = LinearRegression.solve_positive(&x, y.t(), Some(&array![0., 1., 0.]), true)?;
+    assert_eq!(constant.coef, Matrix::zeros((2, 2)));
+    assert_eq!(constant.intercept, array![-1., -1.]);
+    Ok(())
+}
+
+#[test]
+fn nonnegative_fit_handles_extreme_units_before_and_after_solving() -> Result<()> {
+    let x = array![[1e-220, 0.], [0., 1.], [0., 0.]];
+    let y = array![[1e-90, 1e-180], [1e150, 0.], [0., 1e200]];
+    let model = LinearRegression.solve_positive(&x, y.view(), None, false)?;
+    assert!((model.coef[[0, 0]] / 1e130 - 1.).abs() < 1e-14);
+    assert_eq!(model.coef[[0, 1]], 1e150);
+    assert!((model.coef[[1, 0]] / 1e40 - 1.).abs() < 1e-14);
+    assert_eq!(model.coef[[1, 1]], 0.);
     Ok(())
 }
 

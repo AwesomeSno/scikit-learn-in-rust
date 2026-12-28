@@ -20,6 +20,8 @@ env:
 
 jobs:
   plan:
+    # Use the image's stable rustc. Installing it on slim took longer
+    # than the rest of the planner combined and delayed every other job.
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
@@ -32,13 +34,21 @@ jobs:
           # Only the planner needs blobs; git diff --name-only uses the trees.
           sparse-checkout: .github
           persist-credentials: false
-      - run: python3 .github/test_ci.py
+      - name: Test the planner
+        run: |
+          rustc --edition 2024 --test .github/ci.rs -o "$RUNNER_TEMP/test-ci"
+          "$RUNNER_TEMP/test-ci"
       - id: select
-        run: python3 .github/ci.py >> "$GITHUB_OUTPUT"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          rustc --edition 2024 .github/ci.rs -o "$RUNNER_TEMP/ci"
+          "$RUNNER_TEMP/ci" >> "$GITHUB_OUTPUT"
 
   native:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'native')
+    if: contains(needs.plan.outputs.jobs, 'native:success')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -51,6 +61,7 @@ jobs:
         with:
           components: clippy,rustfmt
       - run: cargo fmt --all --check
+      - run: rustfmt --edition 2024 --check .github/ci.rs
       - name: Lint GitHub Actions workflows
         run: |
           archive="$RUNNER_TEMP/actionlint.tar.gz"
@@ -77,7 +88,7 @@ jobs:
 
   python:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'python')
+    if: contains(needs.plan.outputs.jobs, 'python:success')
     runs-on: ubuntu-latest
     timeout-minutes: 18
     steps:
@@ -85,6 +96,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+      - if: "!contains(needs.plan.outputs.jobs, 'native:success')"
+        run: cargo fmt --package sklearn-rust-python --check
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -95,26 +110,46 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ env.SAVE_CACHE }}
-      - if: ${{ !contains(fromJSON(needs.plan.outputs.jobs), 'native') && !contains(fromJSON(needs.plan.outputs.jobs), 'playbook') }}
+      - if: ${{ !contains(needs.plan.outputs.jobs, 'native:success') && !contains(needs.plan.outputs.jobs, 'playbook:success') }}
         run: cargo xtask reliability
       - run: cargo xtask ci-openblas
       - run: cargo clippy --locked --package sklearn-rust-python --all-targets -- -D warnings
       - run: cargo clippy --locked --package sklearn-rust-python --all-targets --features full -- -D warnings
       - run: uv venv --python 3.12
-      - run: uv pip install . pytest 'mypy==1.19.1' -r benchmarks/requirements.txt 'maturin>=1.12,<2'
+      - run: uv pip install . pytest -r benchmarks/requirements.txt 'maturin>=1.12,<2' 'pandas==3.1.2'
       - name: Test the installed default wheel
         run: |
           uv run --no-project python -c 'from sklearn_rust import _native; assert not hasattr(_native, "FerroSvc")'
           uv run --no-project pytest -q tests
+      - name: Check operation fixtures, snapshots and rejection stages
+        run: uv run --no-project python benchmarks/test_operations.py
+      - name: Check all three forecast pilots, answer logs and frozen thresholds offline
+        run: |
+          uv pip install -r benchmarks/requirements.txt 'river==0.27.0'
+          uv run --no-project python benchmarks/test_replication.py
+      - name: Check the installed package and downstream types
+        run: |
+          uv pip install 'mypy==2.4.1'
+          uv run --no-project python -I -m mypy -p sklearn_rust
+          uv run --no-project python -I -m mypy --follow-imports=silent \
+            benchmarks/bayes_types.py benchmarks/cluster_types.py \
+            benchmarks/imputation_types.py benchmarks/linear_classifier_types.py \
+            benchmarks/neighbor_types.py benchmarks/pipeline_types.py \
+            benchmarks/projection_types.py benchmarks/search_types.py
+          for version in 3.10 3.12; do
+            uv run --no-project python -I -m mypy --strict --follow-imports=silent \
+              --python-version "$version" benchmarks/ridge_types.py
+          done
       - run: uv run --no-project maturin develop --locked --release --features full
       - name: Require full bindings before running parity tests
         run: |
           uv run --no-project python -c 'from sklearn_rust._native import FerroSvc'
           uv run --no-project pytest -q tests
+          uv run --no-project python -I -m mypy --strict --follow-imports=silent benchmarks/ridge_types.py
 
   benchmarks:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'benchmarks')
+    if: contains(needs.plan.outputs.jobs, 'benchmarks:success')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -148,7 +183,7 @@ jobs:
 
   lean:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'lean')
+    if: contains(needs.plan.outputs.jobs, 'lean:success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -166,7 +201,7 @@ jobs:
 
   playbook:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'playbook')
+    if: contains(needs.plan.outputs.jobs, 'playbook:success')
     uses: ./.github/workflows/pages.yml
 
   # Keep the protected check name. Only deliberate skips may pass this gate:
@@ -174,28 +209,23 @@ jobs:
   rust:
     if: always()
     needs: [plan, native, python, benchmarks, lean, playbook]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 2
     steps:
       - name: Verify every planned check
         env:
-          RESULTS: ${{ toJSON(needs) }}
+          EXPECTED: ${{ needs.plan.outputs.jobs }}
+          OBSERVED: >-
+            native:${{ needs.native.result }} python:${{ needs.python.result }}
+            benchmarks:${{ needs.benchmarks.result }} lean:${{ needs.lean.result }}
+            playbook:${{ needs.playbook.result }}
+          VALID: >-
+            ${{ needs.plan.result == 'success' && contains(needs.plan.outputs.jobs, ':success')
+                && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
         run: |
-          python3 - <<'PY'
-          import json, os
-          results = json.loads(os.environ["RESULTS"])
-          plan = results.pop("plan")
-          if plan["result"] != "success":
-              raise SystemExit("CI planning failed")
-          jobs = set(json.loads(plan["outputs"]["jobs"]))
-          if not jobs or not jobs.issubset(results):
-              raise SystemExit(f"Invalid CI plan: {jobs}")
-          for job, data in results.items():
-              expected = "success" if job in jobs else "skipped"
-              print(job, data["result"])
-              if data["result"] != expected:
-                  raise SystemExit(f"Expected {job} to report {expected}")
-          PY
+          printf 'Expected: %s\nObserved: %s\n' "$EXPECTED" "$OBSERVED"
+          test "$VALID" = true
+          test "$EXPECTED" = "$OBSERVED"
 
   # Build in parallel, but deploy only this run's artifact after its checks.
   deploy:

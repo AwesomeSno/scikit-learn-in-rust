@@ -1,9 +1,60 @@
-"""Exact Euclidean neighborhoods. Only the graph methods require SciPy."""
+"""Exact neighborhoods. Only the graph methods require SciPy."""
 import warnings
+from numbers import Real
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, overload
+
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from . import _native
-from ._base import _array, _Classifier, _Estimator, _integer, _Regressor, _seed, _Transformer
+from ._base import _array, _Classifier, _Estimator, _features, _integer, _Regressor, _seed, _Transformer
+
+from ._row_types import _Rows, _SparseRows
+
+_Count = int | np.integer[Any]
+_Radius = float | np.floating[Any] | np.integer[Any]
+_Indices = NDArray[np.intp]
+_Nearest = tuple[NDArray[np.float64], _Indices]
+_Ragged = NDArray[np.object_]
+_Within = tuple[_Ragged, _Ragged]
+_Index = TypeVar("_Index", bound="NearestNeighbors")
+_KGraph = TypeVar("_KGraph", bound="KNeighborsTransformer")
+_RadiusGraph = TypeVar("_RadiusGraph", bound="RadiusNeighborsTransformer")
+_Centroid = TypeVar("_Centroid", bound="NearestCentroid")
+_Mode = Literal["connectivity", "distance"]
+_Algorithm = Literal["auto", "brute", "kd_tree"]
+_Offsets = NDArray[np.int32] | NDArray[np.int64]
+
+
+class _CSRGraph(_SparseRows, Protocol):
+    """Graph buffers, including explicit zero distances, without importing SciPy."""
+    @property
+    def format(self) -> Literal["csr"]: ...
+
+    @property
+    def shape(self) -> tuple[int, int]: ...
+
+    @property
+    def dtype(self) -> np.dtype[np.float64]: ...
+
+    @property
+    def data(self) -> NDArray[np.float64]: ...
+
+    @property
+    def indices(self) -> _Offsets: ...
+
+    @property
+    def indptr(self) -> _Offsets: ...
+
+    @property
+    def nnz(self) -> int: ...
+
+    def toarray(self) -> NDArray[np.float64]: ...
+
+
+def _check_mode(mode: str) -> None:
+    if mode not in ("connectivity", "distance"):
+        raise ValueError("Expected mode='connectivity' or 'distance'")
 
 
 def _rows(values, ptr):
@@ -12,21 +63,37 @@ def _rows(values, ptr):
     return result
 
 
+def _search_rows(X, allow_sparse):
+    sparse = hasattr(X, "tocsr")
+    if sparse and not allow_sparse:
+        raise ValueError("Sparse input is not supported for neighbor search")
+    x = X if sparse else np.asarray(X)
+    if np.iscomplexobj(x):
+        raise ValueError("Complex data not supported")
+    if x.ndim != 2:
+        raise ValueError("Reshape your data into a matrix of samples by features")
+    if not x.shape[1]:
+        raise ValueError(f"Found 0 feature(s) (shape={x.shape}) while a minimum of 1 is required.")
+    return _features(x) if sparse else _array(x)
+
+
 class _Neighbors(_Estimator):
-    def _store(self, model, x):
-        self.n_samples_fit_ = len(x)
-        self.effective_metric_ = "euclidean"
+    n_samples_fit_: int
+    effective_metric_: str
+
+    def _store(self, model, x, metric="euclidean"):
+        self.n_samples_fit_ = x.shape[0]
+        self.effective_metric_ = metric
         return super()._store(model, x)
 
     def _query(self, X, *, k=None, radius=None, sort=True):
-        x = None if X is None else _array(X)
+        x = None if X is None else _search_rows(X, self._sparse_input)
         d, j, ptr = self._fitted().query(x, k, radius, sort)
         return d, j.view(np.intp), ptr.view(np.intp)
 
-    def _graph(self, X, mode, **kwargs):
-        from scipy.sparse import csr_matrix
-        if mode not in ("connectivity", "distance"):
-            raise ValueError("Expected mode='connectivity' or 'distance'")
+    def _graph(self, X: _Rows | None, mode: _Mode, **kwargs: Any) -> _CSRGraph:
+        from scipy.sparse import csr_matrix  # type: ignore[import-untyped]
+        _check_mode(mode)
         d, j, ptr = self._query(X, **kwargs)
         if mode == "connectivity":
             d.fill(1.)
@@ -37,71 +104,199 @@ class _KQuery(_Neighbors):
     def _k(self, k=None):
         return _integer(self.n_neighbors if k is None else k, "n_neighbors", 1)
 
-    def kneighbors(self, X=None, n_neighbors=None, return_distance=True):
+    @overload
+    def kneighbors(self, X: _Rows | None = ..., n_neighbors: _Count | None = ...,
+                   return_distance: Literal[True] = ...) -> _Nearest: ...
+
+    @overload
+    def kneighbors(self, X: _Rows | None, n_neighbors: _Count | None,
+                   return_distance: Literal[False]) -> _Indices: ...
+
+    @overload
+    def kneighbors(self, X: _Rows | None = ..., n_neighbors: _Count | None = ...,
+                   *, return_distance: Literal[False]) -> _Indices: ...
+
+    @overload
+    def kneighbors(self, X: _Rows | None = ..., n_neighbors: _Count | None = ...,
+                   return_distance: bool | np.bool_ = ...) -> _Nearest | _Indices: ...
+
+    def kneighbors(self, X: _Rows | None = None, n_neighbors: _Count | None = None,
+                   return_distance: bool | np.bool_ = True) -> _Nearest | _Indices:
         """Omit X to exclude each training row from its own neighborhood."""
         k = self._k(n_neighbors)
         d, j, _ = self._query(X, k=k)
         ids = j.reshape(-1, k)
         return (d.reshape(-1, k), ids) if return_distance else ids
 
-    def kneighbors_graph(self, X=None, n_neighbors=None, mode="connectivity"):
+    def kneighbors_graph(self, X: _Rows | None = None, n_neighbors: _Count | None = None,
+                         mode: _Mode = "connectivity") -> _CSRGraph:
         return self._graph(X, mode, k=self._k(n_neighbors))
 
 
 class _RadiusQuery(_Neighbors):
-    def radius_neighbors(self, X=None, radius=None, return_distance=True, sort_results=False):
+    @overload
+    def radius_neighbors(self, X: _Rows | None = ..., radius: _Radius | None = ...,
+                         return_distance: Literal[True] = ..., sort_results: bool = ...) -> _Within: ...
+
+    @overload
+    def radius_neighbors(self, X: _Rows | None, radius: _Radius | None,
+                         return_distance: Literal[False], sort_results: bool = ...) -> _Ragged: ...
+
+    @overload
+    def radius_neighbors(self, X: _Rows | None = ..., radius: _Radius | None = ...,
+                         *, return_distance: Literal[False], sort_results: bool = ...) -> _Ragged: ...
+
+    @overload
+    def radius_neighbors(self, X: _Rows | None = ..., radius: _Radius | None = ...,
+                         return_distance: bool | np.bool_ = ..., sort_results: bool = ...) -> _Within | _Ragged: ...
+
+    def radius_neighbors(self, X: _Rows | None = None, radius: _Radius | None = None,
+                         return_distance: bool | np.bool_ = True, sort_results: bool = False) -> _Within | _Ragged:
         if sort_results and not return_distance:
             raise ValueError("sort_results requires return_distance=True")
         d, j, ptr = self._query(X, radius=radius, sort=sort_results)
         ids = _rows(j, ptr)
         return (_rows(d, ptr), ids) if return_distance else ids
 
-    def radius_neighbors_graph(self, X=None, radius=None, mode="connectivity", sort_results=False):
-        return self._graph(X, mode, radius=radius, sort=sort_results)
+    def radius_neighbors_graph(self, X: _Rows | None = None, radius: _Radius | None = None,
+                               mode: _Mode = "connectivity", sort_results: bool = False) -> _CSRGraph:
+        # Connectivity has no distances to sort. Like brute-force search,
+        # keep training-column order even if sort_results was requested.
+        return self._graph(X, mode, radius=radius, sort=sort_results and mode == "distance")
 
 
-class NearestNeighbors(_KQuery, _RadiusQuery):
-    """Find a fixed count of neighbors or all neighbors within a closed ball."""
-    _params = ("n_neighbors", "radius")
+class _Search(_Neighbors):
+    """Shared fitted distance and owned row index for unsupervised queries."""
+    _sparse_input = True
+    effective_metric_params_: dict[str, Any]
 
-    def __init__(self, *, n_neighbors=5, radius=1.):
+    def __init__(self, algorithm, metric, p, metric_params):
+        self.algorithm = algorithm
+        self.metric = metric
+        self.p = p
+        self.metric_params = metric_params
+
+    def __setstate__(self, state):
+        # Pickles from the Euclidean-only wrapper predate these constructor keys.
+        self.__dict__.update(state)
+        self.__dict__.setdefault("algorithm", "auto")
+        self.__dict__.setdefault("metric", "minkowski")
+        self.__dict__.setdefault("p", 2)
+        self.__dict__.setdefault("metric_params", None)
+        if "_model" in state:
+            self.__dict__.setdefault("effective_metric_params_", {})
+
+    def _distance(self):
+        params = {} if self.metric_params is None else self.metric_params
+        if not isinstance(params, dict):
+            raise ValueError("metric_params must be a dict or None")
+        if self.p is not None and (
+                not isinstance(self.p, Real) or isinstance(self.p, bool) or not self.p > 0):
+            raise ValueError("p must be a positive number or None")
+        if not isinstance(self.metric, str) or self.metric not in (
+                "euclidean", "l2", "sqeuclidean", "manhattan", "cityblock", "l1", "minkowski"):
+            raise ValueError("Expected metric='euclidean', 'sqeuclidean', 'manhattan' "
+                             "or 'minkowski' with p=1 or 2")
+        if self.metric != "minkowski":
+            if params:
+                raise ValueError("Only Minkowski distance accepts metric_params")
+            return self.metric
+        if params.keys() - {"p", "w"} or params.get("w") is not None:
+            raise ValueError("Only unweighted Minkowski metric_params with p=1 or 2 are supported")
+        if "p" in params and self.p is not None:
+            warnings.warn("Parameter p is found in metric_params. The corresponding parameter "
+                          "from __init__ is ignored.", SyntaxWarning, stacklevel=4)
+        p = params.get("p", self.p)
+        if not isinstance(p, Real) or isinstance(p, bool) or p not in (1, 2):
+            raise ValueError("Minkowski distance requires p=1 or p=2")
+        return "manhattan" if p == 1 else "euclidean"
+
+    def _fit_index(self, X, *, k=5, radius=1.):
+        metric = self._distance()
+        algorithm = self.algorithm
+        if not isinstance(algorithm, str) or algorithm not in ("auto", "brute", "kd_tree"):
+            raise ValueError("Expected algorithm='auto', 'brute' or 'kd_tree'")
+        if algorithm == "kd_tree" and hasattr(X, "tocsr"):
+            warnings.warn("cannot use tree with sparse input: using brute force", stacklevel=3)
+            algorithm = "brute"
+        x = _search_rows(X, self._sparse_input)
+        model = _native.NeighborIndex(x, k, radius, metric, algorithm)
+        self.effective_metric_params_ = {}
+        return self._store(model, x, metric)
+
+
+class NearestNeighbors(_KQuery, _RadiusQuery, _Search):
+    """Exact k or closed-radius search on dense or sparse rows.
+
+    Minkowski powers 1 and 2 give Manhattan and Euclidean distance.
+    A power in metric_params takes precedence over the constructor's p.
+    A sparse operand selects a scan without expanding compressed rows.
+    Dense sqeuclidean uses squared units for both results and radius.
+    Choose brute for a scan, kd_tree for a dense Euclidean or Manhattan
+    tree, or auto to let Rust choose based on the training shape.
+    """
+
+    def __init__(self, *, n_neighbors=5, radius=1., algorithm: _Algorithm = "auto",
+                 metric="minkowski", p=2, metric_params=None):
+        super().__init__(algorithm, metric, p, metric_params)
         self.n_neighbors = n_neighbors
         self.radius = radius
 
-    def fit(self, X, y=None):
-        x = _array(X)
-        return self._store(_native.NeighborIndex(x, self._k(), self.radius), x)
+    def fit(self: _Index, X: _Rows, y: Any = None) -> _Index:
+        return self._fit_index(X, k=self._k(), radius=self.radius)
 
 
-class KNeighborsTransformer(_KQuery, _Transformer):
-    """Sparse distance graphs include one extra neighbor for the diagonal."""
-    _params = ("n_neighbors", "mode")
+class _GraphTransformer(_Search):
+    if TYPE_CHECKING:
+        def transform(self, X: _Rows) -> _CSRGraph: ...
 
-    def __init__(self, *, n_neighbors=5, mode="distance"):
+    def fit_transform(self, X: _Rows, y: Any = None) -> _CSRGraph:
+        """Query X explicitly so each row is eligible for its own graph."""
+        return self.fit(X, y).transform(X)
+
+    def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
+        """Label the graph columns in training row order."""
+        self._fitted()
+        return self._prefixed_names(input_features, self.n_samples_fit_)
+
+
+class KNeighborsTransformer(_KQuery, _GraphTransformer):
+    """Build a CSR graph from dense or sparse rows.
+
+    Distance mode requests k + 1 entries even for held-out queries.
+    Connectivity mode requests k. Ties favor earlier training rows.
+    """
+
+    def __init__(self, *, mode: _Mode = "distance", n_neighbors: _Count = 5,
+                 algorithm: _Algorithm = "auto", metric: str = "minkowski", p: _Radius | None = 2,
+                 metric_params: dict[str, Any] | None = None):
+        super().__init__(algorithm, metric, p, metric_params)
         self.n_neighbors = n_neighbors
         self.mode = mode
 
-    def fit(self, X, y=None):
-        x = _array(X)
-        return self._store(_native.NeighborIndex(x, self._k(), 1.), x)
+    def fit(self: _KGraph, X: _Rows, y: Any = None) -> _KGraph:
+        _check_mode(self.mode)
+        return self._fit_index(X, k=self._k())
 
-    def transform(self, X):
+    def transform(self, X: _Rows) -> _CSRGraph:
         return self.kneighbors_graph(X, self._k() + (self.mode == "distance"), self.mode)
 
 
-class RadiusNeighborsTransformer(_RadiusQuery, _Transformer):
-    """Sparse radius graphs with each row sorted by distance."""
-    _params = ("radius", "mode")
+class RadiusNeighborsTransformer(_RadiusQuery, _GraphTransformer):
+    """Build a closed-radius CSR graph. Stored zero distances are edges."""
 
-    def __init__(self, *, radius=1., mode="distance"):
+    def __init__(self, *, mode: _Mode = "distance", radius: _Radius = 1.,
+                 algorithm: _Algorithm = "auto", metric: str = "minkowski", p: _Radius | None = 2,
+                 metric_params: dict[str, Any] | None = None):
+        super().__init__(algorithm, metric, p, metric_params)
         self.radius = radius
         self.mode = mode
 
-    def fit(self, X, y=None):
-        x = _array(X)
-        return self._store(_native.NeighborIndex(x, 5, self.radius), x)
+    def fit(self: _RadiusGraph, X: _Rows, y: Any = None) -> _RadiusGraph:
+        _check_mode(self.mode)
+        return self._fit_index(X, radius=self.radius)
 
-    def transform(self, X):
+    def transform(self, X: _Rows) -> _CSRGraph:
         return self.radius_neighbors_graph(X, mode=self.mode, sort_results=True)
 
 
@@ -117,7 +312,7 @@ class _KNeighbors(_KQuery):
 
 
 class _RadiusNeighbors(_RadiusQuery):
-    _params = ("radius", "weights")
+    _params: tuple[str, ...] = ("radius", "weights")
 
     def __init__(self, radius=1., *, weights="uniform"):
         self.radius = radius
@@ -241,6 +436,7 @@ class LocalOutlierFactor(_KQuery):
 class NeighborhoodComponentsAnalysis(_Transformer):
     """Supervised linear embedding. 'auto' chooses LDA, PCA or identity by rank."""
     _requires_y = True
+    components_: NDArray[np.float64]
     _params = ("n_components", "init", "warm_start", "max_iter", "tol", "random_state")
 
     def __init__(self, n_components=None, *, init="auto", warm_start=False,
@@ -295,16 +491,41 @@ class NeighborhoodComponentsAnalysis(_Transformer):
         self.components_, self.n_iter_, self.objective_, self.gradient_norm_ = model.stats()
         return self._store(model, x)
 
+    def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
+        """Label the coordinates of the fitted linear projection."""
+        self._fitted()
+        return self._prefixed_names(input_features, len(self.components_))
+
 
 class NearestCentroid(_Classifier, _Estimator):
-    """Euclidean class means, uniform priors and no shrinkage."""
+    """Euclidean class means, uniform priors and no shrinkage.
 
-    def fit(self, X, y):
-        x = _array(X)
-        classes, codes = self._labels(y)
+    Dense and sparse inputs can be mixed. An absent coordinate counts as
+    zero in the class mean. Only the class-by-feature centers are dense.
+    Equal distances favor the first class in sorted order.
+    """
+    _sparse_input = True
+    classes_: NDArray[Any]
+    centroids_: NDArray[np.float64]
+
+    def fit(self: _Centroid, X: _Rows, y: ArrayLike) -> _Centroid:
+        from .linear_model import _linear_labels
+
+        if y is None:
+            raise ValueError(f"{type(self).__name__} requires y to be passed, but the target y is None")
+        x = _features(self._checked_matrix(X))
+        classes, codes = _linear_labels(y)
         model = _native.ClassMeans(x, codes)
         self.classes_, self.centroids_ = classes, model.centroids()
         return self._store(model, x)
+
+    def predict(self, X: _Rows) -> NDArray[Any]:
+        codes = self._fitted().predict(_features(self._checked_matrix(X, self.n_features_in_)))
+        return self.classes_[codes]
+
+    if TYPE_CHECKING:
+        # The inherited accuracy scorer sends X directly to this sparse-aware predict.
+        def score(self, X: _Rows, y: ArrayLike, sample_weight: ArrayLike | None = None) -> float: ...
 
 
 class KernelDensity(_Estimator):

@@ -17,6 +17,9 @@
 .chart .timeline{margin-bottom:-53px}
 .timeline{display:flex;align-items:center;gap:16px;margin-top:15px}
 .timeline input[type=range]{flex:1;min-width:0;margin:0;height:36px}
+.chart .timeline [role=status]{font-size:14px;color:var(--muted);line-height:1.3}
+.chart-retry{margin-left:auto;color:var(--mint);padding:6px 10px;font-size:15px;border:1px solid #91e8d052;border-radius:20px}
+.chart-retry[aria-disabled]{color:var(--muted);cursor:wait}
 .play:not([hidden]){
   display:inline-flex;flex:none;align-items:center;justify-content:center;gap:9px;
   height:38px;width:94px;font:500 14px Space,sans-serif;background:#91e8d012;
@@ -40,7 +43,17 @@
 .reader code{white-space:pre-wrap;overflow-wrap:anywhere}
 .reader .chart{max-width:560px;margin:28px auto}
 .reader .chart img{border:1px solid var(--line)}
-.reader p:last-of-type{padding-top:20px;margin-top:24px;border-top:1px solid var(--line)}
+.reader .prediction{padding:14px 18px;border-left:3px solid var(--mint);background:var(--card)}
+.reader .chart+.provenance{color:var(--muted);font-size:15px;padding:0;border:0;margin:-10px auto 28px;max-width:560px}
+.reader .anchors table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.anchors caption{color:var(--mint);text-align:left;padding-bottom:10px}
+.anchors th,.anchors td{text-align:right;border-bottom:1px solid var(--line);padding:8px 4px}
+.anchors tr:target{color:var(--mint);background:#91e8d012;outline:2px solid var(--mint);scroll-margin:20vh}
+.anchors code{overflow-wrap:anywhere}
+@media(max-width:480px){.reader .anchors table{font-size:13px}}
+.reader>p:last-of-type{padding-top:20px;margin-top:24px;border-top:1px solid var(--line)}
+.reader .solution summary{color:var(--mint);padding-block:12px;width:fit-content}
+.reader .solution h2{margin-top:10px;padding-top:0;border:0}
 @media(min-width:941px){
   .bookshelf article:last-child:nth-child(odd){
     grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;

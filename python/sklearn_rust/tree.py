@@ -3,7 +3,8 @@ import math
 import numpy as np
 
 from . import _native
-from ._base import _array, _class_factors, _Classifier, _Estimator, _integer, _Regressor, _seed
+from ._base import (_array, _class_multipliers, _Classifier, _Estimator, _integer, _Regressor,
+                    _seed, _weight_vector)
 
 
 def _feature_count(value, p):
@@ -25,28 +26,25 @@ def _minimum(value, name, minimum, n):
 
 
 def _class_weights(classes, codes, class_weight, sample_weight):
-    weights = None if sample_weight is None else _array(sample_weight)
+    weights = _weight_vector(sample_weight, len(codes))
     if weights is not None and weights.shape != codes.shape:
         raise ValueError("Expected one weight per training row")
     if class_weight is None:
         return weights
-    if class_weight == "balanced":
-        factors = len(codes) / (len(classes) * np.bincount(codes.astype(np.intp)))
-    elif isinstance(class_weight, dict):
-        factors = _array(_class_factors(classes, class_weight))
-    else:
-        raise ValueError("class_weight must be None, 'balanced' or a dictionary")
+    factors = _class_multipliers(classes, codes, class_weight)
     return factors[codes] if weights is None else weights * factors[codes]
 
 
 class _TreeSettings(_Estimator):
-    _params = ("criterion", "splitter", "max_depth", "min_samples_split", "min_samples_leaf",
-               "max_features", "random_state", "min_impurity_decrease")
+    _params: tuple[str, ...] = (
+        "criterion", "splitter", "max_depth", "min_samples_split", "min_samples_leaf",
+        "max_features", "random_state", "min_impurity_decrease",
+    )
     _splitter = "best"
-    _features = None
+    _features: str | float | None = None
 
-    def __init__(self, *, criterion=None, splitter=None, max_depth=None, min_samples_split=2,
-                 min_samples_leaf=1, max_features=..., random_state=None, min_impurity_decrease=0.0):
+    def __init__(self, *, criterion="squared_error", splitter="best", max_depth=None, min_samples_split=2,
+                 min_samples_leaf=1, max_features=None, random_state=None, min_impurity_decrease=0.0):
         self.criterion = self._criterion if criterion is None else criterion
         self.splitter = self._splitter if splitter is None else splitter
         self.max_depth = max_depth
@@ -56,9 +54,14 @@ class _TreeSettings(_Estimator):
         self.random_state = random_state
         self.min_impurity_decrease = min_impurity_decrease
 
-    def _settings(self, x, weights):
+    @staticmethod
+    def _training_matrix(X):
+        x = _array(X)
         if x.ndim != 2 or not x.size:
             raise ValueError("Expected a nonempty dense matrix")
+        return x
+
+    def _settings(self, x):
         if self.splitter not in ("best", "random"):
             raise ValueError("splitter must be 'best' or 'random'")
         depth = None if self.max_depth is None else _integer(self.max_depth, "max_depth", 1)
@@ -89,18 +92,18 @@ class _Tree(_TreeSettings):
         self._fitted()
         return self._leaves
 
+
 class _TreeClassification(_Classifier):
     _criterion = "gini"
 
-    def __init__(self, *args, class_weight=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.class_weight = class_weight
+    def _training_settings(self, x, classes, codes, sample_weight):
+        w = _class_weights(classes, codes, self.class_weight, sample_weight)
+        return self._settings(x), w
 
     def fit(self, X, y, sample_weight=None):
-        x = _array(X)
+        x = self._training_matrix(X)
         classes, codes = self._labels(y)
-        w = _class_weights(classes, codes, self.class_weight, sample_weight)
-        settings = self._settings(x, w)
+        settings, w = self._training_settings(x, classes, codes, sample_weight)
         model = self._factory.classifier(x, codes, settings, self.splitter == "random",
                                          self.criterion, w)
         self._finish(model, x, settings)
@@ -120,9 +123,9 @@ class _TreeRegression(_Regressor):
     def fit(self, X, y, sample_weight=None):
         if self.criterion != "squared_error":
             raise ValueError("Expected criterion='squared_error'")
-        x = _array(X)
-        w = None if sample_weight is None else _array(sample_weight)
-        settings = self._settings(x, w)
+        x = self._training_matrix(X)
+        w = _weight_vector(sample_weight, len(x))
+        settings = self._settings(x)
         model = self._factory.regressor(x, _array(y), settings, self.splitter == "random", w)
         return self._finish(model, x, settings)
 
@@ -130,6 +133,15 @@ class _TreeRegression(_Regressor):
 class DecisionTreeClassifier(_TreeClassification, _Tree):
     """Class probabilities from weighted leaf frequencies. Ties favor the smallest label."""
     _params = _Tree._params + ("class_weight",)
+
+    def __init__(self, *, criterion="gini", splitter="best", max_depth=None, min_samples_split=2,
+                 min_samples_leaf=1, max_features=None, random_state=None, min_impurity_decrease=0.0,
+                 class_weight=None):
+        super().__init__(criterion=criterion, splitter=splitter, max_depth=max_depth,
+                         min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
+                         max_features=max_features, random_state=random_state,
+                         min_impurity_decrease=min_impurity_decrease)
+        self.class_weight = class_weight
 
 
 class DecisionTreeRegressor(_TreeRegression, _Tree):
@@ -141,8 +153,24 @@ class ExtraTreeClassifier(DecisionTreeClassifier):
     _splitter = "random"
     _features = "sqrt"
 
+    def __init__(self, *, criterion="gini", splitter="random", max_depth=None, min_samples_split=2,
+                 min_samples_leaf=1, max_features="sqrt", random_state=None, min_impurity_decrease=0.0,
+                 class_weight=None):
+        super().__init__(criterion=criterion, splitter=splitter, max_depth=max_depth,
+                         min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
+                         max_features=max_features, random_state=random_state,
+                         min_impurity_decrease=min_impurity_decrease, class_weight=class_weight)
+
 
 class ExtraTreeRegressor(DecisionTreeRegressor):
     """Draw one threshold per candidate feature using a seeded Rust RNG."""
     _splitter = "random"
     _features = 1.0
+
+    def __init__(self, *, criterion="squared_error", splitter="random", max_depth=None,
+                 min_samples_split=2, min_samples_leaf=1, max_features=1.0, random_state=None,
+                 min_impurity_decrease=0.0):
+        super().__init__(criterion=criterion, splitter=splitter, max_depth=max_depth,
+                         min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf,
+                         max_features=max_features, random_state=random_state,
+                         min_impurity_decrease=min_impurity_decrease)

@@ -7,16 +7,7 @@ use crate::{Labels, Result, Vector};
 /// increase in recall. Returns zero for no positives and one for all positives.
 /// Sorting takes O(n log n) time and O(n) space.
 pub fn average_precision_score(actual: &Labels, scores: &Vector) -> Result<f64> {
-    if actual.is_empty() || actual.len() != scores.len() {
-        return Err("expected two nonempty vectors of equal length");
-    }
-    if actual.iter().any(|&label| label > 1) {
-        return Err("expected binary labels 0 or 1");
-    }
-    if scores.iter().any(|score| !score.is_finite()) {
-        return Err("average precision requires finite scores");
-    }
-
+    validate(actual, scores)?;
     let mut ranked: Vec<_> = scores.iter().copied().zip(actual.iter().copied()).collect();
     ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     // total_cmp places the two signed zeros next to each other; == groups them.
@@ -25,4 +16,18 @@ pub fn average_precision_score(actual: &Labels, scores: &Vector) -> Result<f64> 
         [group.len() - positives, positives]
     });
     Ok(super::binary_ranking::average_precision_from_counts(groups))
+}
+
+pub(super) fn validate(actual: &Labels, scores: &Vector) -> Result<()> {
+    if actual.is_empty() || actual.len() != scores.len() {
+        return Err("expected two nonempty vectors of equal length");
+    }
+    if actual.iter().any(|&label| label > 1) {
+        return Err("expected binary labels 0 or 1");
+    }
+    if scores.iter().any(|score| !score.is_finite()) {
+        return Err("binary ranking requires finite scores");
+    }
+
+    Ok(())
 }

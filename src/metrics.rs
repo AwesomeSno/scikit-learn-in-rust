@@ -6,11 +6,19 @@ mod batch_errors;
 mod binary_calibration;
 mod binary_log_loss;
 mod binary_ranking;
+mod class_scores;
 mod classification_stats;
 pub(crate) mod deviance;
+mod group_auc;
+mod kappa;
+mod log_error;
+mod matthews;
 pub mod pairwise;
+mod probability;
 mod regression_stats;
 mod rolling_error_rank;
+mod top_k;
+mod weighted_ranking;
 #[cfg(feature = "full")]
 pub use ferrolearn_metrics::{
     self as backend, classification, clustering, ranking, regression, scorer,
@@ -21,20 +29,37 @@ pub mod native {
     pub use super::average_precision::average_precision_score;
     use super::batch_errors::Loss;
     pub use super::binary_calibration::{
-        BinaryCalibration, BrierDecomposition, ReliabilityBin, brier_score_loss,
+        BinaryCalibration, BrierDecomposition, CalibrationBins, ReliabilityBin, brier_score_loss,
+        expected_calibration_error,
     };
     pub use super::binary_log_loss::{BinaryLogLoss, binary_log_loss};
     pub use super::binary_ranking::{BinaryThreshold, DiscreteBinaryRanking};
+    pub use super::class_scores::{ClassScore, precision_recall_fscore_support};
     pub use super::classification_stats::ClassificationStats;
     pub use super::deviance::{
         d2_tweedie_score, d2_tweedie_score_with_sample_weight, mean_gamma_deviance,
         mean_poisson_deviance, mean_tweedie_deviance, mean_tweedie_deviance_with_sample_weight,
     };
+    pub use super::group_auc::{
+        AucComparison, AucOmission, GroupAuc, LeaveOneGroupOutAuc, WithinGroupAuc,
+        leave_one_group_out_roc_auc, within_group_roc_auc,
+    };
+    pub use super::kappa::{KappaWeight, cohen_kappa_score};
+    pub use super::log_error::{
+        LogErrorStats, mean_squared_log_error, root_mean_squared_log_error,
+    };
+    pub use super::matthews::matthews_corrcoef;
+    pub use super::probability::{ProbabilityLoss, probability_loss};
     pub use super::regression_stats::{
         RegressionMetric, RegressionStats, explained_variance_score,
         mean_absolute_percentage_error, mean_pinball_loss, r2_score,
     };
     pub use super::rolling_error_rank::RollingErrorRank;
+    pub use super::top_k::top_k_accuracy_score;
+    pub use super::weighted_ranking::{
+        BinaryThresholdCounts, average_precision_score_with_sample_weight, binary_threshold_counts,
+        partial_roc_auc_score, roc_auc_score_with_sample_weight,
+    };
     use crate::{Labels, Result, Vector};
     use std::collections::BTreeMap;
 
@@ -49,6 +74,28 @@ pub mod native {
         validate(actual, predicted)?;
         let hits = actual.iter().zip(predicted).filter(|(a, b)| a == b).count();
         Ok(hits as f64 / actual.len() as f64)
+    }
+
+    /// Fraction of the evaluation weight on correctly classified rows.
+    /// Zero-weight rows contribute to neither sum. Require finite, nonnegative
+    /// weights with finite, positive total mass.
+    pub fn accuracy_score_with_sample_weight(
+        actual: &Labels,
+        predicted: &Labels,
+        weights: &Vector,
+    ) -> Result<f64> {
+        use crate::sample_weight::{self, Rules};
+        validate(actual, predicted)?;
+        sample_weight::check(Some(weights), actual.len(), Rules::POSITIVE)?;
+        let mut mass = [0.; 2];
+        for ((a, b), w) in actual.iter().zip(predicted).zip(weights) {
+            mass[usize::from(a == b)] += w;
+        }
+        let total = mass[0] + mass[1];
+        if !total.is_finite() {
+            return Err("sample weight overflow");
+        }
+        Ok(mass[1] / total)
     }
 
     /// Unweighted mean of recall over classes present in the actual labels.
@@ -82,17 +129,7 @@ pub mod native {
     /// half credit. Both classes must be present and scores must be finite.
     /// Sorting costs O(n log n) time and O(n) space.
     pub fn roc_auc_score(actual: &Labels, scores: &Vector) -> Result<f64> {
-        if actual.is_empty() || scores.len() != actual.len() {
-            return Err("expected one score per nonempty observation");
-        }
-        let lo = *actual.iter().min().unwrap();
-        let hi = *actual.iter().max().unwrap();
-        if lo == hi || actual.iter().any(|&y| y != lo && y != hi) {
-            return Err("binary ROC AUC requires exactly two labels");
-        }
-        if scores.iter().any(|s| !s.is_finite()) {
-            return Err("ROC AUC requires finite scores");
-        }
+        let hi = super::binary_ranking::auc_positive(actual, scores)?;
         let mut ranked: Vec<_> = scores.iter().copied().zip(actual.iter().copied()).collect();
         ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let groups = ranked.chunk_by(|a, b| a.0 == b.0).map(|group| {

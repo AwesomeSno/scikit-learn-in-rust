@@ -12,7 +12,10 @@ use ndarray::ArrayView2;
 
 mod cv;
 pub use cv::{RidgeCV, RidgeClassifierCV, RidgeSelection};
+mod indicator;
 mod press;
+mod slope;
+use slope::SignedColumn;
 
 impl Ridge {
     pub fn fit<'a>(&self, x: impl Into<Features<'a>>, y: &Vector) -> Result<LinearModel> {
@@ -46,8 +49,9 @@ impl Ridge {
     }
 
     /// Minimize the weighted sum of squared errors plus `alpha * ||coef||²`.
-    /// The optional intercept is not penalized. One SVD serves all dense
-    /// responses; sparse fits use an implicitly augmented LSQR operator.
+    /// The optional intercept is not penalized. Dense responses share an
+    /// SVD or a well-conditioned penalized Cholesky factor; sparse fits
+    /// use an implicitly augmented LSQR operator.
     pub fn solve<'a>(
         &self,
         x: impl Into<Features<'a>>,
@@ -56,8 +60,12 @@ impl Ridge {
         fit_intercept: bool,
     ) -> Result<MultiLinearModel> {
         let data = RegressionData::new(x.into(), y, weights)?;
-        let rows: Vec<_> = (0..y.nrows()).collect();
-        data.ridge(&rows, fit_intercept, tolerance(data.x), self.alpha)
+        if y.ncols() > 1
+            && let Some(model) = press::tall_ridge(&data, fit_intercept, self.alpha)
+        {
+            return Ok(model);
+        }
+        data.full_ridge(fit_intercept, self.alpha)
     }
 
     /// Sparse Ridge with an explicit relative tolerance and step budget per
@@ -77,6 +85,20 @@ impl Ridge {
         let data = RegressionData::new(x.into(), y, weights)?;
         let rows: Vec<_> = (0..y.nrows()).collect();
         data.ridge_with_reports(&rows, fit_intercept, tol, self.alpha, Some(max_iter))
+    }
+}
+
+impl RegressionData<'_> {
+    fn full_ridge(&self, intercept: bool, alpha: f64) -> Result<MultiLinearModel> {
+        if let Features::Sparse(x) = self.x
+            && self.weights.is_none()
+            && self.y.ncols() == 1
+            && let Some(fit) = indicator::solve(x, self.y.column(0), intercept, alpha)
+        {
+            return Ok(fit);
+        }
+        let rows: Vec<_> = (0..self.y.nrows()).collect();
+        self.ridge(&rows, intercept, tolerance(self.x), alpha)
     }
 }
 
@@ -134,8 +156,8 @@ struct Signed {
 
 impl Signed {
     fn new(n: usize, y: &Labels, weights: Option<&Vector>, balanced: bool) -> Result<Self> {
-        if y.len() != n {
-            return Err("expected one label per row");
+        if n == 0 || y.len() != n {
+            return Err("expected at least one training row and one label per row");
         }
         sample_weight::check(weights, n, Rules::POSITIVE)?;
         let mut classes = y.to_vec();
@@ -143,7 +165,7 @@ impl Signed {
         classes.dedup();
         let k = classes.len();
         if k < 2 {
-            return Err("ridge classification requires at least two classes");
+            return Err("ridge classification requires at least two classes; got only one class");
         }
         let mut targets = Matrix::from_elem((n, if k == 2 { 1 } else { k }), -1.);
         let mut weights = weights.cloned().unwrap_or_else(|| Vector::ones(n));
@@ -195,8 +217,11 @@ impl RidgeClassifier {
             targets,
             weights,
         } = Signed::new(x.shape().0, y, w, self.balanced)?;
-        let model =
-            Ridge::new(self.alpha).solve(x, targets.view(), Some(&weights), self.fit_intercept)?;
+        let data = RegressionData::new(x, targets.view(), Some(&weights))?;
+        let model = SignedColumn::new(&data, self.fit_intercept, 0..y.len())
+            .and_then(|column| column.solve(self.alpha))
+            .or_else(|| press::tall_ridge(&data, self.fit_intercept, self.alpha))
+            .map_or_else(|| data.full_ridge(self.fit_intercept, self.alpha), Ok)?;
         Ok(RidgeDecision { model, classes })
     }
 }

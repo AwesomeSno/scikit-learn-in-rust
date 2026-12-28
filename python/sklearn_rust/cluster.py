@@ -1,16 +1,17 @@
 """Euclidean clustering, including weighted dense and CSR centroid updates."""
+from typing import Any, TypeVar
+
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from . import _native
-from ._base import _array, _Estimator, _features, _integer, _seed, _unpack, _weight_vector
+from ._base import _array, _csr_rows, _Estimator, _features, _integer, _seed, _unpack, _weight_vector
+from ._row_types import _Rows, _SparseRows
 from .manifold import _spectral
 
-
-def _names(model, input_features, size):
-    if input_features is not None and len(input_features) != model.n_features_in_:
-        raise ValueError("Expected one name per feature")
-    prefix = type(model).__name__.lower()
-    return np.asarray([f"{prefix}{i}" for i in range(size)], dtype=object)
+_Centers = TypeVar("_Centers", bound="_Centroids")
+_Batch = TypeVar("_Batch", bound="MiniBatchKMeans")
+_Density = TypeVar("_Density", bound="DBSCAN")
 
 
 def _clusters(k):
@@ -18,21 +19,28 @@ def _clusters(k):
 
 
 class _Centroids(_Estimator):
+    cluster_centers_: NDArray[np.float64]
+
     _estimator_type = "clusterer"
-    _params = ("n_clusters", "init", "max_iter", "random_state", "n_init", "tol")
+    _params: tuple[str, ...] = ("n_clusters", "init", "max_iter", "random_state", "n_init", "tol")
 
     def _train(self, X, sample_weight, online):
-        x = _features(X)
         weights = None if sample_weight is None else _array(sample_weight)
         if online and hasattr(self, "_model"):
+            x = _features(X)
             model = self._model
             model.update(x, weights)
         else:
+            options = self._options(online)
+            # Dense Lloyd fits can strip zero padding while taking ownership.
+            dense = (options == (None, None) and isinstance(X, np.ndarray) and X.ndim == 2
+                     and X.shape[0] >= 1024 and X.shape[1] >= 256 and X.flags.c_contiguous)
+            x = _array(X) if dense else _features(X)
             runs = None if self.n_init == "auto" else _integer(self.n_init, "n_init", 1)
             initial = (self.init, None) if isinstance(self.init, str) else ("centers", _array(self.init))
             settings = (_integer(self.n_clusters, "n_clusters", 1),
                         _integer(self.max_iter, "max_iter", 1), _seed(self.random_state), runs, self.tol)
-            model = _native.Centroids(x, settings, initial, weights, *self._options(online))
+            model = _native.Centroids(x, settings, initial, weights, *options)
         self.cluster_centers_ = model.centers()
         inertia, iterations, steps = model.diagnostics()
         labels = model.labels()
@@ -46,37 +54,49 @@ class _Centroids(_Estimator):
                 setattr(self, name, value)
         return self._store(model, x)
 
-    def fit(self, X, y=None, sample_weight=None):
+    def fit(self: _Centers, X: _Rows, y: object = None, sample_weight: ArrayLike | None = None) -> _Centers:
         return self._train(X, sample_weight, False)
 
-    def predict(self, X):
+    def predict(self, X: _Rows) -> NDArray[np.intp]:
+        model = self._fitted()
+        # The binding can stream wide float64 rows without an owned copy of
+        # the whole query. Keep conversion and layout handling for other inputs.
+        wide = (type(X) is np.ndarray and X.ndim == 2 and X.dtype == np.float64
+                and X.shape[1] >= 256 and X.flags.c_contiguous and X.flags.aligned
+                and X.nbytes >= 16 << 20)
+        x = X if wide else _features(X)
         # Keep mixed lists of labels and NumPy argmin results usable as indices.
-        return self._fitted().predict(_features(X)).view(np.intp)
+        return model.predict(x).view(np.intp)
 
-    def transform(self, X):
+    def transform(self, X: _Rows) -> NDArray[np.float64]:
         return self._fitted().transform(_features(X))
 
-    def score(self, X, y=None, sample_weight=None):
+    def score(self, X: _Rows, y: object = None, sample_weight: ArrayLike | None = None) -> float:
         """Negative weighted sum of squared distances to the closest center."""
         w = None if sample_weight is None else _array(sample_weight)
         return self._fitted().score(_features(X), w)
 
-    def fit_predict(self, X, y=None, sample_weight=None):
+    def fit_predict(self, X: _Rows, y: object = None,
+                    sample_weight: ArrayLike | None = None) -> NDArray[np.intp]:
         self.fit(X, sample_weight=sample_weight)
         return self.labels_ if hasattr(self, "labels_") else self.predict(X)
 
-    def fit_transform(self, X, y=None, sample_weight=None):
+    def fit_transform(self, X: _Rows, y: object = None,
+                      sample_weight: ArrayLike | None = None) -> NDArray[np.float64]:
         return self.fit(X, sample_weight=sample_weight).transform(X)
 
-    def get_feature_names_out(self, input_features=None):
+    def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
         self._fitted()
-        return _names(self, input_features, len(self.cluster_centers_))
+        return self._prefixed_names(input_features, len(self.cluster_centers_))
 
 
 class KMeans(_Centroids):
     """Weighted Lloyd iterations with greedy k-means++, random or explicit centers."""
+    labels_: NDArray[np.intp]
+    inertia_: float
+
     _sparse_input = True
-    _params = _Centroids._params + ("algorithm",)
+    _params: tuple[str, ...] = _Centroids._params + ("algorithm",)
 
     def __init__(self, n_clusters=8, max_iter=300, random_state=None, *, init="k-means++",
                  n_init="auto", tol=1e-4, algorithm="lloyd"):
@@ -113,6 +133,8 @@ class MiniBatchKMeans(_Centroids):
     _sparse_input = True
     _params = _Centroids._params + ("batch_size", "compute_labels", "max_no_improvement",
                                     "init_size", "reassignment_ratio")
+    # A partial fit with compute_labels=False has neither labels_ nor inertia_.
+    n_steps_: int
 
     def __init__(self, n_clusters=8, *, init="k-means++", max_iter=100, batch_size=1024,
                  compute_labels=True, random_state=None, tol=0., max_no_improvement=10,
@@ -131,32 +153,47 @@ class MiniBatchKMeans(_Centroids):
         return (_integer(self.batch_size, "batch_size", 1), size, limit,
                 self.reassignment_ratio, self.compute_labels, online), None
 
-    def partial_fit(self, X, y=None, sample_weight=None):
+    def partial_fit(self: _Batch, X: _Rows, y: object = None,
+                    sample_weight: ArrayLike | None = None) -> _Batch:
         return self._train(X, sample_weight, True)
 
 
 class DBSCAN(_Estimator):
-    """Cluster dense rows within eps, including the point itself. Noise has label -1."""
+    """Cluster dense or sparse rows within eps, including self. Noise has label -1."""
     _estimator_type = "clusterer"
+    _sparse_input = True
     _params = ("eps", "min_samples")
+    labels_: NDArray[np.intp]
+    core_sample_indices_: NDArray[np.intp]
+    components_: np.ndarray[tuple[int, int], np.dtype[Any]] | _SparseRows
+    n_clusters_: int
 
     def __init__(self, eps=0.5, *, min_samples=5):
         self.eps = eps
         self.min_samples = min_samples
 
-    def fit(self, X, y=None, sample_weight=None):
-        x = _array(X)
-        if x.ndim != 2:
-            raise ValueError("Expected a two-dimensional input")
-        weights = _weight_vector(sample_weight, len(x))
+    def fit(self: _Density, X: _Rows, y: object = None, sample_weight: ArrayLike | None = None) -> _Density:
+        x = self._checked_matrix(X)
+        if hasattr(x, "tocsr"):
+            x = _csr_rows(x)
+        elif x.dtype.kind == "O":
+            x = _array(x)
+        elif x.dtype.kind not in "biuf":
+            raise ValueError("DBSCAN requires numeric features")
+        weights = _weight_vector(sample_weight, x.shape[0])
         minimum = _integer(self.min_samples, "min_samples", 1)
-        labels, core, centers, count = _native.dbscan(x, self.eps, minimum, weights)
-        self.labels_, self.components_, self.n_clusters_ = labels, centers, count
-        self.core_sample_indices_ = core.astype(np.intp, copy=False)
+        labels, core, count = _native.dbscan(_features(x), self.eps, minimum, weights)
+        core = core.view(np.intp)
+        # Gather from the rows used for clustering. With no core rows
+        # scikit-learn returns an empty dense float64 matrix even for CSR.
+        components = x[core] if core.size else np.empty((0, x.shape[1]))
+        self.labels_, self.components_, self.n_clusters_ = labels, components, count
+        self.core_sample_indices_ = core
         self.n_features_in_ = x.shape[1]
         return self
 
-    def fit_predict(self, X, y=None, sample_weight=None):
+    def fit_predict(self, X: _Rows, y: object = None,
+                    sample_weight: ArrayLike | None = None) -> NDArray[np.intp]:
         return self.fit(X, sample_weight=sample_weight).labels_
 
 
@@ -391,7 +428,7 @@ class FeatureAgglomeration(_Hierarchy):
 
     def get_feature_names_out(self, input_features=None):
         self._fitted()
-        return _names(self, input_features, self.n_clusters_)
+        return self._prefixed_names(input_features, self.n_clusters_)
 
 
 class Birch(_Estimator):
@@ -445,7 +482,7 @@ class Birch(_Estimator):
 
     def get_feature_names_out(self, input_features=None):
         self._fitted()
-        return _names(self, input_features, len(self.subcluster_centers_))
+        return self._prefixed_names(input_features, len(self.subcluster_centers_))
 
 
 class SpectralClustering(_Estimator):
@@ -480,7 +517,7 @@ class SpectralClustering(_Estimator):
 
 
 class _Biclusters(_Estimator):
-    _params = ("n_clusters", "mini_batch", "init", "n_init", "random_state")
+    _params: tuple[str, ...] = ("n_clusters", "mini_batch", "init", "n_init", "random_state")
 
     def __init__(self, n_clusters=3, *, mini_batch=False, init="k-means++", n_init=10, random_state=None):
         self.n_clusters, self.mini_batch = n_clusters, mini_batch

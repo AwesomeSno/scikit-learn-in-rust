@@ -1,26 +1,59 @@
 """Meta-estimators for column-wise transformations and target transformations."""
 import numbers
+from typing import Any, TypeVar
+
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
-from ._base import (_Estimator, _feature_block, _fit_transform, _fresh_estimator, _not_fitted,
-                    _Regressor, _responses, _stack_blocks, _tags_of, _Transformer)
+from ._base import (_Estimator, _feature_block, _fit_transform, _fresh_estimator, _input_names,
+                    _not_fitted, _Regressor, _responses, _stack_blocks, _stack_names, _tags_of,
+                    _Transformer, _transform_names)
 from .preprocessing import FunctionTransformer
+from ._column_inverse import (ColumnLineage as ColumnLineage, PartialColumns as PartialColumns,
+                              _ColumnInverse)
 
 
-class ColumnTransformer(_Transformer):
+_ColumnT = TypeVar("_ColumnT", bound="ColumnTransformer")
+
+
+def _stack_columns(blocks, rows, sparse, passthrough):
+    result = _stack_blocks(blocks, rows, sparse=sparse)
+    # Joining e.g. integer IDs to indicators can promote both to float.
+    # A rounded ID cannot be diagnosed later from the output alone.
+    if result.dtype.kind in "fc":
+        bits = np.finfo(result.dtype).nmant + 1
+        for name, block in passthrough:
+            if block.dtype.kind not in "iu" or block.dtype.itemsize * 8 <= bits:
+                continue
+            if block.size and (int(block.max()) > 2**bits or int(block.min()) < -(2**bits)):
+                # Comparing arrays directly would promote both sides again.
+                original = block.astype(object)
+                promoted = block.astype(result.dtype).astype(object)
+                if not np.array_equal(original, promoted):
+                    raise ValueError(f"Branch {name!r} would lose integer precision in {result.dtype}")
+    return result
+
+
+class ColumnTransformer(_ColumnInverse, _Transformer):
     """Fit each column branch independently, even when templates are shared.
 
-    Inspect ``transformers_`` for the fitted branches. Supervised encoders may
-    return cross-fitted training values that differ from ``transform(X)``.
+    Inspect ``transformers_`` for the fitted branches, including any
+    ``remainder`` applied to unselected columns in their original order.
+    ``lineage_`` maps their input columns to fitted output slices.
+    Supervised encoders may return cross-fitted training values that differ
+    from ``transform(X)``.
     With a sparse branch, training density strictly below ``sparse_threshold``
     selects CSR for training and later queries. Dense branches count as full.
     """
-    _params = ("transformers", "remainder", "sparse_threshold")
+    _params = ("transformers", "remainder", "sparse_threshold", "verbose_feature_names_out")
+    verbose_feature_names_out = True
 
-    def __init__(self, transformers, *, remainder="drop", sparse_threshold=0.3):
+    def __init__(self, transformers, *, remainder="drop", sparse_threshold=0.3,
+                 verbose_feature_names_out=True):
         self.transformers = transformers
         self.remainder = remainder
         self.sparse_threshold = sparse_threshold
+        self.verbose_feature_names_out = verbose_feature_names_out
 
     @staticmethod
     def _col_indices(arr, cols):
@@ -46,67 +79,106 @@ class ColumnTransformer(_Transformer):
             return np.flatnonzero(seq).tolist()
         return [_norm(c) for c in seq.tolist()]
 
-    @staticmethod
-    def _select(X, idx):
-        sub = np.asarray(X)[:, idx]
-        return sub[:, None] if sub.ndim == 1 else sub
+    def _branches(self, arr):
+        remainder = self.remainder
+        if isinstance(remainder, str):
+            valid = remainder in ("drop", "passthrough")
+        else:
+            valid = hasattr(remainder, "transform") and (
+                hasattr(remainder, "fit") or hasattr(remainder, "fit_transform")
+            )
+        if not valid:
+            raise ValueError("remainder must be 'drop', 'passthrough' or a transformer")
+        used = set()
+        for name, trans, cols in self.transformers:
+            idx = self._col_indices(arr, cols)
+            used.update(idx)
+            yield name, trans, idx
+        remaining = [j for j in range(arr.shape[1]) if j not in used]
+        if remaining:
+            yield "remainder", remainder, remaining
 
-    def fit(self, X, y=None):
+    # Column branches do not accept arbitrary fit keywords from the generic estimator.
+    def fit(self: _ColumnT, X: Any, y: Any = None) -> _ColumnT:  # type: ignore[override]
         self.fit_transform(X, y)
         return self
 
     def fit_transform(self, X, y=None):
         if not isinstance(self.sparse_threshold, numbers.Real) or not 0 <= self.sparse_threshold <= 1:
             raise ValueError("sparse_threshold must be between 0 and 1")
+        verbose = self.verbose_feature_names_out
+        if not isinstance(verbose, (bool, np.bool_, str)) and not callable(verbose):
+            raise ValueError("verbose_feature_names_out must be a Boolean, format string or callable")
         arr = np.asarray(X)
-        n_cols = arr.shape[1]
-        used = set()
+        if arr.ndim != 2:
+            raise ValueError("Expected a feature matrix")
         blocks = []
         fitted = []
-        for name, trans, cols in self.transformers:
-            idx = self._col_indices(arr, cols)
-            used.update(idx)
-            if trans == "drop":
-                fitted.append((name, trans, idx))
-                continue
-            sub = self._select(arr, idx)
-            if trans == "passthrough":
-                out = sub
-            else:
-                trans = _fresh_estimator(trans)
-                out = _feature_block(_fit_transform(trans, sub, y))
-            blocks.append(out)
+        passthrough = []
+        for name, trans, idx in self._branches(arr):
+            if idx and trans != "drop":
+                sub = arr[:, idx]
+                if trans == "passthrough":
+                    passthrough.append((name, sub))
+                else:
+                    trans = _fresh_estimator(trans)
+                    sub = _feature_block(_fit_transform(trans, sub, y))
+                blocks.append(sub)
             fitted.append((name, trans, idx))
-        rem = [j for j in range(n_cols) if j not in used]
-        if rem and self.remainder == "passthrough":
-            blocks.append(arr[:, rem])
         sparse = False
         if any(hasattr(b, "tocsr") for b in blocks):
             stored = sum(b.nnz if hasattr(b, "tocsr") else b.size for b in blocks)
             total = sum(b.shape[0] * b.shape[1] for b in blocks)
             sparse = total > 0 and stored / total < self.sparse_threshold
-        result = _stack_blocks(blocks, len(arr), sparse=sparse)
+        result = _stack_columns(blocks, len(arr), sparse, passthrough)
+        self.lineage_ = self._column_lineage(fitted, blocks)
         self.sparse_output_ = sparse
         self.transformers_ = fitted
-        self._remainder_cols = rem
-        self.n_features_in_ = n_cols
+        self.n_features_in_ = arr.shape[1]
         return result
 
-    def transform(self, X):
-        arr = np.asarray(X)
+    def _active_branches(self):
+        if not hasattr(self, "transformers_"):
+            raise _not_fitted()
+        return ((i, name, trans, idx) for i, (name, trans, idx) in enumerate(self.transformers_)
+                if idx and trans != "drop")
+
+    def _check_width(self, i, name, width):
+        # Older pickles have fitted branches but no recorded output slices.
+        if hasattr(self, "lineage_"):
+            span = self.lineage_[i].output
+            if width != span.stop - span.start:
+                raise ValueError(f"Branch {name!r} does not match the fitted output width")
+
+    def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
+        """Name each fitted branch using its original input positions."""
+        branches = self._active_branches()
+        names = _input_names(self.n_features_in_, input_features)
         blocks = []
-        for _, trans, idx in self.transformers_:
-            if trans == "drop":
-                continue
-            sub = self._select(arr, idx)
+        for i, name, trans, idx in branches:
+            selected = names[idx]
+            out = selected if trans == "passthrough" else _transform_names(name, trans, selected)
+            self._check_width(i, name, len(out) if np.ndim(out) == 1 else None)
+            blocks.append((name, out))
+        return _stack_names(blocks, self.verbose_feature_names_out)
+
+    def transform(self, X):
+        branches = self._active_branches()
+        arr = np.asarray(X)
+        if arr.ndim != 2 or arr.shape[1] != self.n_features_in_:
+            raise ValueError("Expected a matrix with matching feature count")
+        blocks = []
+        passthrough = []
+        for i, name, trans, idx in branches:
+            sub = arr[:, idx]
             if trans == "passthrough":
-                out = sub
+                block = sub
+                passthrough.append((name, block))
             else:
-                out = _feature_block(trans.transform(sub))
-            blocks.append(out)
-        if self._remainder_cols and self.remainder == "passthrough":
-            blocks.append(arr[:, self._remainder_cols])
-        return _stack_blocks(blocks, len(arr), sparse=self.sparse_output_)
+                block = _feature_block(trans.transform(sub))
+            self._check_width(i, name, block.shape[1])
+            blocks.append(block)
+        return _stack_columns(blocks, len(arr), self.sparse_output_, passthrough)
 
 
 class TransformedTargetRegressor(_Regressor, _Estimator):

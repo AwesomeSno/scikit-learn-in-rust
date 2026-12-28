@@ -1,5 +1,5 @@
 //! Compressed sparse rows. Each row stores sorted, distinct feature indices.
-use crate::{Axis, Matrix, Result};
+use crate::{Axis, Matrix, Result, array_all};
 use rayon::prelude::*;
 mod columns;
 
@@ -20,6 +20,23 @@ pub struct CsrMatrix<const ALLOW_NAN: bool = false> {
     offsets: Vec<usize>,
     indices: Vec<usize>,
     values: Vec<f64>,
+}
+
+// Only finite CSR is used for a fitted kernel basis. Reuse the public
+// constructor's structural checks before any row can be sliced.
+#[cfg(feature = "serde")]
+impl serde::Serialize for CsrMatrix {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        (self.shape(), &self.offsets, &self.indices, &self.values).serialize(s)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for CsrMatrix {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let (shape, offsets, indices, values) = serde::Deserialize::deserialize(d)?;
+        Self::new(shape, offsets, indices, values).map_err(serde::de::Error::custom)
+    }
 }
 
 impl CsrMatrix {
@@ -65,13 +82,11 @@ impl<const ALLOW_NAN: bool> CsrMatrix<ALLOW_NAN> {
         {
             return Err("invalid CSR shape or row offsets");
         }
-        if indices.iter().any(|&j| j >= width)
-            || offsets.windows(2).any(|w| {
-                indices[w[0]..w[1]]
-                    .windows(2)
-                    .any(|pair| pair[0] >= pair[1])
-            })
-        {
+        // A strictly increasing row is in range if its largest index is.
+        if offsets.windows(2).any(|w| {
+            let row = &indices[w[0]..w[1]];
+            row.last().is_some_and(|&j| j >= width) || !row.is_sorted_by(|a, b| a < b)
+        }) {
             return Err("expected sorted, unique CSR column indices in range");
         }
         if ALLOW_NAN {
@@ -164,6 +179,10 @@ impl<const ALLOW_NAN: bool> CsrMatrix<ALLOW_NAN> {
             .zip(self.values[range].iter().copied())
     }
 
+    pub(crate) fn row_indices(&self, i: usize) -> &[usize] {
+        &self.indices[self.offsets[i]..self.offsets[i + 1]]
+    }
+
     pub(crate) fn value(&self, i: usize, j: usize) -> f64 {
         let start = self.offsets[i];
         self.indices[start..self.offsets[i + 1]]
@@ -236,11 +255,11 @@ impl Features<'_> {
 
     pub(crate) fn validate(self, valid: impl Fn(&f64) -> bool) -> Result<()> {
         let ok = match self {
-            Self::Dense(x) => !x.is_empty() && x.iter().all(|v| v.is_finite() && valid(v)),
+            Self::Dense(x) => !x.is_empty() && array_all(x.view(), |v| v.is_finite() && valid(&v)),
             Self::Sparse(x) => x.values.iter().all(valid),
         };
         if !ok {
-            return Err("empty matrix or invalid feature values");
+            return Err("expected a nonempty matrix without NaN, infinity or out-of-domain values");
         }
         Ok(())
     }
@@ -256,6 +275,26 @@ impl Features<'_> {
                 for (j, v) in x.row(i) {
                     f(j, v);
                 }
+            }
+        }
+    }
+
+    /// Compare every column of a validated row, including implicit zeros.
+    pub(crate) fn is_constant_row(self, i: usize) -> bool {
+        match self {
+            Self::Dense(x) => {
+                let row = x.row(i);
+                row.iter().all(|&v| v == row[0])
+            }
+            Self::Sparse(x) => {
+                let stored = &x.values[x.offsets[i]..x.offsets[i + 1]];
+                // Distinct in-range indices cover the row iff none are missing.
+                let level = if stored.len() == x.width {
+                    stored[0]
+                } else {
+                    0.
+                };
+                stored.iter().all(|&v| v == level)
             }
         }
     }

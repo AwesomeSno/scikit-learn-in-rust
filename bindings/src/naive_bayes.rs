@@ -1,10 +1,14 @@
-use super::{Classes, X, features::Input, invalid, state};
+use super::{Classes, X, Y, features::Input, invalid, state};
 use numpy::{IntoPyArray, PyArray2};
 use pyo3::prelude::*;
 use sklearn_rust::naive_bayes::{
     BernoulliNB, CategoricalModel, CategoricalNB, ComplementNB, DiscreteModel, DiscreteOptions,
     MultinomialNB,
 };
+
+fn prior(values: Option<Y<'_>>) -> Option<Vec<f64>> {
+    values.map(|v| v.as_array().to_vec())
+}
 
 type CategorySettings = (f64, bool, Vec<usize>);
 fn categories((alpha, fit_prior, min_categories): CategorySettings) -> CategoricalNB {
@@ -30,30 +34,48 @@ impl Categories {
     }
 
     #[new]
+    #[pyo3(signature = (x, y, n_classes, settings, class_prior, weights=None))]
     fn new(
         py: Python<'_>,
         x: X<'_>,
         y: Classes<'_>,
         n_classes: usize,
         settings: CategorySettings,
+        class_prior: Option<Y<'_>>,
+        weights: Option<Y<'_>>,
     ) -> PyResult<Self> {
         let cfg = categories(settings);
+        let masses = prior(class_prior);
+        let weights = weights.map(|w| w.as_array().to_owned());
         let (x, y) = (x.as_array().to_owned(), y.as_array().to_owned());
         let labels: Vec<_> = (0..n_classes).collect();
-        py.detach(|| cfg.fit_with_classes(&x, &y, &labels))
+        py.detach(|| cfg.fit_with_prior_and_weights(&x, &y, &labels, masses, weights.as_ref()))
             .map(Self)
             .map_err(invalid)
     }
+    #[pyo3(signature = (x, y, settings, class_prior, weights=None))]
     fn update(
         &mut self,
         py: Python<'_>,
         x: X<'_>,
         y: Classes<'_>,
         settings: CategorySettings,
+        class_prior: Option<Y<'_>>,
+        weights: Option<Y<'_>>,
     ) -> PyResult<()> {
         let (x, y) = (x.as_array().to_owned(), y.as_array().to_owned());
-        py.detach(|| self.0.partial_fit_with_config(&x, &y, categories(settings)))
-            .map_err(invalid)
+        let masses = prior(class_prior);
+        let weights = weights.map(|w| w.as_array().to_owned());
+        py.detach(|| {
+            self.0.partial_fit_with_prior_and_weights(
+                &x,
+                &y,
+                categories(settings),
+                masses,
+                weights.as_ref(),
+            )
+        })
+        .map_err(invalid)
     }
     fn class_count(&self) -> Vec<f64> {
         self.0.class_count().to_vec()
@@ -94,7 +116,9 @@ fn discrete((kind, alpha, fit_prior, binarize, norm): Settings<'_>) -> PyResult<
         }
         .into(),
         "counts" => MultinomialNB { alpha, fit_prior }.into(),
-        "complement" => ComplementNB { alpha, norm }.into(),
+        "complement" => {
+            DiscreteOptions::from(ComplementNB { alpha, norm }).with_fit_prior(fit_prior)
+        }
         _ => return Err(invalid("unknown likelihood")),
     })
 }
@@ -114,31 +138,46 @@ impl Discrete {
     }
 
     #[new]
+    #[pyo3(signature = (x, y, n_classes, settings, class_prior, weights=None))]
     fn new(
         py: Python<'_>,
         x: &Input,
         y: Classes<'_>,
         n_classes: usize,
         settings: Settings<'_>,
+        class_prior: Option<Y<'_>>,
+        weights: Option<Y<'_>>,
     ) -> PyResult<Self> {
         let cfg = discrete(settings)?;
+        let masses = prior(class_prior);
+        let weights = weights.map(|w| w.as_array().to_owned());
         let labels: Vec<_> = (0..n_classes).collect();
         let y = y.as_array().to_owned();
-        py.detach(|| cfg.fit_with_classes(x.view(), &y, &labels))
-            .map(Self)
-            .map_err(invalid)
+        py.detach(|| {
+            cfg.fit_with_prior_and_weights(x.view(), &y, &labels, masses, weights.as_ref())
+        })
+        .map(Self)
+        .map_err(invalid)
     }
+    #[pyo3(signature = (x, y, settings, class_prior, weights=None))]
     fn update(
         &mut self,
         py: Python<'_>,
         x: &Input,
         y: Classes<'_>,
         settings: Settings<'_>,
+        class_prior: Option<Y<'_>>,
+        weights: Option<Y<'_>>,
     ) -> PyResult<()> {
         let cfg = discrete(settings)?;
+        let masses = prior(class_prior);
+        let weights = weights.map(|w| w.as_array().to_owned());
         let y = y.as_array().to_owned();
-        py.detach(|| self.0.partial_fit_with_config(x.view(), &y, cfg))
-            .map_err(invalid)
+        py.detach(|| {
+            self.0
+                .partial_fit_with_prior_and_weights(x.view(), &y, cfg, masses, weights.as_ref())
+        })
+        .map_err(invalid)
     }
     fn class_count(&self) -> Vec<f64> {
         self.0.class_count().to_vec()

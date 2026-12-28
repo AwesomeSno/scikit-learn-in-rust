@@ -4,7 +4,7 @@ use super::{Kernel, KernelOptions, SolverStatus, kernel::value};
 use crate::{Result, Vector, csr::Features};
 use std::collections::VecDeque;
 
-mod sigmoid;
+mod reference;
 
 pub(super) struct Variable {
     row: usize,
@@ -174,6 +174,38 @@ pub(super) struct Solution {
     pub status: SolverStatus,
 }
 
+pub(super) fn solve_reference(
+    x: Features<'_>,
+    ids: &[usize],
+    kernel: Kernel,
+    options: KernelOptions,
+    mut vars: Vec<Variable>,
+    shrinking: bool,
+    diagonal: Option<&Vector>,
+) -> Result<Solution> {
+    let mut rows = Rows::new(x, ids, kernel, options.cache_bytes);
+    reference::solve::<1>(&mut rows, &mut vars, options, shrinking, diagonal)
+}
+
+pub(super) fn solve_nu_reference(
+    x: Features<'_>,
+    ids: &[usize],
+    kernel: Kernel,
+    options: KernelOptions,
+    mut vars: Vec<Variable>,
+    shrinking: bool,
+    nu: f64,
+) -> Result<Solution> {
+    // The two blocks must start with the same mass on the same rows.
+    // They share the kernel cache but cannot trade mass with each other.
+    let (positive, negative) = vars.split_at_mut(ids.len());
+    let mass = reference::nu_mass(positive, nu);
+    fill(positive, mass)?;
+    fill(negative, mass)?;
+    let mut rows = Rows::new(x, ids, kernel, options.cache_bytes);
+    reference::solve::<2>(&mut rows, &mut vars, options, shrinking, None)
+}
+
 pub(super) fn solve(
     x: Features<'_>,
     ids: &[usize],
@@ -195,8 +227,7 @@ pub(super) fn solve(
         vars.len()
     };
     if matches!(kernel, Kernel::Sigmoid { .. }) {
-        let mut rows = Rows::new(x, ids, kernel, options.cache_bytes);
-        return sigmoid::solve(&mut rows, &mut vars, options);
+        return solve_reference(x, ids, kernel, options, vars, false, None);
     }
     let mut rows = Rows::new(x, ids, kernel, options.cache_bytes);
     let mut scores = vec![0.; n];

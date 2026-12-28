@@ -1,7 +1,7 @@
-use super::{Classes, X, Y, invalid, state};
+use super::{Classes, X, Y, features::Input, hierarchy::metric, invalid, state};
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::prelude::*;
-use sklearn_rust::neighbors::*;
+use sklearn_rust::{csr::Features, neighbors::*};
 
 #[pyclass(module = "sklearn_rust._native")]
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -17,19 +17,24 @@ impl ClassMeans {
     }
 
     #[new]
-    fn new(py: Python<'_>, x: X<'_>, y: Classes<'_>) -> PyResult<Self> {
-        let (x, y) = (x.as_array().to_owned(), y.as_array().to_owned());
-        py.detach(|| NearestCentroid::fit(&x, &y))
-            .map(Self)
-            .map_err(invalid)
+    fn new(py: Python<'_>, x: &Input, y: Classes<'_>) -> PyResult<Self> {
+        let y = y.as_array().to_owned();
+        py.detach(|| match x.view() {
+            Features::Dense(rows) => NearestCentroid::fit(rows, &y),
+            Features::Sparse(rows) => NearestCentroid::fit_sparse(rows, &y),
+        })
+        .map(Self)
+        .map_err(invalid)
     }
     fn centroids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
         self.0.centroids().clone().into_pyarray(py)
     }
-    fn predict<'py>(&self, py: Python<'py>, x: X<'_>) -> PyResult<Bound<'py, PyArray1<usize>>> {
-        let x = x.as_array().to_owned();
+    fn predict<'py>(&self, py: Python<'py>, x: &Input) -> PyResult<Bound<'py, PyArray1<usize>>> {
         Ok(py
-            .detach(|| self.0.predict(&x))
+            .detach(|| match x.view() {
+                Features::Dense(rows) => self.0.predict(rows),
+                Features::Sparse(rows) => self.0.predict_sparse(rows),
+            })
             .map_err(invalid)?
             .into_pyarray(py))
     }
@@ -100,12 +105,29 @@ type Edges<'py> = (
     Bound<'py, PyArray1<usize>>,
 );
 
+#[derive(FromPyObject)]
+enum Rows<'py> {
+    Dense(X<'py>),
+    Compressed(PyRef<'py, Input>),
+}
+
+fn search_rows(x: X<'_>) -> PyResult<sklearn_rust::Matrix> {
+    let rows = x.as_array();
+    // NumPy's empty shapes can have zero strides. Check before ndarray
+    // tries to construct a mutable copy with the same layout.
+    if rows.is_empty() {
+        return Err(invalid("expected at least one sample and feature"));
+    }
+    Ok(rows.to_owned())
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Model {
     Search(Index),
     Votes(FittedKNeighborsClassifier),
     Mean(FittedKNeighborsRegressor),
     Outlier(FittedLocalOutlierFactor),
+    SparseSearch(SparseIndex),
 }
 
 #[pyclass(module = "sklearn_rust._native")]
@@ -113,12 +135,43 @@ enum Model {
 pub struct NeighborIndex(Model);
 
 impl NeighborIndex {
-    fn index(&self) -> &Index {
-        match &self.0 {
+    fn graph(
+        &self,
+        x: Option<Features<'_>>,
+        k: Option<usize>,
+        radius: Option<f64>,
+    ) -> sklearn_rust::Result<Graph> {
+        let index = match &self.0 {
+            Model::SparseSearch(index) => {
+                return if k.is_some() {
+                    index.kneighbors(x, k)
+                } else {
+                    index.radius_neighbors(x, radius)
+                };
+            }
             Model::Search(index) => index,
             Model::Votes(m) => m.index(),
             Model::Mean(m) => m.index(),
             Model::Outlier(m) => m.index(),
+        };
+        let dense = match x {
+            Some(Features::Sparse(q)) => {
+                if index.effective_metric() == DistanceMetric::SquaredEuclidean {
+                    return Err("sqeuclidean requires dense queries");
+                }
+                return if k.is_some() {
+                    index.kneighbors_sparse(q, k)
+                } else {
+                    index.radius_neighbors_sparse(q, radius)
+                };
+            }
+            Some(Features::Dense(q)) => Some(q),
+            None => None,
+        };
+        if k.is_some() {
+            index.kneighbors(dense, k)
+        } else {
+            index.radius_neighbors(dense, radius)
         }
     }
 }
@@ -134,16 +187,50 @@ impl NeighborIndex {
     }
 
     #[new]
-    fn new(py: Python<'_>, x: X<'_>, k: usize, radius: f64) -> PyResult<Self> {
-        let x = x.as_array().to_owned();
-        py.detach(move || {
-            NearestNeighbors {
-                n_neighbors: k,
-                radius,
+    #[pyo3(signature = (x, k, radius, distance="euclidean", algorithm="auto"))]
+    fn new(
+        py: Python<'_>,
+        x: Rows<'_>,
+        k: usize,
+        radius: f64,
+        distance: &str,
+        algorithm: &str,
+    ) -> PyResult<Self> {
+        let distance = match distance {
+            "sqeuclidean" => DistanceMetric::SquaredEuclidean,
+            name => metric(name)?,
+        };
+        let algorithm = match algorithm {
+            "auto" => SearchAlgorithm::Auto,
+            "brute" => SearchAlgorithm::Brute,
+            "kd_tree" => SearchAlgorithm::KdTree,
+            _ => return Err(invalid("expected algorithm='auto', 'brute' or 'kd_tree'")),
+        };
+        let rule = NearestNeighbors {
+            n_neighbors: k,
+            radius,
+        };
+        match x {
+            Rows::Dense(x) => {
+                let x = search_rows(x)?;
+                py.detach(move || rule.fit_owned_with_algorithm(x, distance, algorithm))
+                    .map(Model::Search)
             }
-            .fit_owned(x)
-        })
-        .map(|m| Self(Model::Search(m)))
+            Rows::Compressed(x) => {
+                if distance == DistanceMetric::SquaredEuclidean {
+                    return Err(invalid("sqeuclidean requires dense training rows"));
+                }
+                if algorithm == SearchAlgorithm::KdTree {
+                    return Err(invalid("kd_tree requires dense training rows"));
+                }
+                let Features::Sparse(x) = x.view() else {
+                    return Err(invalid("expected compressed training rows"));
+                };
+                py.detach(|| rule.fit_sparse_with_metric(x, distance))
+                    .map(Model::SparseSearch)
+            }
+        }
+        .map(Self)
         .map_err(invalid)
     }
     #[staticmethod]
@@ -268,19 +355,23 @@ impl NeighborIndex {
     fn query<'py>(
         &self,
         py: Python<'py>,
-        x: Option<X<'_>>,
+        x: Option<Rows<'_>>,
         k: Option<usize>,
         radius: Option<f64>,
         sort: bool,
     ) -> PyResult<Edges<'py>> {
-        let x = x.map(|x| x.as_array().to_owned());
+        let dense;
+        let x = match x {
+            Some(Rows::Dense(x)) => {
+                dense = search_rows(x)?;
+                Some(Features::Dense(&dense))
+            }
+            Some(Rows::Compressed(ref rows)) => Some(rows.view()),
+            None => None,
+        };
         let (distances, indices, ptr) = py
             .detach(|| {
-                let graph = if k.is_some() {
-                    self.index().kneighbors(x.as_ref(), k)?
-                } else {
-                    self.index().radius_neighbors(x.as_ref(), radius)?
-                };
+                let graph = self.graph(x, k, radius)?;
                 let size = graph.iter().map(Vec::len).sum();
                 let mut distances = Vec::with_capacity(size);
                 let mut indices = Vec::with_capacity(size);

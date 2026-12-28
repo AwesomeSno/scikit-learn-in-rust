@@ -3,19 +3,26 @@ use super::{
     features::{Input, output},
     invalid, state,
 };
+use num_bigint::{BigInt, Sign};
+use num_traits::{FromPrimitive, ToPrimitive};
 use numpy::{IntoPyArray, PyArray1, PyArray2, ToPyArray};
 use pyo3::{
+    exceptions::PyValueError,
     prelude::*,
     types::{PyBool, PyBytes, PyFloat, PyInt, PyList, PyString},
 };
 use sklearn_rust::{
     Array2, Matrix,
     preprocessing::{
-        DropCategory, LabelBinarizer, LabelEncoder, MultiLabelBinarizer, OneHotEncoder,
-        OrdinalEncoder,
+        CategoryOptions, DecodedCategory, DropCategory, LabelBinarizer, LabelEncoder, MinFrequency,
+        OneHotEncoder, OrdinalEncoder, UnknownCategory,
     },
 };
 use std::cmp::Ordering;
+
+mod multilabel;
+mod ordinal;
+pub use multilabel::MultiLabelBin;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum CatVal {
@@ -24,6 +31,9 @@ enum CatVal {
     // Values above i64::MAX only. Keep common signed categories compact
     // and avoid rounding adjacent unsigned IDs through an f64.
     Upper(#[serde(deserialize_with = "upper_id")] u64),
+    // Keep the common cell size unchanged. Only out-of-range Python
+    // integers take the arbitrary-precision path.
+    Wide(#[serde(deserialize_with = "wide_id")] Box<BigInt>),
     Float(#[serde(deserialize_with = "ordered_float")] f64),
     Bytes(Vec<u8>),
     Text(String),
@@ -36,6 +46,16 @@ fn upper_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     if id <= i64::MAX as u64 {
         return Err(serde::de::Error::custom(
             "expected an unsigned-only category",
+        ));
+    }
+    Ok(id)
+}
+
+fn wide_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<BigInt>, D::Error> {
+    let id: Box<BigInt> = serde::Deserialize::deserialize(d)?;
+    if id.to_i64().is_some() || id.to_u64().is_some() {
+        return Err(serde::de::Error::custom(
+            "expected a category outside the 64-bit ranges",
         ));
     }
     Ok(id)
@@ -79,6 +99,15 @@ fn cmp_int_float(a: i128, b: f64) -> Option<Ordering> {
     }
 }
 
+fn cmp_wide_float(a: &BigInt, b: f64) -> Option<Ordering> {
+    // Any fractional f64 has magnitude below 2^53. Truncation cannot
+    // change its order relative to an integer outside both 64-bit ranges.
+    if b.is_infinite() {
+        return 0_f64.partial_cmp(&b);
+    }
+    Some(a.cmp(&BigInt::from_f64(b)?))
+}
+
 impl PartialOrd for CatVal {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
@@ -90,6 +119,15 @@ impl PartialOrd for CatVal {
             (CatVal::Upper(a), CatVal::Upper(b)) => Some(a.cmp(b)),
             (CatVal::Int(_), CatVal::Upper(_)) => Some(Ordering::Less),
             (CatVal::Upper(_), CatVal::Int(_)) => Some(Ordering::Greater),
+            (CatVal::Wide(a), CatVal::Wide(b)) => Some(a.cmp(b)),
+            (CatVal::Wide(a), CatVal::Int(_) | CatVal::Upper(_)) => {
+                Some(a.sign().cmp(&Sign::NoSign))
+            }
+            (CatVal::Int(_) | CatVal::Upper(_), CatVal::Wide(b)) => {
+                Some(Sign::NoSign.cmp(&b.sign()))
+            }
+            (CatVal::Wide(a), CatVal::Float(b)) => cmp_wide_float(a, *b),
+            (CatVal::Float(a), CatVal::Wide(b)) => cmp_wide_float(b, *a).map(Ordering::reverse),
             (CatVal::Float(a), CatVal::Float(b)) => a.partial_cmp(b),
             (CatVal::Int(a), CatVal::Float(b)) => cmp_int_float((*a).into(), *b),
             (CatVal::Upper(a), CatVal::Float(b)) => cmp_int_float((*a).into(), *b),
@@ -119,6 +157,7 @@ fn cat_to_py<'py>(py: Python<'py>, v: &CatVal) -> PyResult<Bound<'py, PyAny>> {
         CatVal::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any()),
         CatVal::Int(i) => Ok(i.into_pyobject(py)?.into_any()),
         CatVal::Upper(i) => Ok(i.into_pyobject(py)?.into_any()),
+        CatVal::Wide(i) => Ok(i.as_ref().into_pyobject(py)?.into_any()),
         CatVal::Float(f) => Ok(f.into_pyobject(py)?.into_any()),
         CatVal::Bytes(b) => Ok(PyBytes::new(py, b).into_any()),
         CatVal::Text(s) => Ok(s.into_pyobject(py)?.into_any()),
@@ -147,6 +186,7 @@ fn extract_cat(obj: &Bound<'_, PyAny>) -> PyResult<CatVal> {
         obj.extract::<i64>()
             .map(CatVal::Int)
             .or_else(|_| obj.extract::<u64>().map(CatVal::Upper))
+            .or_else(|_| obj.extract::<BigInt>().map(|i| CatVal::Wide(Box::new(i))))
     } else if obj.is_instance_of::<PyFloat>() {
         let f = obj.extract::<f64>()?;
         Ok(if f.is_nan() {
@@ -175,18 +215,41 @@ fn extract_seq(items: &Bound<'_, PyList>) -> PyResult<Vec<CatVal>> {
     items.iter().map(|item| extract_cat(&item)).collect()
 }
 
-fn extract_rows(items: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<CatVal>>> {
-    // Finish a row before advancing the outer iterator: it may yield a
-    // generator, or reuse the same mutable container for the next row.
-    let mut rows = Vec::new();
-    for row in items.try_iter()? {
-        let values = row?.try_iter()?.map(|v| extract_cat(&v?));
-        rows.push(values.collect::<PyResult<Vec<_>>>()?);
+// The input is column-major and ragged, unlike a training table. Keep
+// the supplied order; the native encoder builds a separate search index.
+fn declared_columns(items: &Bound<'_, PyList>) -> PyResult<Vec<Vec<CatVal>>> {
+    items
+        .iter()
+        .map(|column| {
+            let values = extract_seq(column.cast::<PyList>()?)?;
+            check_nan_last(&values).map_err(invalid)?;
+            // Object columns may mix numeric types, but the reference
+            // rejects a mixture of numbers and strings in one vocabulary.
+            let mut kinds = values.iter().filter_map(|v| match v {
+                CatVal::Null | CatVal::Nan => None,
+                CatVal::Text(_) => Some("text"),
+                CatVal::Bytes(_) => Some("bytes"),
+                _ => Some("number"),
+            });
+            if let Some(first) = kinds.next()
+                && kinds.any(|kind| kind != first)
+            {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "Categories in a column must be uniformly strings or numbers",
+                ));
+            }
+            Ok(values)
+        })
+        .collect()
+}
+
+fn check_nan_last(values: &[CatVal]) -> sklearn_rust::Result<()> {
+    if let Some((_, prefix)) = values.split_last()
+        && prefix.iter().any(|v| matches!(v, CatVal::Nan))
+    {
+        return Err("Nan should be the last element in user provided categories");
     }
-    if rows.is_empty() {
-        return Err(invalid("expected non-empty rows"));
-    }
-    Ok(rows)
+    Ok(())
 }
 
 fn extract_table(items: &Bound<'_, PyAny>) -> PyResult<Array2<CatVal>> {
@@ -208,18 +271,49 @@ fn extract_table(items: &Bound<'_, PyAny>) -> PyResult<Array2<CatVal>> {
     Array2::from_shape_vec((rows, cols), flat).map_err(|_| invalid("invalid table shape"))
 }
 
-fn opt_table_to_py<'py>(
+// Counts must not pass through f64. In particular 1 and 1.0 are different
+// constructor inputs (one occurrence vs. an invalid fraction).
+type Frequency = (Option<usize>, Option<f64>, Option<usize>);
+
+fn options<T>(
+    categories: Option<Vec<Vec<T>>>,
+    frequency: Option<Frequency>,
+) -> PyResult<CategoryOptions<T>> {
+    let (count, fraction, max_categories) = frequency.unwrap_or_default();
+    let min_frequency = match (count, fraction) {
+        (Some(_), Some(_)) => return Err(invalid("expected a count or a fraction")),
+        (Some(n), _) => Some(MinFrequency::Count(n)),
+        (_, Some(v)) => Some(MinFrequency::Fraction(v)),
+        _ => None,
+    };
+    Ok(CategoryOptions {
+        categories,
+        min_frequency,
+        max_categories,
+    })
+}
+
+fn positions(py: Python<'_>, columns: Vec<Vec<usize>>) -> Vec<Option<Bound<'_, PyArray1<usize>>>> {
+    columns
+        .into_iter()
+        .map(|c| (!c.is_empty()).then(|| c.into_pyarray(py)))
+        .collect()
+}
+
+fn decoded_to_py<'py, T>(
     py: Python<'py>,
-    arr: Array2<Option<CatVal>>,
+    arr: &Array2<DecodedCategory<&T>>,
+    convert: impl Fn(&T) -> PyResult<Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let (rows, cols) = arr.dim();
     let outer = PyList::empty(py);
-    for i in 0..rows {
+    let pooled = PyString::new(py, "infrequent_sklearn");
+    for values in arr.rows() {
         let row = PyList::empty(py);
-        for j in 0..cols {
-            match &arr[[i, j]] {
-                Some(v) => row.append(cat_to_py(py, v)?)?,
-                None => row.append(py.None())?,
+        for value in values {
+            match value {
+                DecodedCategory::Value(v) => row.append(convert(v)?)?,
+                DecodedCategory::Infrequent => row.append(&pooled)?,
+                DecodedCategory::Unknown => row.append(py.None())?,
             }
         }
         outer.append(row)?;
@@ -366,162 +460,23 @@ impl LabelBin {
     }
 }
 
-#[pyclass(frozen, module = "sklearn_rust._native")]
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct MultiLabelBin(MultiLabelBinarizer<CatVal>);
-
-impl MultiLabelBin {
-    fn encode<'py>(
-        &self,
-        py: Python<'py>,
-        rows: &[Vec<CatVal>],
-        sparse: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let indicators = py
-            .detach(|| self.0.transform_sparse(rows))
-            .map_err(invalid)?;
-        output(py, indicators, sparse)
-    }
-}
-
-#[pymethods]
-impl MultiLabelBin {
-    fn __deepcopy__(&self, py: Python<'_>, _memo: &Bound<'_, PyAny>) -> Self {
-        py.detach(|| Self(self.0.clone()))
-    }
-
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<state::Reduction<'py>> {
-        state::reduce(py, self)
-    }
-
-    /// `None` learns only the vocabulary. Otherwise reuse the same owned
-    /// labels for the indicator matrix without a second Python traversal.
-    #[staticmethod]
-    fn fit<'py>(
-        py: Python<'py>,
-        rows: &Bound<'_, PyAny>,
-        sparse: Option<bool>,
-    ) -> PyResult<(Self, Option<Bound<'py, PyAny>>)> {
-        let rows = extract_rows(rows)?;
-        let model = Self(
-            py.detach(|| MultiLabelBinarizer::fit(&rows))
-                .map_err(invalid)?,
-        );
-        let z = sparse.map(|s| model.encode(py, &rows, s)).transpose()?;
-        Ok((model, z))
-    }
-
-    fn classes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        cats_to_py(py, self.0.classes())
-    }
-
-    fn transform<'py>(
-        &self,
-        py: Python<'py>,
-        rows: &Bound<'_, PyAny>,
-        sparse: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        self.encode(py, &extract_rows(rows)?, sparse)
-    }
-
-    fn inverse<'py>(&self, py: Python<'py>, x: &Input) -> PyResult<Bound<'py, PyList>> {
-        let rows = py
-            .detach(|| self.0.inverse_transform(x.view()))
-            .map_err(invalid)?;
-        let outer = PyList::empty(py);
-        for row in rows {
-            outer.append(cats_to_py(py, &row)?)?;
-        }
-        Ok(outer)
-    }
-}
-
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum OrdinalModel {
     Numeric(#[serde(with = "ordinal")] OrdinalEncoder<f64>),
     Mixed(#[serde(with = "ordinal")] OrdinalEncoder<CatVal>),
+    // A different tag lets old Mixed records retain strict order checks.
+    Declared(
+        #[serde(
+            serialize_with = "ordinal::serialize",
+            deserialize_with = "ordinal::declared"
+        )]
+        OrdinalEncoder<CatVal>,
+    ),
 }
 
 #[pyclass(frozen, module = "sklearn_rust._native")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct OrdinalEnc(OrdinalModel);
-
-// The enum tag selects the same missing predicate for learning and
-// restoration. Only the vocabulary and two codes belong in the record.
-mod ordinal {
-    use super::{Array2, CatVal, OrdinalEncoder};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub(super) trait Key: PartialOrd + Clone {
-        fn missing(&self) -> bool;
-        fn valid(&self) -> bool {
-            true
-        }
-    }
-
-    impl Key for f64 {
-        fn missing(&self) -> bool {
-            self.is_nan()
-        }
-        fn valid(&self) -> bool {
-            !self.is_infinite()
-        }
-    }
-
-    impl Key for CatVal {
-        fn missing(&self) -> bool {
-            matches!(self, CatVal::Nan)
-        }
-    }
-
-    fn configure<T: Key>(
-        model: OrdinalEncoder<T>,
-        unknown: Option<f64>,
-    ) -> sklearn_rust::Result<OrdinalEncoder<T>> {
-        match unknown {
-            Some(v) => model.with_unknown_value(v),
-            None => Ok(model),
-        }
-    }
-
-    pub(super) fn fit<T: Key>(
-        table: &Array2<T>,
-        missing: f64,
-        unknown: Option<f64>,
-    ) -> sklearn_rust::Result<OrdinalEncoder<T>> {
-        configure(
-            OrdinalEncoder::fit_with_missing(table, T::missing, missing)?,
-            unknown,
-        )
-    }
-
-    pub(super) fn serialize<T: Key + Serialize, S: Serializer>(
-        model: &OrdinalEncoder<T>,
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        let (unknown, missing) = model.codes();
-        let missing = missing.ok_or_else(|| serde::ser::Error::custom("missing ordinal policy"))?;
-        (model.categories().collect::<Vec<_>>(), unknown, missing).serialize(s)
-    }
-
-    pub(super) fn deserialize<'de, T: Key + Deserialize<'de>, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<OrdinalEncoder<T>, D::Error> {
-        use serde::de::Error;
-        let (columns, unknown, missing): (Vec<Vec<T>>, Option<f64>, f64) =
-            Deserialize::deserialize(d)?;
-        if columns.iter().flatten().any(|v| !v.valid())
-            || !(missing.is_nan() || missing.fract() == 0.)
-        {
-            return Err(D::Error::custom(
-                "invalid ordinal categories or missing code",
-            ));
-        }
-        let model = OrdinalEncoder::from_categories_with_missing(columns, T::missing, missing)
-            .map_err(D::Error::custom)?;
-        configure(model, unknown).map_err(D::Error::custom)
-    }
-}
 
 fn numbers(x: X<'_>) -> PyResult<Matrix> {
     let table = x.as_array();
@@ -541,6 +496,10 @@ fn numeric_key(value: CatVal) -> f64 {
         CatVal::Nan => f64::NAN,
         CatVal::Int(i) if cmp_int_float(i.into(), i as f64) == Some(Ordering::Equal) => i as f64,
         CatVal::Upper(i) if cmp_int_float(i.into(), i as f64) == Some(Ordering::Equal) => i as f64,
+        CatVal::Wide(i) => i
+            .to_f64()
+            .filter(|&v| cmp_wide_float(&i, v) == Some(Ordering::Equal))
+            .unwrap_or(f64::INFINITY),
         _ => f64::INFINITY,
     }
 }
@@ -556,29 +515,85 @@ impl OrdinalEnc {
     }
 
     #[new]
+    #[pyo3(signature = (x, unknown_value, encoded_missing_value, categories=None, frequency=None, feature_names=None))]
     fn new(
         py: Python<'_>,
         x: &Bound<'_, PyAny>,
         unknown_value: Option<f64>,
         encoded_missing_value: f64,
+        categories: Option<&Bound<'_, PyList>>,
+        frequency: Option<Frequency>,
+        feature_names: Option<&Bound<'_, PyList>>,
     ) -> PyResult<Self> {
         let model = if let Ok(array) = x.extract::<X<'_>>() {
             let table = numbers(array)?;
-            py.detach(|| ordinal::fit(&table, encoded_missing_value, unknown_value))
-                .map(OrdinalModel::Numeric)
+            let opts = options(
+                categories.map(|cols| cols.extract()).transpose()?,
+                frequency,
+            )?;
+            let m = ordinal::fit(
+                py,
+                &table,
+                encoded_missing_value,
+                unknown_value,
+                opts,
+                feature_names,
+            )?;
+            if m.has_custom_order() {
+                return Err(invalid(
+                    "Unsorted categories are not supported for numerical categories",
+                ));
+            }
+            OrdinalModel::Numeric(m)
         } else {
             let table = extract_table(x)?;
-            py.detach(|| ordinal::fit(&table, encoded_missing_value, unknown_value))
-                .map(OrdinalModel::Mixed)
+            let opts = options(categories.map(declared_columns).transpose()?, frequency)?;
+            let m = ordinal::fit(
+                py,
+                &table,
+                encoded_missing_value,
+                unknown_value,
+                opts,
+                feature_names,
+            )?;
+            if m.has_custom_order() {
+                OrdinalModel::Declared(m)
+            } else {
+                OrdinalModel::Mixed(m)
+            }
         };
-        model.map(Self).map_err(invalid)
+        Ok(Self(model))
     }
 
     fn has_missing(&self) -> bool {
         match &self.0 {
             OrdinalModel::Numeric(m) => m.has_missing(),
-            OrdinalModel::Mixed(m) => m.has_missing(),
+            OrdinalModel::Mixed(m) | OrdinalModel::Declared(m) => m.has_missing(),
         }
+    }
+
+    fn missing_indices(&self) -> Vec<usize> {
+        match &self.0 {
+            OrdinalModel::Numeric(m) => m.missing_features().map(|(j, _)| j).collect(),
+            OrdinalModel::Mixed(m) | OrdinalModel::Declared(m) => {
+                m.missing_features().map(|(j, _)| j).collect()
+            }
+        }
+    }
+
+    fn has_infrequent(&self) -> bool {
+        match &self.0 {
+            OrdinalModel::Numeric(m) => m.has_infrequent(),
+            OrdinalModel::Mixed(m) | OrdinalModel::Declared(m) => m.has_infrequent(),
+        }
+    }
+
+    fn infrequent_indices<'py>(&self, py: Python<'py>) -> Vec<Option<Bound<'py, PyArray1<usize>>>> {
+        let indices = match &self.0 {
+            OrdinalModel::Numeric(m) => m.infrequent_indices(),
+            OrdinalModel::Mixed(m) | OrdinalModel::Declared(m) => m.infrequent_indices(),
+        };
+        positions(py, indices)
     }
 
     fn categories<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -589,7 +604,7 @@ impl OrdinalEnc {
                     outer.append(col.to_pyarray(py))?;
                 }
             }
-            OrdinalModel::Mixed(m) => {
+            OrdinalModel::Mixed(m) | OrdinalModel::Declared(m) => {
                 for col in m.categories() {
                     outer.append(cats_to_py(py, col)?)?;
                 }
@@ -611,7 +626,7 @@ impl OrdinalEnc {
                 };
                 py.detach(|| m.transform_owned(table))
             }
-            OrdinalModel::Mixed(m) => {
+            OrdinalModel::Mixed(m) | OrdinalModel::Declared(m) => {
                 let table = extract_table(x)?;
                 py.detach(|| m.transform(&table))
             }
@@ -623,6 +638,10 @@ impl OrdinalEnc {
     fn inverse<'py>(&self, py: Python<'py>, z: X<'_>) -> PyResult<Bound<'py, PyList>> {
         let z = z.as_array().to_owned();
         match &self.0 {
+            OrdinalModel::Numeric(m) if m.has_infrequent() => {
+                let decoded = py.detach(|| m.inverse_categories(&z)).map_err(invalid)?;
+                decoded_to_py(py, &decoded, |v| Ok(v.into_pyobject(py)?.into_any()))
+            }
             OrdinalModel::Numeric(m) => {
                 let decoded = py.detach(|| m.inverse_transform(&z)).map_err(invalid)?;
                 let outer = PyList::empty(py);
@@ -631,9 +650,9 @@ impl OrdinalEnc {
                 }
                 Ok(outer)
             }
-            OrdinalModel::Mixed(m) => {
-                let decoded = py.detach(|| m.inverse_transform(&z)).map_err(invalid)?;
-                opt_table_to_py(py, decoded)
+            OrdinalModel::Mixed(m) | OrdinalModel::Declared(m) => {
+                let decoded = py.detach(|| m.inverse_categories(&z)).map_err(invalid)?;
+                decoded_to_py(py, &decoded, |v| cat_to_py(py, v))
             }
         }
     }
@@ -641,7 +660,95 @@ impl OrdinalEnc {
 
 #[pyclass(frozen, module = "sklearn_rust._native")]
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct OneHotEnc(OneHotEncoder<CatVal>);
+pub struct OneHotEnc(#[serde(deserialize_with = "restore_one_hot")] OneHotEncoder<CatVal>);
+
+type Indicators<'py> = (Bound<'py, PyAny>, Vec<usize>, Vec<usize>);
+type Recovered<'py> = (Bound<'py, PyList>, Bound<'py, PyArray2<bool>>);
+
+fn check_drops(py: Python<'_>, model: &OneHotEncoder<CatVal>, values: &[CatVal]) -> PyResult<()> {
+    if values.len() != model.categories().count() {
+        return Err(invalid(
+            "`drop` should have length equal to the number of features",
+        ));
+    }
+    for (j, v) in values.iter().enumerate() {
+        match model.category(j, v).map_err(invalid)? {
+            DecodedCategory::Value(_) => (),
+            DecodedCategory::Infrequent => {
+                return Err(PyValueError::new_err(format!(
+                    "Unable to drop category {} from feature {j} because it is infrequent",
+                    cat_to_py(py, v)?.repr()?
+                )));
+            }
+            DecodedCategory::Unknown => {
+                return Err(PyValueError::new_err(format!(
+                    "Drop category {} was not found in feature {j}",
+                    cat_to_py(py, v)?.repr()?
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Look for the offending values only on the error path. A successful sparse
+// transform still needs only one membership lookup per cell.
+fn transform_error(
+    py: Python<'_>,
+    model: &OneHotEncoder<CatVal>,
+    table: &Array2<CatVal>,
+    error: sklearn_rust::Error,
+) -> PyErr {
+    if error == "Found unknown categories during transform" {
+        for (j, column) in table.columns().into_iter().enumerate() {
+            for value in column {
+                if matches!(model.category(j, value), Ok(DecodedCategory::Unknown))
+                    && let Ok(label) = cat_to_py(py, value).and_then(|v| v.repr())
+                {
+                    return PyValueError::new_err(format!(
+                        "Found unknown categories [{label}] in column {j} during transform"
+                    ));
+                }
+            }
+        }
+    }
+    invalid(error)
+}
+
+fn restore_one_hot<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<OneHotEncoder<CatVal>, D::Error> {
+    let model: OneHotEncoder<CatVal> = serde::Deserialize::deserialize(d)?;
+    for column in model.categories() {
+        check_nan_last(column).map_err(serde::de::Error::custom)?;
+    }
+    Ok(model)
+}
+
+fn inverse_error(model: &OneHotEncoder<CatVal>, z: &Input, error: sklearn_rust::Error) -> PyErr {
+    // The regular decoder visits each nonzero once. Seek into individual
+    // blocks only for a rejected inverse and bound the diagnostic size.
+    if error == "empty indicator block" && model.options() == (DropCategory::None, false) {
+        for j in 0..model.categories().count() {
+            let Ok(mut rows) = model.empty_indicator_rows(z.view(), j) else {
+                break;
+            };
+            let sample = rows
+                .by_ref()
+                .take(10)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>();
+            if !sample.is_empty() {
+                let more = if rows.next().is_some() { " …" } else { "" };
+                return PyValueError::new_err(format!(
+                    "Samples [{}{more}] can not be inverted when drop=None and handle_unknown='error' because they contain all zeros in feature {j}",
+                    sample.join(" ")
+                ));
+            }
+        }
+    }
+    invalid(error)
+}
 
 #[pymethods]
 impl OneHotEnc {
@@ -657,23 +764,53 @@ impl OneHotEnc {
         self.0.drop_indices()
     }
 
+    fn infrequent_indices<'py>(&self, py: Python<'py>) -> Vec<Option<Bound<'py, PyArray1<usize>>>> {
+        positions(py, self.0.infrequent_indices())
+    }
+
     #[new]
+    #[pyo3(signature = (x, drop, ignore_unknown, categories=None, frequency=None, route_unknown=false))]
     fn new(
         py: Python<'_>,
         x: &Bound<'_, PyAny>,
-        drop: Option<&str>,
+        drop: Option<&Bound<'_, PyAny>>,
         ignore_unknown: bool,
+        categories: Option<&Bound<'_, PyList>>,
+        frequency: Option<Frequency>,
+        route_unknown: bool,
     ) -> PyResult<Self> {
-        let drop = match drop {
-            None => DropCategory::None,
-            Some("first") => DropCategory::First,
-            Some("if_binary") => DropCategory::IfBinary,
-            Some(_) => return Err(invalid("expected None, 'first', or 'if_binary'")),
+        let (drop, manual) = match drop {
+            None => (DropCategory::None, None),
+            Some(values) if values.is_instance_of::<PyList>() => (
+                DropCategory::None,
+                Some(extract_seq(values.cast::<PyList>()?)?),
+            ),
+            Some(name) if name.eq("first")? => (DropCategory::First, None),
+            Some(name) if name.eq("if_binary")? => (DropCategory::IfBinary, None),
+            Some(_) => {
+                return Err(invalid(
+                    "expected None, 'first', 'if_binary' or one value per field",
+                ));
+            }
+        };
+        let policy = match (ignore_unknown, route_unknown) {
+            (false, _) => UnknownCategory::Error,
+            (true, true) => UnknownCategory::InfrequentIfExist,
+            (true, false) => UnknownCategory::Ignore,
         };
         let table = extract_table(x)?;
-        py.detach(|| OneHotEncoder::fit_with_options(&table, drop, ignore_unknown))
-            .map(Self)
-            .map_err(invalid)
+        let opts = options(categories.map(declared_columns).transpose()?, frequency)?;
+        let model = py
+            .detach(|| opts.fit_one_hot(&table, drop, policy))
+            .map_err(invalid)?;
+        if let Some(values) = manual {
+            check_drops(py, &model, &values)?;
+            return model
+                .with_dropped_categories(&values)
+                .map(Self)
+                .map_err(invalid);
+        }
+        Ok(Self(model))
     }
 
     fn categories<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -693,22 +830,56 @@ impl OneHotEnc {
         py: Python<'py>,
         x: &Bound<'_, PyAny>,
         sparse: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
+        warn: bool,
+    ) -> PyResult<Indicators<'py>> {
         let table = extract_table(x)?;
-        if sparse {
+        let (drop, ignore) = self.0.options();
+        let report = ignore && (warn || drop != DropCategory::None);
+        let mut seen = vec![false; if report { table.ncols() } else { 0 }];
+        let mark = |j: usize| {
+            if report {
+                seen[j] = true;
+            }
+        };
+        let result = if sparse {
             let z = py
-                .detach(|| self.0.transform_sparse(&table))
-                .map_err(invalid)?;
-            return output(py, z, true);
-        }
-        let z = py.detach(|| self.0.transform(&table)).map_err(invalid)?;
-        Ok(z.into_pyarray(py).into_any())
+                .detach(|| self.0.transform_sparse_with_unknowns(&table, mark))
+                .map_err(|err| transform_error(py, &self.0, &table, err))?;
+            output(py, z, true)?
+        } else {
+            let z = py
+                .detach(|| self.0.transform_with_unknowns(&table, mark))
+                .map_err(|err| transform_error(py, &self.0, &table, err))?;
+            z.into_pyarray(py).into_any()
+        };
+        let columns: Vec<_> = seen
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.then_some(i))
+            .collect();
+        let pooled = columns
+            .iter()
+            .copied()
+            .filter(|&j| self.0.maps_unknown_to_infrequent(j))
+            .collect();
+        Ok((result, columns, pooled))
     }
 
     fn inverse<'py>(&self, py: Python<'py>, z: &Input) -> PyResult<Bound<'py, PyList>> {
+        let decoded = py.detach(|| {
+            self.0
+                .inverse_categories(z.view())
+                .map_err(|e| inverse_error(&self.0, z, e))
+        })?;
+        decoded_to_py(py, &decoded, |v| cat_to_py(py, v))
+    }
+
+    fn recover<'py>(&self, py: Python<'py>, z: &Input) -> PyResult<Recovered<'py>> {
         let decoded = py
-            .detach(|| self.0.inverse_transform(z.view()))
+            .detach(|| self.0.recover_categories(z.view()))
             .map_err(invalid)?;
-        opt_table_to_py(py, decoded)
+        let lost = decoded.mapv(|value| !matches!(value, DecodedCategory::Value(_)));
+        let values = decoded_to_py(py, &decoded, |v| cat_to_py(py, v))?;
+        Ok((values, lost.into_pyarray(py)))
     }
 }

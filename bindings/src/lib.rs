@@ -1,13 +1,14 @@
 //! Copy potentially strided Python inputs once before detaching from the interpreter.
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, ToPyArray};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use sklearn_rust::{
     cluster::DBSCAN,
     linear_model::{ElasticNet, LinearModel, RidgeStats},
-    naive_bayes::GaussianNB,
+    naive_bayes::{GaussianBatch, GaussianNB},
     neighbors::KernelDensity,
-    preprocessing::StandardScaler,
+    svm::{LinearOptions, LinearSVR, LinearSVRFit},
 };
+use standard::Scale;
 
 mod active;
 mod baselines;
@@ -33,7 +34,10 @@ mod gaussian_process;
 mod glm;
 mod hierarchy;
 mod histogram;
+mod isolation;
 mod isotonic;
+mod kernel_svc;
+mod kernel_svr;
 mod kernels;
 mod latent;
 mod logistic;
@@ -49,6 +53,7 @@ mod neighbors;
 #[cfg(feature = "full")]
 mod neural;
 mod nonnegative;
+mod one_class;
 mod random_projection;
 mod rbm;
 mod reachability;
@@ -57,6 +62,7 @@ mod robust;
 mod selection;
 mod semi_supervised;
 mod spectral;
+mod standard;
 mod state;
 mod stochastic;
 #[cfg(feature = "full")]
@@ -65,6 +71,7 @@ mod target;
 mod topics;
 mod transforms;
 mod tree;
+mod tree_embedding;
 
 type X<'a> = PyReadonlyArray2<'a, f64>;
 type Y<'a> = PyReadonlyArray1<'a, f64>;
@@ -72,60 +79,6 @@ type Classes<'a> = PyReadonlyArray1<'a, usize>;
 
 fn invalid(reason: &'static str) -> PyErr {
     PyValueError::new_err(reason)
-}
-
-#[pyclass(module = "sklearn_rust._native")]
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Scale(StandardScaler);
-#[pymethods]
-impl Scale {
-    fn __deepcopy__(&self, py: Python<'_>, _memo: &Bound<'_, PyAny>) -> Self {
-        py.detach(|| Self(self.0.clone()))
-    }
-
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<state::Reduction<'py>> {
-        state::reduce(py, self)
-    }
-
-    #[new]
-    fn new(py: Python<'_>, x: X<'_>) -> PyResult<Self> {
-        let x = x.as_array().to_owned();
-        py.detach(|| StandardScaler::fit(&x))
-            .map(Self)
-            .map_err(invalid)
-    }
-    fn update(&mut self, py: Python<'_>, x: X<'_>) -> PyResult<()> {
-        let x = x.as_array().to_owned();
-        py.detach(|| self.0.partial_fit(&x)).map_err(invalid)
-    }
-    fn transform<'py>(&self, py: Python<'py>, x: X<'_>) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let mut x = x.as_array().to_owned();
-        py.detach(|| self.0.transform_inplace(&mut x))
-            .map_err(invalid)?;
-        Ok(x.into_pyarray(py))
-    }
-    fn inverse_transform<'py>(
-        &self,
-        py: Python<'py>,
-        x: X<'_>,
-    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let mut x = x.as_array().to_owned();
-        py.detach(|| self.0.inverse_transform_inplace(&mut x))
-            .map_err(invalid)?;
-        Ok(x.into_pyarray(py))
-    }
-    fn count(&self) -> usize {
-        self.0.count()
-    }
-    fn mean(&self) -> Vec<f64> {
-        self.0.mean().to_vec()
-    }
-    fn scale(&self) -> Vec<f64> {
-        self.0.scale().to_vec()
-    }
-    fn variance(&self) -> Vec<f64> {
-        self.0.variance().to_vec()
-    }
 }
 
 #[pyclass(module = "sklearn_rust._native")]
@@ -214,6 +167,60 @@ impl Linear {
             .map_err(invalid)?;
         Ok((Self(fit.model), fit.n_iter, fit.dual_gap, fit.converged))
     }
+    #[staticmethod]
+    fn svr(
+        py: Python<'_>,
+        x: &features::Input,
+        y: Y<'_>,
+        loss: (f64, f64, bool),
+        solver: (bool, f64, f64, usize),
+        weights: Option<Y<'_>>,
+    ) -> PyResult<(Self, usize, f64, bool)> {
+        let (c, epsilon, squared) = loss;
+        let (fit_intercept, intercept_scaling, tol, max_iter) = solver;
+        let cfg = LinearSVR {
+            epsilon,
+            squared,
+            options: LinearOptions {
+                c,
+                fit_intercept,
+                intercept_scaling,
+                tol,
+                max_iter,
+                ..Default::default()
+            },
+        };
+        let y = y.as_array().to_owned();
+        let w = weights.map(|w| w.as_array().to_owned());
+        let fit = py
+            .detach(|| match w {
+                Some(w) => cfg.fit_with_sample_weight(x.view(), &y, &w),
+                None => cfg.fit(x.view(), &y),
+            })
+            .map_err(invalid)?;
+        // Prediction needs the primal line, not one dual variable per training row.
+        let model = LinearModel {
+            coef: fit.coef,
+            intercept: fit.intercept,
+        };
+        let status = fit.status;
+        Ok((
+            Self(model),
+            status.n_iter,
+            status.violation,
+            status.converged,
+        ))
+    }
+    fn predict_svr<'py>(
+        &self,
+        py: Python<'py>,
+        x: &features::Input,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        Ok(py
+            .detach(|| LinearSVRFit::predict_primal(x.view(), &self.0.coef, self.0.intercept))
+            .map_err(invalid)?
+            .into_pyarray(py))
+    }
     fn predict<'py>(
         &self,
         py: Python<'py>,
@@ -224,8 +231,8 @@ impl Linear {
             .map_err(invalid)?
             .into_pyarray(py))
     }
-    fn parameters(&self) -> (Vec<f64>, f64) {
-        (self.0.coef.to_vec(), self.0.intercept)
+    fn parameters<'py>(&self, py: Python<'py>) -> (Bound<'py, PyArray1<f64>>, f64) {
+        (self.0.coef.to_pyarray(py), self.0.intercept)
     }
 }
 
@@ -263,36 +270,125 @@ impl Bayes {
             .map_err(invalid)?
             .into_pyarray(py))
     }
+    fn as_batch(&self, py: Python<'_>, classes: usize) -> PyResult<BatchBayes> {
+        py.detach(|| GaussianBatch::from_stream(&self.0, classes))
+            .map(BatchBayes)
+            .map_err(invalid)
+    }
+}
+
+// Preserve the Bayes type and its version-one record used by v0.3.0.
+#[pyclass(module = "sklearn_rust._native")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BatchBayes(GaussianBatch);
+#[pymethods]
+impl BatchBayes {
+    fn __deepcopy__(&self, py: Python<'_>, _memo: &Bound<'_, PyAny>) -> Self {
+        py.detach(|| Self(self.0.clone()))
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<state::Reduction<'py>> {
+        state::reduce(py, self)
+    }
+
+    #[new]
+    fn new(
+        py: Python<'_>,
+        x: X<'_>,
+        y: Classes<'_>,
+        classes: usize,
+        smoothing: f64,
+        priors: Option<Y<'_>>,
+        weights: Option<Y<'_>>,
+    ) -> PyResult<Self> {
+        let (x, y) = (x.as_array().to_owned(), y.as_array().to_owned());
+        let priors = priors.map(|p| p.as_array().to_owned());
+        let weights = weights.map(|w| w.as_array().to_owned());
+        py.detach(|| GaussianBatch::fit(&x, &y, classes, priors, smoothing, weights.as_ref()))
+            .map(Self)
+            .map_err(invalid)
+    }
+    fn update(
+        &mut self,
+        py: Python<'_>,
+        x: X<'_>,
+        y: Classes<'_>,
+        smoothing: f64,
+        weights: Option<Y<'_>>,
+    ) -> PyResult<()> {
+        let (x, y) = (x.as_array().to_owned(), y.as_array().to_owned());
+        let weights = weights.map(|w| w.as_array().to_owned());
+        py.detach(|| self.0.partial_fit(&x, &y, smoothing, weights.as_ref()))
+            .map_err(invalid)
+    }
+    fn class_count(&self) -> Vec<f64> {
+        self.0.class_count().to_vec()
+    }
+    fn class_prior<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.0.class_prior().into_pyarray(py)
+    }
+    fn mean<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.0.mean().clone().into_pyarray(py)
+    }
+    fn variance<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray2<f64>> {
+        self.0.variance().clone().into_pyarray(py)
+    }
+    fn epsilon(&self) -> f64 {
+        self.0.epsilon()
+    }
+    fn probabilities<'py>(
+        &self,
+        py: Python<'py>,
+        x: X<'_>,
+        log: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let x = x.as_array().to_owned();
+        Ok(py
+            .detach(|| {
+                if log {
+                    self.0.predict_log_proba(&x)
+                } else {
+                    self.0.predict_proba(&x)
+                }
+            })
+            .map_err(invalid)?
+            .into_pyarray(py))
+    }
+    fn joint_log_proba<'py>(
+        &self,
+        py: Python<'py>,
+        x: X<'_>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let x = x.as_array().to_owned();
+        Ok(py
+            .detach(|| self.0.predict_joint_log_proba(&x))
+            .map_err(invalid)?
+            .into_pyarray(py))
+    }
 }
 
 type DensityPartition<'py> = (
     Bound<'py, PyArray1<isize>>,
     Bound<'py, PyArray1<usize>>,
-    Bound<'py, PyArray2<f64>>,
     usize,
 );
 
 #[pyfunction]
 fn dbscan<'py>(
     py: Python<'py>,
-    x: X<'_>,
+    x: &features::Input,
     eps: f64,
     min_samples: usize,
     weights: Option<Y<'_>>,
 ) -> PyResult<DensityPartition<'py>> {
-    let x = x.as_array().to_owned();
     let weights = weights.map(|v| v.as_array().to_owned());
     let cfg = DBSCAN { eps, min_samples };
     let fit = py
-        .detach(|| match weights {
-            Some(ref w) => cfg.fit_with_sample_weight(&x, w),
-            None => cfg.fit(&x),
-        })
+        .detach(|| cfg.partition(x.view(), weights.as_ref()))
         .map_err(invalid)?;
     Ok((
         fit.labels.into_pyarray(py),
         fit.core_sample_indices.into_pyarray(py),
-        fit.components.into_pyarray(py),
         fit.n_clusters,
     ))
 }
@@ -346,7 +442,14 @@ fn hard_vote_indices<'py>(
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(state::_restore_fitted, m)?)?;
     m.add_function(wrap_pyfunction!(hard_vote_indices, m)?)?;
-    m.add_function(wrap_pyfunction!(metrics::classification_score, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::accuracy, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::top_k, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::matthews, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::kappa, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::class_prf, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::probability_score, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::ranking_score, m)?)?;
+    m.add_function(wrap_pyfunction!(metrics::threshold_counts, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::regression_score, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::tweedie, m)?)?;
     m.add_class::<Scale>()?;
@@ -384,18 +487,23 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<features::MissingInput>()?;
     m.add_class::<features::Vocabulary>()?;
     m.add_class::<features::Tfidf>()?;
+    m.add_class::<features::TfidfPostings>()?;
     m.add_class::<features::DictVec>()?;
     m.add_function(wrap_pyfunction!(features::hash_features, m)?)?;
-    m.add_function(wrap_pyfunction!(features::hash_text, m)?)?;
+    m.add_class::<features::TextWindows>()?;
     m.add_function(wrap_pyfunction!(features::extract_patches, m)?)?;
     m.add_class::<random_projection::RandomAxes>()?;
     m.add_function(wrap_pyfunction!(random_projection::jl_dimension, m)?)?;
     m.add_class::<kernels::FeatureMap>()?;
+    m.add_class::<kernels::Landmarks>()?;
     m.add_class::<kernels::DualRidge>()?;
     m.add_class::<kernels::KernelAxes>()?;
+    m.add_class::<one_class::OneClass>()?;
+    m.add_class::<kernel_svc::KernelSvc>()?;
+    m.add_class::<kernel_svr::KernelSvr>()?;
     m.add_function(wrap_pyfunction!(kernels::pairwise, m)?)?;
-    m.add_class::<baselines::Prior>()?;
-    m.add_class::<baselines::Constant>()?;
+    m.add_function(wrap_pyfunction!(baselines::dummy_priors, m)?)?;
+    m.add_function(wrap_pyfunction!(baselines::dummy_constant, m)?)?;
     m.add_class::<transforms::Scaler>()?;
     m.add_class::<transforms::Impute>()?;
     m.add_class::<transforms::Chain>()?;
@@ -429,6 +537,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<logistic::Logit>()?;
     m.add_class::<stochastic::Online>()?;
     m.add_class::<Bayes>()?;
+    m.add_class::<BatchBayes>()?;
     m.add_class::<naive_bayes::Discrete>()?;
     m.add_class::<naive_bayes::Categories>()?;
     m.add_class::<centroid::Centroids>()?;
@@ -447,7 +556,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(modes::estimate_bandwidth, m)?)?;
     m.add_function(wrap_pyfunction!(modes::bin_seeds, m)?)?;
     m.add_class::<tree::Branches>()?;
+    m.add_class::<tree_embedding::TreeEmbedding>()?;
     m.add_class::<forest::Grove>()?;
+    m.add_class::<isolation::Isolation>()?;
     m.add_class::<boosting::Boost>()?;
     m.add_class::<histogram::HistBoost>()?;
     m.add_function(wrap_pyfunction!(dbscan, m)?)?;
@@ -464,19 +575,13 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "full")]
     {
         m.add_class::<svm::FerroSvc>()?;
-        m.add_class::<svm::FerroSvr>()?;
-        m.add_class::<svm::FerroLinearSvc>()?;
-        m.add_class::<svm::FerroLinearSvr>()?;
+        m.add_function(wrap_pyfunction!(svm::ferro_linear_svc, m)?)?;
         m.add_class::<svm::FerroNuSvc>()?;
-        m.add_class::<svm::FerroNuSvr>()?;
-        m.add_class::<svm::FerroOneClassSvm>()?;
         m.add_class::<mixture::FerroGmm>()?;
         m.add_class::<mixture::FerroBayesianGmm>()?;
         m.add_class::<neural::FerroMlpClassifier>()?;
         m.add_class::<neural::FerroMlpRegressor>()?;
         m.add_class::<neural::FerroRbm>()?;
-        m.add_class::<ferro_tree::FerroIsolationForest>()?;
-        m.add_class::<ferro_tree::FerroRandomTreesEmbedding>()?;
         m.add_class::<ferro_tree::FerroAdaBoostClassifier>()?;
         m.add_class::<ferro_tree::FerroAdaBoostRegressor>()?;
         m.add_class::<ferro_tree::FerroBaggingClassifier>()?;

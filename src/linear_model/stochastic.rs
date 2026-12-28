@@ -1,8 +1,11 @@
 //! Stochastic gradients on dense or compressed sparse rows. `fit` runs
 //! multiple epochs; `partial_fit` runs one and retains the learning clock.
+//! A negative sample weight reverses that row's loss step, not the penalty
+//! or the one-class offset drift. A batch must have at least one nonzero
+//! weight. Opposite steps can use different gradients even on identical rows.
 use super::{LinearModel, SolverStop};
 use crate::{
-    Array1, Axis, Labels, Matrix, Result, Vector,
+    Array1, Axis, Labels, Matrix, Result, Vector, array_all,
     csr::Features,
     mt19937::Mt19937,
     sample_weight::{self, Rules},
@@ -100,7 +103,7 @@ impl Default for SgdOptions {
 
 fn validate(x: Features<'_>, w: Option<&Vector>) -> Result<()> {
     x.validate(|_| true)?;
-    sample_weight::check(w, x.shape().0, Rules::POSITIVE)?;
+    sample_weight::check(w, x.shape().0, Rules::SIGNED)?;
     Ok(())
 }
 
@@ -220,7 +223,7 @@ impl SGDRegressor {
     ) -> Result<SgdRegressorFit> {
         validate(x, w)?;
         self.options.validate(self.loss, false)?;
-        if y.len() != x.shape().0 || y.iter().any(|v| !v.is_finite()) {
+        if y.len() != x.shape().0 || !array_all(y.view(), f64::is_finite) {
             return Err("expected one finite response per sample");
         }
         let solver = Solver {

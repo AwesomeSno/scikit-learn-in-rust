@@ -50,6 +50,37 @@ theorem extrema_resume_gap (q a u : Int) (query : 0 < q)
     ite_eq_right (Int.ne_of_gt reading), ite_eq_right (Int.ne_of_gt positive)]
   exact ⟨rfl, Int.mul_lt_mul_of_pos_left inside query⟩
 
+-- In the layout study the training grid uses even ticks, the held-out
+-- grid odd ones. Changing the origin or positive unit preserves separation.
+-- A constant column has training tick zero and uses a unit divisor.
+theorem extrema_disjoint_ticks (origin unit a b : Int) (positive : 0 < unit) :
+    origin + unit * (2*a) ≠ origin + unit * (2*b - 1023) := by
+  by_cases h : 2*a < 2*b - 1023
+  · have := Int.mul_lt_mul_of_pos_left h positive
+    omega
+  · have rev : 2*b - 1023 < 2*a := by omega
+    have := Int.mul_lt_mul_of_pos_left rev positive
+    omega
+
+-- Clear the positive training span b-a. Two different readings at or
+-- above b have distinct scaled values, but clipping maps both to hi.
+-- No inverse, even with access to the fitted model, can recover both.
+theorem clipping_loses_distance (a b lo hi x y : Int)
+    (span : a < b) (width : lo < hi) (above : b ≤ x) (distinct : x < y) :
+    let raw := fun t => lo * (b-a) + (t-a) * (hi-lo)
+    let clip := fun t => max (lo * (b-a)) (min (hi * (b-a)) (raw t))
+    raw x < raw y ∧ clip x = hi * (b-a) ∧ clip y = hi * (b-a) ∧
+      ¬ ∃ undo : Int → Int, undo (clip x) = x ∧ undo (clip y) = y := by
+  dsimp only
+  have lower := Int.mul_lt_mul_of_pos_right width (Int.sub_pos_of_lt span)
+  have upper := Int.mul_le_mul_of_nonneg_right above (Int.sub_nonneg_of_le (Int.le_of_lt width))
+  have step := Int.mul_lt_mul_of_pos_right distinct (Int.sub_pos_of_lt width)
+  have first : hi * (b-a) ≤ lo * (b-a) + (x-a) * (hi-lo) := by grind
+  have second : lo * (b-a) + (x-a) * (hi-lo) < lo * (b-a) + (y-a) * (hi-lo) := by grind
+  rw [Int.min_eq_left first, Int.min_eq_left (Int.le_trans first (Int.le_of_lt second)),
+      Int.max_eq_right (Int.le_of_lt lower)]
+  exact ⟨second, rfl, rfl, fun ⟨_, hx, hy⟩ => (Int.ne_of_lt distinct) (hx.symm.trans hy)⟩
+
 -- For GaussianNB, append x to n earlier observations with sum s and
 -- sum of squares q. The centered sum of squares was (n*q-s*s)/n.
 -- Updating it adds n/(n+1) times the squared gap to the old mean.
@@ -462,6 +493,17 @@ theorem forecast_partition (issued received cutoff : Nat) (causal : issued ≤ r
     (if cutoff < issued then 1 else 0) = 1 := by
   grind
 
+-- A failed weather request contributes one attempt, but no reading or
+-- label. Keep both horizon counts fixed. With 480 slots and an 80% floor,
+-- exactly when can skipping that request trigger another evaluation week?
+theorem coverage_cliff (other attempts short long : Nat) :
+    let enough := fun n : Nat =>
+      12 ≤ other + (if 4 * 480 ≤ 5 * n ∧ 12 ≤ short ∧ 12 ≤ long then 1 else 0)
+    (enough attempts ∧ ¬enough (attempts - 1)) ↔
+      other = 11 ∧ attempts = 384 ∧ 12 ≤ short ∧ 12 ≤ long := by
+  dsimp
+  split <;> split <;> omega
+
 -- On the same targets, comparing absolute-error totals is enough to
 -- minimize the prefix MAE. No statement here orders future errors.
 theorem prefix_selection (slow fast : List Int)
@@ -692,6 +734,32 @@ theorem mlp_class_target (left right : List Nat) (label : Nat)
   obtain ⟨sr, dr⟩ := skip right (by simp_all)
   simp [List.sum_append, sl, dl, sr, dr]
 
+-- None means no stored entry. Applying a pointwise rule only at the
+-- stored coordinates is valid for every sparse row exactly when f fixes
+-- zero. The one-cell empty row already forces the necessary condition.
+theorem sparse_row_map_iff {α β : Type} [Zero α] [Zero β] (f : α → β) :
+    (∀ row : List (Option α),
+      row.map (fun x => (x.map f).getD 0) =
+      row.map (fun x => f (x.getD 0))) ↔ f 0 = 0 := by
+  constructor
+  · intro h
+    simpa using (h [none]).symm
+  · intro h row
+    apply List.map_congr_left
+    intro x _
+    cases x <;> simp [h]
+
+-- In integer ticks, a threshold equal to zero is safe because the
+-- comparison is strict. A negative threshold makes every gap a one.
+theorem sparse_threshold (t : Int) :
+    let bit := fun x : Int => if x > t then 1 else 0
+    (∀ row : List (Option Int),
+      row.map (fun x => (x.map bit).getD 0) =
+      row.map (fun x => bit (x.getD 0))) ↔ 0 ≤ t := by
+  dsimp only
+  rw [sparse_row_map_iff]
+  split <;> omega
+
 -- CSR stores only xs. Each of z implicit zeros contributes -m to
 -- the residual sum and m² to the sum of squares. Include them without
 -- materializing the column. Multiplication by n clears the denominator.
@@ -739,6 +807,46 @@ theorem sparse_observation_count (stored : List (Option Int)) (rows : Nat)
       cases x <;> simp at * <;> omega
   dsimp
   omega
+
+-- After dropping NaNs and ordering the stored readings, split them at
+-- zero. Any requested rank in the expanded column can be read from
+-- the stored list or answered with zero. This also covers both ranks
+-- when interpolation straddles the start or end of the implicit run.
+theorem sparse_percentile_rank (neg rest : List Int) (zeros rank : Nat) :
+    (neg ++ (List.replicate zeros 0 ++ rest))[rank]? =
+      if rank < neg.length then (neg ++ rest)[rank]?
+      else if rank < neg.length + zeros then some 0
+      else (neg ++ rest)[rank - zeros]? := by
+  by_cases left : rank < neg.length
+  · simp [List.getElem?_append, left]
+  by_cases inside : rank < neg.length + zeros
+  · have h : rank - neg.length < zeros := by omega
+    simp [List.getElem?_append, left, inside, h]
+  · have h : ¬ rank - neg.length < zeros := by omega
+    have right : ¬ rank - zeros < neg.length := by omega
+    have shift : rank - neg.length - zeros = rank - zeros - neg.length := by omega
+    simp [List.getElem?_append, left, inside, h, right, shift]
+
+-- Impute a column with an arbitrary fill. Clearing both denominators
+-- shows exactly how its mean moves: each gap contributes the same
+-- residual. Explicit and implicit observed zeros both count toward n.
+theorem imputed_mean_gap (stored : List (Option Int)) (zeros : Nat) (fill : Int) :
+    let seen := stored.filterMap id
+    let n := (seen.length : Int) + zeros
+    let gaps := (stored.length : Int) - seen.length
+    n * (stored.map (fun x => x.getD fill)).sum -
+        ((stored.length : Int) + zeros) * seen.sum =
+      gaps * (n * fill - seen.sum) := by
+  have total : (stored.map (fun x => x.getD fill)).sum =
+      (stored.filterMap id).sum +
+        ((stored.length : Int) - (stored.filterMap id).length) * fill := by
+    induction stored with
+    | nil => simp
+    | cons x xs ih =>
+      cases x <;> simp at * <;> grind
+  dsimp
+  rw [total]
+  grind
 
 -- At cutoff zero, the measured variance must be positive AND the
 -- training column must contain distinct values. Even if the calculated

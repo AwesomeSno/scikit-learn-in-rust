@@ -1,6 +1,21 @@
 //! Each distinct score contributes one `[negatives, positives]` pair, whether
 //! obtained by sorting a batch or by counting integer levels as they arrive.
-use crate::Result;
+use crate::{Labels, Result, Vector};
+
+pub(super) fn auc_positive(actual: &Labels, scores: &Vector) -> Result<usize> {
+    if actual.is_empty() || scores.len() != actual.len() {
+        return Err("expected one score per nonempty observation");
+    }
+    let lo = *actual.iter().min().unwrap();
+    let hi = *actual.iter().max().unwrap();
+    if lo == hi || actual.iter().any(|&y| y != lo && y != hi) {
+        return Err("binary ROC AUC requires exactly two labels");
+    }
+    if scores.iter().any(|s| !s.is_finite()) {
+        return Err("ROC AUC requires finite scores");
+    }
+    Ok(hi)
+}
 
 pub(super) fn average_precision_from_counts(descending: impl Iterator<Item = [usize; 2]>) -> f64 {
     let (mut selected, mut hits) = (0, 0);
@@ -17,10 +32,7 @@ pub(super) fn average_precision_from_counts(descending: impl Iterator<Item = [us
     weighted_precision / hits.max(1) as f64
 }
 
-pub(super) fn roc_auc_from_counts(
-    rows: usize,
-    ascending: impl Iterator<Item = [usize; 2]>,
-) -> Result<f64> {
+pub(super) fn concordance(ascending: impl Iterator<Item = [usize; 2]>) -> (u128, usize) {
     // Twice the number of positive-negative pairs fits in u128 even when
     // the two class counts sum to usize::MAX on a 64-bit target.
     let (mut twice_wins, mut negatives) = (0_u128, 0_u128);
@@ -28,6 +40,15 @@ pub(super) fn roc_auc_from_counts(
         twice_wins += positives as u128 * (2 * negatives + ties as u128);
         negatives += ties as u128;
     }
+    (twice_wins, negatives as usize)
+}
+
+pub(super) fn roc_auc_from_counts(
+    rows: usize,
+    ascending: impl Iterator<Item = [usize; 2]>,
+) -> Result<f64> {
+    let (twice_wins, negatives) = concordance(ascending);
+    let negatives = negatives as u128;
     let positives = rows as u128 - negatives;
     if positives == 0 || negatives == 0 {
         return Err("binary ROC AUC requires exactly two labels");

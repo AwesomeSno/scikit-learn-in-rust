@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>BenchAtlas v9 · Benchmarks</title>
+<script>
+  // Preserve published case links, including the v9 findings ledger.
+  const target = new URL('./', location.href);
+  target.search = location.search;
+  target.searchParams.set('run', 'v9');
+  target.hash = location.hash;
+  location.replace(target);
+</script>
+<a href="./?run=v9">Open BenchAtlas v9 in Benchmarks →</a>
+</html>

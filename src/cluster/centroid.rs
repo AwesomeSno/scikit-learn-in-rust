@@ -10,6 +10,14 @@ use crate::{
 };
 use rayon::prelude::*;
 
+mod bounds;
+mod dense;
+pub use dense::DenseKMeansInput;
+#[cfg(target_os = "macos")]
+mod products;
+#[cfg(test)]
+mod study;
+
 #[derive(Clone, Debug, Default)]
 pub enum CentroidInit {
     /// Greedy weighted k-means++ with 2 + floor(log(k)) trials per center.
@@ -136,6 +144,9 @@ impl<'a> Batch<'a> {
         self.x.visit(self.row(i), |c, v| to[[j, c]] = v);
     }
     pub fn tolerance(self, tol: f64) -> Result<f64> {
+        self.tolerance_for_width(tol, self.x.shape().1)
+    }
+    fn tolerance_for_width(self, tol: f64, width: usize) -> Result<f64> {
         if !tol.is_finite() || tol < 0. {
             return Err("tolerance must be finite and nonnegative");
         }
@@ -157,7 +168,7 @@ impl<'a> Batch<'a> {
         for (m, c) in mean.iter().zip(count) {
             scatter += m * m * c * ((n as f64 - c) / n as f64);
         }
-        let threshold = scatter / n as f64 / p as f64 * tol;
+        let threshold = scatter / n as f64 / width as f64 * tol;
         if !threshold.is_finite() {
             return Err("variance overflow; rescale X");
         }
@@ -257,26 +268,41 @@ impl<'a> Batch<'a> {
             rows: vec![(0, 0.); self.len()],
             inertia: 0.,
         };
-        self.reassign(centers, &mut assigned)?;
+        self.reassign(centers, &mut assigned, None)?;
         Ok(assigned)
     }
 
-    // Compare labels before overwriting them. Lloyd needs only one row
-    // buffer, even when it takes many steps to reach a stable partition.
-    fn reassign(self, centers: &Matrix, assigned: &mut Assignments) -> Result<bool> {
-        let metric = Distances::new(self.x, centers)?;
-        let changed = assigned
-            .rows
-            .par_iter_mut()
-            .with_min_len(512)
-            .enumerate()
-            .map(|(i, pair)| {
-                let old = pair.0;
-                *pair = metric.nearest(self.row(i));
-                pair.0 != old
-            })
-            // Do not short-circuit: every distance is needed for the update.
-            .reduce(|| false, |a, b| a | b);
+    // Compare labels before overwriting them. Every row needs its exact
+    // new distance both for inertia and for possible empty-cluster repair.
+    fn reassign(
+        self,
+        centers: &Matrix,
+        assigned: &mut Assignments,
+        previous: Option<(&Matrix, &mut [f64])>,
+    ) -> Result<bool> {
+        let metric = Distances::for_search(self.x, centers, self.len())?;
+        let changed = match (previous, &metric.tiles, self.x) {
+            (Some((old, lower)), Some(tiles), Features::Dense(x)) => {
+                tiles.reassign(x, old, centers, &mut assigned.rows, lower)
+            }
+            (previous, _, _) => {
+                // A failed packing allocation must not leave stale bounds.
+                if let Some((_, lower)) = previous {
+                    lower.fill(0.);
+                }
+                assigned
+                    .rows
+                    .par_iter_mut()
+                    .with_min_len(512)
+                    .enumerate()
+                    .map(|(i, pair)| {
+                        let old = pair.0;
+                        *pair = metric.nearest(self.row(i));
+                        pair.0 != old
+                    })
+                    .reduce(|| false, |a, b| a | b)
+            }
+        };
         assigned.inertia = assigned
             .rows
             .iter()
@@ -296,8 +322,18 @@ impl<'a> Batch<'a> {
         max_iter: usize,
         threshold: f64,
     ) -> Result<(Matrix, Assignments, usize)> {
+        #[cfg(target_os = "macos")]
+        let (start, converged) = products::advance(self, &mut centers, max_iter, threshold);
+        #[cfg(not(target_os = "macos"))]
+        let (start, converged) = (0, false);
+        // Always compute final distances and inertia with the ordered scan.
+        // If a product step was inconclusive, resume at its input centers.
         let mut assigned = self.assign(&centers)?;
-        let mut iterations = 0;
+        if converged {
+            return Ok((centers, assigned, start));
+        }
+        let mut lower = None;
+        let mut iterations = start;
         let mut changed = true;
         while iterations < max_iter {
             iterations += 1;
@@ -306,8 +342,17 @@ impl<'a> Batch<'a> {
             }
             let (next, _) = self.update(&centers, &assigned, None)?;
             let moved = shift(&centers, &next);
+            // Early center moves are large. Skip the extra work altogether
+            // if the first two updates already stabilized the partition.
+            if iterations - start == 3 && iterations < max_iter {
+                lower = bounds::workspace(self, &centers);
+            }
+            changed = self.reassign(
+                &next,
+                &mut assigned,
+                lower.as_deref_mut().map(|v| (&centers, v)),
+            )?;
             centers = next;
-            changed = self.reassign(&centers, &mut assigned)?;
             if moved <= threshold {
                 break;
             }
@@ -324,20 +369,54 @@ impl<'a> Batch<'a> {
     ) -> Result<(Matrix, Vector)> {
         let k = centers.nrows();
         let mut mass = Vector::zeros(k);
-        for (i, &(j, _)) in assignments.rows.iter().enumerate() {
-            mass[j] += self.weight(i);
-        }
         let mut sums = Matrix::zeros(centers.dim());
-        if let Some(counts) = previous {
-            for (j, &old) in counts.iter().enumerate() {
-                if mass[j] > 0. {
-                    sums.row_mut(j).scaled_add(old, &centers.row(j));
+        let dense = match self.x {
+            Features::Dense(x) if x.ncols() >= 16 => x.as_slice(),
+            _ => None,
+        };
+        let p = centers.ncols();
+        if let Some(data) = dense
+            && self.ids.is_none()
+            && self.weights.is_none()
+            && previous.is_none()
+        {
+            // For an unweighted full batch, count and accumulate in one pass.
+            let dest = sums.as_slice_mut().unwrap();
+            for (&(j, _), row) in assignments.rows.iter().zip(data.chunks_exact(p)) {
+                mass[j] += 1.;
+                for (total, value) in dest[j * p..(j + 1) * p].iter_mut().zip(row) {
+                    *total += value;
                 }
             }
-        }
-        for (i, &(j, _)) in assignments.rows.iter().enumerate() {
-            let w = self.weight(i);
-            self.x.visit(self.row(i), |c, v| sums[[j, c]] += w * v);
+        } else {
+            for (i, &(j, _)) in assignments.rows.iter().enumerate() {
+                mass[j] += self.weight(i);
+            }
+            if let Some(counts) = previous {
+                for (j, &old) in counts.iter().enumerate() {
+                    if mass[j] > 0. {
+                        sums.row_mut(j).scaled_add(old, &centers.row(j));
+                    }
+                }
+            }
+            if let Some(data) = dense {
+                let dest = sums.as_slice_mut().unwrap();
+                for (i, &(j, _)) in assignments.rows.iter().enumerate() {
+                    let start = self.row(i) * p;
+                    let weight = self.weight(i);
+                    for (total, &value) in dest[j * p..(j + 1) * p]
+                        .iter_mut()
+                        .zip(&data[start..start + p])
+                    {
+                        *total += weight * value;
+                    }
+                }
+            } else {
+                for (i, &(j, _)) in assignments.rows.iter().enumerate() {
+                    let w = self.weight(i);
+                    self.x.visit(self.row(i), |c, v| sums[[j, c]] += w * v);
+                }
+            }
         }
         if previous.is_none() && mass.as_slice().unwrap().contains(&0.) {
             // Lloyd's empty-cluster repair moves the furthest observations.
@@ -412,12 +491,86 @@ fn closest(distances: impl Iterator<Item = f64>) -> (usize, f64) {
         })
 }
 
-// Cache the energy of each dense center. A CSR distance then needs only
-// the stored input coordinates, without a dense temporary per sample.
+// Keep several independent sums in flight per pass over a row, without
+// rounding every partial group up to another eight centers.
+enum Tiles {
+    Eight(Vec<[f64; 8]>),
+    Ten(Vec<[f64; 10]>),
+    Twelve(Vec<[f64; 12]>),
+}
+
+impl Tiles {
+    const MAX_VALUES: usize = (8 << 20) / size_of::<f64>();
+
+    fn new(centers: &Matrix) -> Option<Self> {
+        let k = centers.nrows();
+        // Prefer the original eight lanes when padding costs the same.
+        match [8, 10, 12]
+            .into_iter()
+            .min_by_key(|&n| k.next_multiple_of(n))?
+        {
+            8 => Self::pack(centers).map(Self::Eight),
+            10 => Self::pack(centers).map(Self::Ten),
+            _ => Self::pack(centers).map(Self::Twelve),
+        }
+    }
+
+    fn pack<const N: usize>(centers: &Matrix) -> Option<Vec<[f64; N]>> {
+        let (k, p) = centers.dim();
+        let len = k.div_ceil(N) * p;
+        if len > Self::MAX_VALUES / N {
+            return None;
+        }
+        let mut tiles = Vec::new();
+        tiles.try_reserve_exact(len).ok()?;
+        for first in (0..k).step_by(N) {
+            for j in 0..p {
+                // Padding duplicates the final center, so it cannot win a tie.
+                tiles.push(std::array::from_fn(|i| {
+                    centers[[(first + i).min(k - 1), j]]
+                }));
+            }
+        }
+        Some(tiles)
+    }
+
+    // Keep reduction outside the arithmetic kernel. Inlining it can make
+    // LLVM unpack and repack vector sums on every feature for non-powers of two.
+    #[inline(never)]
+    fn distances<const N: usize>(tile: &[[f64; N]], row: &[f64]) -> [f64; N] {
+        let mut sums = [0.; N];
+        // Vectorize across centers while retaining feature-order sums.
+        // Subtracting the coordinates first also preserves near ties.
+        for (&value, axis) in row.iter().zip(tile) {
+            for i in 0..N {
+                sums[i] += (value - axis[i]).powi(2);
+            }
+        }
+        sums
+    }
+
+    fn nearest(&self, row: &[f64]) -> (usize, f64) {
+        fn scan<const N: usize>(tiles: &[[f64; N]], row: &[f64]) -> (usize, f64) {
+            closest(
+                tiles
+                    .chunks_exact(row.len())
+                    .flat_map(|tile| Tiles::distances(tile, row)),
+            )
+        }
+        match self {
+            Self::Eight(tiles) => scan(tiles, row),
+            Self::Ten(tiles) => scan(tiles, row),
+            Self::Twelve(tiles) => scan(tiles, row),
+        }
+    }
+}
+
 pub(super) struct Distances<'a> {
     x: Features<'a>,
     centers: &'a Matrix,
+    // CSR distances need only the stored input coordinates.
     energy: Vec<(f64, usize)>,
+    tiles: Option<Tiles>,
 }
 
 impl<'a> Distances<'a> {
@@ -431,8 +584,30 @@ impl<'a> Distances<'a> {
                 .map(|row| (row.dot(&row), row.iter().filter(|&&v| v != 0.).count()))
                 .collect(),
         };
-        Ok(Self { x, centers, energy })
+        Ok(Self {
+            x,
+            centers,
+            energy,
+            tiles: None,
+        })
     }
+
+    fn for_search(x: Features<'a>, centers: &'a Matrix, rows: usize) -> Result<Self> {
+        let mut metric = Self::new(x, centers)?;
+        let (k, p) = centers.dim();
+        // Amortize packing over the row scan. Leave small or strided
+        // searches on the direct path.
+        if p >= 16
+            && k >= 4
+            && rows >= k.max(32)
+            && centers.is_standard_layout()
+            && matches!(x, Features::Dense(a) if a.is_standard_layout())
+        {
+            metric.tiles = Tiles::new(centers);
+        }
+        Ok(metric)
+    }
+
     fn nearest(&self, i: usize) -> (usize, f64) {
         if let Features::Dense(x) = self.x
             && let Some(data) = x.as_slice()
@@ -440,6 +615,9 @@ impl<'a> Distances<'a> {
         {
             let p = x.ncols();
             let row = &data[i * p..(i + 1) * p];
+            if let Some(tiles) = &self.tiles {
+                return tiles.nearest(row);
+            }
             // For spatial data, load the query coordinates once. Subtract
             // directly rather than cancelling squared norms at large offsets.
             return match row {
@@ -498,10 +676,15 @@ impl<'a> Distances<'a> {
 // Prediction needs no per-row distance storage. Keep the inertia overflow
 // check with a bounded number of partial sums merged in input order.
 pub(super) fn nearest_labels(x: Features<'_>, centers: &Matrix) -> Result<Labels> {
-    x.validate(|_| true)?;
-    let metric = Distances::new(x, centers)?;
+    // Every dense distance visits every coordinate. With finite centers, a
+    // NaN or infinity leaves the row's best distance at infinity. Let the
+    // inertia check catch it instead of reading the entire query twice.
+    if !matches!(x, Features::Dense(a) if !a.is_empty() && a.ncols() == centers.ncols()) {
+        x.validate(|_| true)?;
+    }
+    let metric = Distances::for_search(x, centers, x.shape().0)?;
     let mut labels = vec![0; x.shape().0];
-    let size = 1024.max(labels.len().div_ceil(64));
+    let size = prediction_partition(labels.len());
     let sums: Vec<f64> = labels
         .par_chunks_mut(size)
         .enumerate()
@@ -516,9 +699,64 @@ pub(super) fn nearest_labels(x: Features<'_>, centers: &Matrix) -> Result<Labels
         })
         .collect();
     if !sums.into_iter().sum::<f64>().is_finite() {
+        x.validate(|_| true)?;
         return Err("inertia overflow; rescale X or weights");
     }
     Ok(Labels::from_vec(labels))
+}
+
+fn prediction_partition(rows: usize) -> usize {
+    1024.max(rows.div_ceil(64))
+}
+
+/// Predict from a succession of owned, row-major dense blocks. Copy sizes
+/// may vary; the distance sums still follow the full query's partitions.
+pub struct DenseKMeansPrediction<'a> {
+    centers: &'a Matrix,
+    labels: Vec<usize>,
+    sums: Vec<f64>,
+    filled: usize,
+    partition: usize,
+}
+
+impl DenseKMeansPrediction<'_> {
+    pub fn push(&mut self, rows: &Matrix) -> Result<()> {
+        let count = rows.nrows();
+        if rows.is_empty() || !rows.is_standard_layout() || count > self.labels.len() - self.filled
+        {
+            return Err("invalid dense prediction block");
+        }
+        let end = self.filled + count;
+        let x = Features::Dense(rows);
+        let metric = Distances::for_search(x, self.centers, self.labels.len())?;
+        let mut distances = vec![0.; count];
+        self.labels[self.filled..end]
+            .par_iter_mut()
+            .zip(&mut distances)
+            .with_min_len(64)
+            .enumerate()
+            .for_each(|(i, (label, distance))| (*label, *distance) = metric.nearest(i));
+        // A block can overflow on finite data. Keep checking later blocks
+        // for nonfinite inputs before returning a whole-query overflow.
+        if distances.iter().any(|d| !d.is_finite()) {
+            x.validate(|_| true)?;
+        }
+        for (i, distance) in distances.into_iter().enumerate() {
+            self.sums[(self.filled + i) / self.partition] += distance;
+        }
+        self.filled = end;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Labels> {
+        if self.filled != self.labels.len() {
+            return Err("incomplete dense prediction");
+        }
+        if !self.sums.into_iter().sum::<f64>().is_finite() {
+            return Err("inertia overflow; rescale X or weights");
+        }
+        Ok(Labels::from_vec(self.labels))
+    }
 }
 
 pub(super) fn transform(x: Features<'_>, centers: &Matrix) -> Result<Matrix> {
@@ -541,6 +779,21 @@ pub(super) fn transform(x: Features<'_>, centers: &Matrix) -> Result<Matrix> {
 impl Clusters {
     pub fn predict<'a>(&self, x: impl Into<Features<'a>>) -> Result<Labels> {
         nearest_labels(x.into(), &self.centers)
+    }
+    /// Start a fixed-length dense prediction whose rows will be supplied in blocks.
+    #[doc(hidden)]
+    pub fn dense_prediction(&self, rows: usize) -> Result<DenseKMeansPrediction<'_>> {
+        if rows == 0 {
+            return Err("expected a nonempty matrix without NaN, infinity or out-of-domain values");
+        }
+        let partition = prediction_partition(rows);
+        Ok(DenseKMeansPrediction {
+            centers: &self.centers,
+            labels: vec![0; rows],
+            sums: vec![0.; rows.div_ceil(partition)],
+            filled: 0,
+            partition,
+        })
     }
     /// Distance to every center in cluster-ID order.
     pub fn transform<'a>(&self, x: impl Into<Features<'a>>) -> Result<Matrix> {
@@ -608,10 +861,21 @@ impl KMeans {
         tol: f64,
     ) -> Result<Clusters> {
         let batch = Batch::new(x.into(), weights)?;
+        self.fit_batch(batch, init, n_init, tol, batch.x.shape().1)
+    }
+
+    fn fit_batch(
+        &self,
+        batch: Batch<'_>,
+        init: &CentroidInit,
+        n_init: Option<usize>,
+        tol: f64,
+        width: usize,
+    ) -> Result<Clusters> {
         if self.max_iter == 0 {
             return Err("max_iter must be positive");
         }
-        let threshold = batch.tolerance(tol)?;
+        let threshold = batch.tolerance_for_width(tol, width)?;
         let seed: u32 = self.seed.try_into().map_err(|_| "expected 32-bit seed")?;
         let mut rng = Mt19937::new(seed);
         let mut best: Option<Clusters> = None;

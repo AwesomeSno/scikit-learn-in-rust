@@ -38,8 +38,8 @@ one index per row for continuation. Ordered training needs no index buffer.
 Calling `warm_start` runs up to another `max_iter` epochs with the original
 options, retaining parameters, random state, row order, best loss and stopping
 counter. Changing the row count restarts the index list at `0..n`. With
-stopping disabled and the same inputs, a fit and a continuation reproduce
-one uninterrupted run. Classifier continuation permits
+stopping and validation disabled and the same inputs, a fit and a
+continuation reproduce one uninterrupted run. Classifier continuation permits
 subsets of the original classes but rejects new classes; feature width must
 remain unchanged. Failed continuation does not modify the fit.
 
@@ -49,6 +49,112 @@ Adam and a single logistic output for two classes by default. The Python
 labels can be strings. The current scope is SGD or Adam, a single class
 label per row or one squared-error response. The optional FerroLearn
 models are still available under `neural_network::backend`.
+
+## Can a perfect prediction move after a restart?
+
+There is one input, always zero. With no hidden layers, only the bias
+affects the prediction. A unit SGD step takes the bias from `b` to the
+target, 2. Save the fit. If the next two targets are also 2, will the
+prediction stay put?
+
+```python
+import pickle
+from sklearn_rust import MLPRegressor
+
+x, y = [[0.], [0.]], [2., 2.]
+model = MLPRegressor(hidden_layer_sizes=(), solver="sgd", alpha=0.,
+                     learning_rate_init=1., momentum=.5, nesterovs_momentum=False,
+                     max_iter=1, random_state=42, warm_start=True).fit(x, y)
+saved = pickle.dumps(model)
+stream, refit = pickle.loads(saved), pickle.loads(saved)
+stream.partial_fit(x, y)
+refit.fit(x, y)
+print([round(float(m.predict(x)[0]), 6) for m in (model, stream, refit)])
+# [2.0, 2.21934, 2.0]
+```
+
+The first MT19937 uniform draw initializes the unused weight. The
+second sets `b ≈ 1.561320`. The new gradient is zero, but `partial_fit`
+still moves by half the previous velocity: `0.5 × (2 − b)`. The warm
+refit starts with zero velocity. Scikit-learn 1.10.0 gives the same three
+predictions. [Switch between the recorded calls](https://dmoliveira.github.io/scikit-learn-in-rust/reliability/?model=neural_network.MLPRegressor&revision=5d5d67cedeb8ee33185d80ad6e010a8d5e8c7310&fixture=4e8eed9218a11e40fdc414be0978714c45e6651acd7ccfdaa1a266cf0e56bae1&step=partial_fit)
+or [try a classifier where the label changes](reliability/README.md#can-the-same-loss-give-two-different-labels).
+
+Both fitted MLPs support [same-version Python transfers](fitted-state.md#resume-a-fitted-python-model)
+and native Rust `serde`. The v1 Python record keeps the layers, histories,
+stopping counter, learning rate and optimizer clock. SGD with momentum
+needs one extra number per parameter; Adam needs two. The native state
+also saves the random stream and the last shuffle order. A validation
+call draws a fresh split, so its training subset is discarded. Python
+keeps the class labels and any supplied `RandomState` in the outer object.
+Each training call draws one seed from that object. An integer seed repeats; `None`
+uses the caller's global NumPy stream, which is outside the record.
+
+The [Rust checks](../tests/mlp_state.rs) compare a restart with six
+uninterrupted epochs and reject malformed records. Training also rejects
+a non-finite next learning rate or optimizer buffer. For example, an Adam
+gradient of order `10²⁴⁰` has a finite value but an overflowing square.
+The weight can still look finite because dividing by infinity gives zero.
+
+```sh
+cargo test --locked --features serde --test mlp_state --test mlp
+python -m pytest -q tests/test_mlp_state.py
+```
+
+### What if the next validation split is harder?
+
+If the second epoch scores worse than the first, can it still supply
+the prediction? Start with four zero rows and change only the targets.
+
+```python
+import pickle
+from sklearn_rust import MLPRegressor
+
+x = [[0.]] * 4
+model = MLPRegressor(hidden_layer_sizes=(), solver="sgd", alpha=0.,
+                     learning_rate_init=.5, momentum=0., max_iter=2,
+                     random_state=42, shuffle=False, warm_start=True,
+                     early_stopping=True, validation_fraction=.5)
+model.fit(x, [0.] * 4)
+model = pickle.loads(pickle.dumps(model))
+model.fit(x, [4., -1., 4., 1.])
+print([round(float(s), 6) for s in model.validation_scores_])
+print(round(float(model.predict(x)[0]), 6))
+# [0.0, 0.0, -5.713678, -10.20908]
+# 3.195165
+```
+
+**Yes.** Seed 42 holds out indices 1 and 3 both times. The first fit
+scores zero twice and returns the first bias, 0.780660. In the next fit
+each step moves halfway toward 4. On the held-out targets `[-1, 1]`,
+R² is `−bias²`. The two biases are 2.390330 and 3.195165. Neither
+score beats zero, so both implementations keep the **last** update.
+Removing the pickle line gives the same answer.
+
+On a warm `fit`, scikit-learn 1.10.0 [updates the previous best arrays
+in place](https://github.com/scikit-learn/scikit-learn/blob/1.10.0/sklearn/neural_network/_stochastic_optimizers.py#L43)
+until a [strict improvement saves a copy](https://github.com/scikit-learn/scikit-learn/blob/1.10.0/sklearn/neural_network/_multilayer_perceptron.py#L794-L819).
+If any epoch beats the previous record, the first epoch with the highest
+new score wins. A tie alone cannot replace a saved copy. `tol` controls
+patience, not this choice. Rust `refit` uses the stored validation scores
+to make the same choice, including after loading a v1 checkpoint.
+
+Try changing the first targets to `[0., -1., 0., 1.]` and the second to
+`[4., 1., 4., 3.]`. Now the first new score beats the old best and the
+next one is worse. The prediction is **2.195165**. The [classification
+and regression checks](../tests/test_neural_network.py) also exercise
+the next refit and a rejected holdout.
+
+[Inspect the original discrepancy at `5d5d67ce`](https://dmoliveira.github.io/scikit-learn-in-rust/reliability/?model=neural_network.MLPRegressor&revision=5d5d67cedeb8ee33185d80ad6e010a8d5e8c7310&fixture=62e008640f33c295850769d61501b8b325ca3bf04cedf943f1ee959fe7b49d09&step=fit).
+That Rust build chose the better epoch of the new call alone (2.390330).
+[Compare the same step after the fix](https://dmoliveira.github.io/scikit-learn-in-rust/reliability/?model=neural_network.MLPRegressor&revision=e2461938dde54b1fafeee365f8c878329c47eb9f&fixture=62e008640f33c295850769d61501b8b325ca3bf04cedf943f1ee959fe7b49d09&step=fit)
+or run this at
+[`e2461938`](https://github.com/dmoliveira/scikit-learn-in-rust/tree/e2461938dde54b1fafeee365f8c878329c47eb9f)
+with the [benchmark versions](../benchmarks/requirements.txt):
+
+```sh
+python benchmarks/operations.py --fixture 62e008640f33c295850769d61501b8b325ca3bf04cedf943f1ee959fe7b49d09
+```
 
 ## What does a new call remember?
 
@@ -72,9 +178,11 @@ let training = MlpTraining {
   weights but initializes a fresh optimizer. Native `warm_start` instead
   continues the optimizer and the shuffle stream.
 * With validation enabled, split **after** initializing the layers. A
-  binary classifier stratifies the split. Track accuracy or R² on these
-  rows and restore the best layers. The loss curve still describes the
-  training rows. Python rejects validation stopping during `partial_fit`.
+  binary classifier stratifies the split. Initial training and native
+  `warm_start` select the first best epoch on the current split. A Python
+  warm `fit` [also checks the previous record](#what-if-the-next-validation-split-is-harder).
+  The loss curve still describes the training rows. Python rejects
+  validation stopping during `partial_fit`.
 
 Why can these paths disagree even on the same two rows? Let the old
 velocity be 0.4, momentum 0.5 and the rate times gradient 0.1. The new

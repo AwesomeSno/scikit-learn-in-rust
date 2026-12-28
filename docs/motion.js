@@ -56,15 +56,66 @@ export function player(button,slider,render) {
   return {play,pause,reset};
 }
 
-// Preview images and downloads work before the animation data arrives.
-async function chart(box) {
+// Keep the saved figure and links usable even when the frames are offline.
+function chart(box) {
   const id = box.dataset.chart;
-  const response = await fetch(new URL(`notebooks/${id}.json`,import.meta.url));
-  if (!response.ok) return;
-  const {initial,frames} = await response.json();
-  const image = box.querySelector("img");
+  const url = new URL(`notebooks/${id}.json`,import.meta.url);
   const controls = document.createElement("div");
   controls.className = "timeline";
+
+  async function load(manual) {
+    let data, failure = "Unavailable";
+    try {
+      let response = await fetch(url,manual ? {cache:"reload"} : {});
+      if (!manual && [502,503,504].includes(response.status) && !response.headers.has("Retry-After")) {
+        box.dataset.retry = response.status;
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        response = await fetch(url,{cache:"reload"});
+      }
+      if (!response.ok) return unavailable(`HTTP ${response.status}`);
+      failure = "Invalid data";
+      data = await response.json();
+      const {frames,initial} = data;
+      if (!Array.isArray(frames) || !Number.isInteger(initial) || !frames[box.dataset.frame ?? initial] ||
+          !frames.every(pair=>Array.isArray(pair) && typeof pair[0]==="string" && typeof pair[1]==="string"))
+        return unavailable(failure);
+    } catch {
+      return unavailable(failure);
+    }
+    const focused = controls.contains(document.activeElement);
+    controls.replaceChildren();
+    box.append(controls);
+    playback(box,controls,data);
+    if (focused) controls.querySelector(".play").focus();
+  }
+
+  function unavailable(reason) {
+    const status = document.createElement("span");
+    status.setAttribute("role","status");
+    status.textContent = `Preview only · ${reason}`;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "chart-retry";
+    retry.textContent = "Retry";
+    retry.setAttribute("aria-label",`Retry ${id.replaceAll("-"," ")} chart`);
+    retry.onclick = () => {
+      if (retry.hasAttribute("aria-disabled")) return;
+      retry.setAttribute("aria-disabled","true");
+      delete box.dataset.retry;
+      status.textContent = "Loading animation…";
+      load(true);
+    };
+    const focused = controls.contains(document.activeElement);
+    controls.replaceChildren(status,retry);
+    box.append(controls);
+    if (focused) retry.focus();
+  }
+  load(false);
+}
+
+function playback(box,controls,{initial,frames}) {
+  const id = box.dataset.chart;
+  const image = box.querySelector("img");
   const button = document.createElement("button");
   button.className = "play";
   button.dataset.subject = `${id.replaceAll("-"," ")} chart`;
@@ -74,26 +125,44 @@ async function chart(box) {
   slider.max = frames.length-1;
   slider.value = box.dataset.frame ?? initial;
   slider.setAttribute("aria-label",button.dataset.subject);
+  const link = box.closest("article")?.querySelector("[data-result]")
+    ?? box.nextElementSibling?.querySelector("a[href^='#result-']");
   function render() {
     const [summary,svg] = frames[slider.valueAsNumber];
     image.alt = summary;
     image.src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
     slider.setAttribute("aria-valuetext",summary);
+    if (link) link.hash = `result-${id}-${slider.value}`;
   }
   controls.append(button,slider);
-  box.append(controls);
   slider.oninput = render;
   slider.setAttribute("aria-valuetext",frames[slider.valueAsNumber][0]);
   player(button,slider,render);
+  if (box.id === "chart") {
+    // A landing link may target a table row below the lazy-loaded chart.
+    const follow = () => {
+      const prefix = `#result-${id}-`;
+      if (!location.hash.startsWith(prefix)) return;
+      const setting = location.hash.slice(prefix.length);
+      if (!/^(0|[1-9]\d*)$/.test(setting) || Number(setting) >= frames.length) return;
+      slider.value = setting;
+      slider.dispatchEvent(new Event("input"));
+    };
+    follow();
+    addEventListener("hashchange",follow);
+  }
 }
 
 const visible = new IntersectionObserver(entries=>{
   for (const {target,isIntersecting} of entries) if (isIntersecting) {
     visible.unobserve(target);
-    chart(target).catch(()=>{}); // Retain the saved figure when offline.
+    chart(target);
   }
 },{rootMargin:"480px"});
-document.querySelectorAll("[data-chart]").forEach(box=>visible.observe(box));
+document.querySelectorAll("[data-chart]").forEach(box=>{
+  if (box.id === "chart" && location.hash.startsWith("#result-")) chart(box);
+  else visible.observe(box);
+});
 for (const row of document.querySelectorAll(".lab .timeline")) {
   const button = row.querySelector("button"), slider = row.querySelector("input");
   player(button,slider,()=>slider.oninput());
@@ -145,7 +214,7 @@ async function comparison(panel) {
     const score = c.scores[0];
     const quality = `${score.name} ${score.higher_is_better?"↑":"↓"}: Rust ${score.rust.toFixed(4)}, Python ${score.python.toFixed(4)}.`;
     panel.querySelector("p").textContent = `${c.train.toLocaleString("en-US")} train / ${c.test.toLocaleString("en-US")} test · median of ${c.repeats} · ${c.threads} thread${c.threads===1?"":"s"} per engine. RAM is sampled peak RSS. ${quality}`;
-    document.getElementById("compareLink").href = "benchmarks/#"+c.case;
+    document.getElementById("compareLink").href = "benchmarks/experiments.html#"+c.case;
   }
   select.onchange = render;
   render();

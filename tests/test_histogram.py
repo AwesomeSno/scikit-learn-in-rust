@@ -9,6 +9,72 @@ from sklearn.exceptions import NotFittedError
 import sklearn_rust as rust
 
 
+@pytest.mark.parametrize("name", ["HistGradientBoostingRegressor", "HistGradientBoostingClassifier"])
+@pytest.mark.parametrize("source", ["shared", "global", "integer"])
+def test_histogram_stream_across_refits(name, source):
+    # Subsampling changes which signal is visible. The validation scores
+    # also depend on the first draw, even when all features are available.
+    rng = np.random.default_rng(468)
+    x = rng.normal(size=(512, 7))
+    y = x[:, 2] - .4 * x[:, 5] + .1 * x[:, 0]
+    method = "predict"
+    if name.endswith("Classifier"):
+        y = (y > 0).astype(int)
+        method = "decision_function"
+    saved = np.random.get_state()
+
+    def fits(module):
+        np.random.seed(42)
+        stream = np.random.RandomState(42) if source == "shared" else np.random
+        param = {"shared": stream, "global": None, "integer": 42}[source]
+        model = getattr(module, name)(random_state=param, max_iter=3, max_leaf_nodes=2,
+                                      early_stopping=True, validation_fraction=.25)
+        answers = []
+        for fraction in (.5, .5, 1.):
+            model.set_params(max_features=fraction).fit(x, y)
+            answers.append((model.validation_score_, getattr(model, method)(x)))
+        return answers, stream.randint(2**32, size=4)
+
+    try:
+        actual, after = fits(rust)
+        expected, next_values = fits(ensemble)
+        assert_array_equal(after, next_values)
+        for (loss, response), (ref_loss, ref_response) in zip(actual, expected, strict=True):
+            assert_allclose(loss, ref_loss, rtol=2e-7, atol=1e-9)
+            assert_allclose(response, ref_response, rtol=2e-7, atol=1e-7)
+    finally:
+        np.random.set_state(saved)
+
+
+def test_histogram_clone_owns_its_stream_and_bad_rows_do_not_advance_it():
+    stream = np.random.RandomState(42)
+    model = rust.HistGradientBoostingRegressor(random_state=stream, max_features=.5,
+                                               min_samples_leaf=1, max_iter=1)
+    independent = clone(model)
+    x = np.zeros((4, 7))
+    x[:, 2] = y = [-1., -1., 1., 1.]
+    with pytest.raises(ValueError):
+        model.fit(x, y[:-1])
+    assert_array_equal(model.fit(x, y).predict(x), independent.fit(x, y).predict(x))
+    assert stream is model.random_state and stream is not independent.random_state
+    assert stream.randint(2**32) == independent.random_state.randint(2**32) == 4083286876
+
+
+@pytest.mark.parametrize("name", ["HistGradientBoostingRegressor", "HistGradientBoostingClassifier"])
+def test_histogram_checks_targets_weights_and_options_before_drawing(name):
+    x = np.arange(4.)[:, None]
+    y = [0, 0, 1, 1]
+    for module in (ensemble, rust):
+        stream = np.random.RandomState(42)
+        model = getattr(module, name)(random_state=stream)
+        for target, weights in [(y, [1.]), (y, [1., np.nan, 1., 1.]), ([0, 0, 1, np.nan], None)]:
+            with pytest.raises(ValueError):
+                model.fit(x, target, sample_weight=weights)
+        with pytest.raises(ValueError):
+            model.set_params(max_features=0.).fit(x, y)
+        assert stream.randint(2**32) == 1608637542
+
+
 @pytest.mark.parametrize("kind", ["regression", "binary", "masked", "multiclass"])
 def test_histogram_holdout_and_each_stage(kind):
     rng = np.random.default_rng(196)
@@ -208,6 +274,106 @@ def test_validation_count_or_fraction_and_no_holdout(validation):
     assert_allclose(fit.train_score_, ref.train_score_, rtol=1e-7)
     assert_allclose(fit.validation_score_, ref.validation_score_, rtol=1e-7)
     assert_allclose(fit.predict(x), ref.predict(x), atol=1e-7)
+
+
+@pytest.mark.parametrize("loss, q", [
+    ("absolute_error", None), ("quantile", .25), ("quantile", .5), ("quantile", .9),
+])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_histogram_residual_quantiles_and_scores(loss, q, weighted):
+    # An explicit vector of ones uses inverse-CDF ranks. Without weights
+    # the median of an even group lies between its two middle observations.
+    x = np.arange(8.)[:, None]
+    y = np.array([0., 1., 2., 4., 6., 8., 10., 1000.])
+    w = np.ones(len(y)) if weighted else None
+    opts = dict(loss=loss, quantile=q, learning_rate=1., max_iter=1, max_leaf_nodes=2,
+                min_samples_leaf=2, early_stopping=True, validation_fraction=None, random_state=42)
+    model = rust.HistGradientBoostingRegressor(**opts)
+    fit = clone(model).fit(x, y, sample_weight=w)
+    ref = ensemble.HistGradientBoostingRegressor(**opts).fit(x, y, sample_weight=w)
+    pred = fit.predict(x)
+    assert_allclose(pred, ref.predict(x), atol=1e-12)
+    assert_allclose(fit.train_score_, ref.train_score_, atol=1e-12)
+    residual = y - pred
+    costs = abs(residual) if q is None else np.maximum(q * residual, (q - 1) * residual)
+    assert_allclose(-fit.train_score_[-1], costs.mean())
+
+
+@pytest.mark.parametrize("loss, q", [("absolute_error", None), ("quantile", .2), ("quantile", .8)])
+def test_histogram_quantile_stages_with_missing_features_and_holdout(loss, q):
+    rng = np.random.default_rng(629)
+    x = rng.integers(0, 2, size=(401, 1)).astype(float)
+    y = x[:, 0] * 12. + rng.normal(size=len(x))
+    x[x[:, 0] == 0, 0] = np.nan
+    w = rng.integers(0, 7, size=len(x)).astype(float)
+    y[w == 0] = 1.e12
+    opts = dict(loss=loss, quantile=q, max_iter=8, max_leaf_nodes=2, max_bins=7,
+                early_stopping=True, validation_fraction=.2, random_state=19, l2_regularization=3.)
+    fit = rust.HistGradientBoostingRegressor(**opts).fit(x, y, sample_weight=w)
+    ref = ensemble.HistGradientBoostingRegressor(**opts).fit(x, y, sample_weight=w)
+    query = [[np.nan], [-1.], [1.], [np.inf]]
+    for got, expected in zip(fit.staged_predict(query), ref.staged_predict(query), strict=True):
+        assert_allclose(got, expected, atol=1e-12)
+    assert_array_equal(got, fit.predict(query))
+    assert_allclose(fit.train_score_, ref.train_score_, atol=1e-12)
+    assert_allclose(fit.validation_score_, ref.validation_score_, atol=1e-12)
+
+
+@pytest.mark.parametrize("q", [None, 0., 1., -.1, np.nan, np.inf, "0.5"])
+def test_invalid_histogram_quantile_preserves_reference_draw_order(q):
+    # Endpoints and None pass parameter validation. Only the pinball loss
+    # rejects them, after the holdout and feature seeds have been drawn.
+    def next_draw(module):
+        stream = np.random.RandomState(42)
+        model = module.HistGradientBoostingRegressor(loss="quantile", quantile=q, random_state=stream)
+        with pytest.raises((TypeError, ValueError), match="quantile"):
+            model.fit([[1.], [2.]], [0., 1.])
+        return stream.randint(2**32)
+
+    assert next_draw(rust) == next_draw(ensemble)
+
+
+@pytest.mark.parametrize("loss, q", [("absolute_error", None), ("quantile", .5)])
+def test_histogram_equal_gain_prefers_missing_right_before_a_smaller_cut(loss, q):
+    # Either 0 + NaNs or 0 + 1 gives a three-row left child with two
+    # overpredictions. Only the latter sends missing values to the right.
+    x = np.array([0., 1., 1., 2., np.nan, np.nan])[:, None]
+    y = np.array([0., 1., 4., 5., 2., 3.])
+    for module in (ensemble, rust):
+        fit = module.HistGradientBoostingRegressor(
+            loss=loss, quantile=q, learning_rate=1., min_samples_leaf=3, max_iter=1, random_state=42,
+        ).fit(x, y)
+        assert_array_equal(fit.predict(x), [1., 1., 1., 3., 3., 3.])
+
+
+def test_histogram_median_missing_fallback_uses_all_training_rows():
+    x = np.column_stack((np.repeat([0., 1.], 5), [0., 0., 0., 0., 1., 0., 0., 0., 1., np.nan]))
+    y = np.array([0., 1., 2., 3., 9., 5., 6., 7., 4., 8.])
+    for seen, expected in [(np.nan, 9.), (0., 1.5)]:
+        x[-1, 1] = seen
+        for module in (ensemble, rust):
+            fit = module.HistGradientBoostingRegressor(
+                loss="absolute_error", min_samples_leaf=1, learning_rate=1., max_iter=1, random_state=42,
+            ).fit(x, y)
+            assert fit.predict([[0., np.nan]])[0] == expected
+
+
+def test_histogram_quantile_refit_and_loss_monitoring_without_splits():
+    x = np.zeros((10, 2))
+    y = np.arange(10.)
+    model = rust.HistGradientBoostingRegressor(
+        "quantile", quantile=.25, early_stopping=True, validation_fraction=None,
+        n_iter_no_change=3, random_state=42,
+    )
+    assert_array_equal(model.fit(x, y).predict(x), np.full(len(x), 2.25))
+    assert model.n_iter_ == 3
+    assert_allclose(model.train_score_, np.full(4, -0.9375))
+    model.set_params(loss="absolute_error", quantile=None)
+    assert_array_equal(model.fit(x, y, sample_weight=1.).predict(x), np.full(len(x), 4.))
+    assert_allclose(model.train_score_, np.full(4, -2.5))
+    model.set_params(loss="squared_error", quantile=1.)
+    assert_allclose(model.fit(x, y).predict(x), 4.5)
+    assert "quantile" not in rust.HistGradientBoostingClassifier().get_params()
 
 
 @pytest.mark.parametrize("bad", [

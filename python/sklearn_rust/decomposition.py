@@ -1,25 +1,34 @@
 """Linear and kernel projections fitted with Rust spectral solvers."""
+from typing import TYPE_CHECKING, Any, TypeVar
 import warnings
 
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from . import _native
 from ._base import _array, _features, _integer, _not_fitted, _seed, _Transformer
+from ._row_types import _Rows, _SparseRows
+
+_PCA = TypeVar("_PCA", bound="PCA")
+_Incremental = TypeVar("_Incremental", bound="IncrementalPCA")
+_Kernel = TypeVar("_Kernel", bound="KernelPCA")
+_SVD = TypeVar("_SVD", bound="TruncatedSVD")
 
 
-class _Components(_Transformer):
+class _ComponentNames(_Transformer):
+    components_: NDArray[np.float64]
+
+    def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
+        self._fitted()
+        return self._prefixed_names(input_features, len(self.components_))
+
+
+class _Components(_ComponentNames):
     def transform(self, X):
         return self._fitted().transform(_features(X))
 
     def inverse_transform(self, X):
         return self._fitted().inverse(_array(X))
-
-    def get_feature_names_out(self, input_features=None):
-        self._fitted()
-        if input_features is not None and len(input_features) != self.n_features_in_:
-            raise ValueError("Expected one name per input feature")
-        prefix = type(self).__name__.lower()
-        return np.array([f"{prefix}{i}" for i in range(len(self.components_))], dtype=object)
 
 
 class _Latent(_Components):
@@ -41,8 +50,37 @@ class _Latent(_Components):
         return self._store(model, x)
 
 
+def _ica_contrast(fun, args, algorithm):
+    def evaluate(projected):
+        # Rust always passes directions by samples. scikit-learn gives a
+        # deflation callable one direction as a vector, even for the first step.
+        deflate = algorithm == "deflation"
+        x = projected[0] if deflate else projected
+        values, derivative = fun(x, **args)
+        values = np.asarray(values, dtype=np.float64)
+        derivative = np.asarray(derivative, dtype=np.float64)
+        if values.shape != x.shape:
+            raise ValueError("Expected ICA contrast values with the same shape as the input")
+        if deflate:
+            # Accept either the mean or the per-sample derivatives that
+            # the reference deflation update averages itself.
+            if derivative.shape not in ((), (1,), x.shape):
+                raise ValueError("Expected a mean ICA contrast derivative or one per sample")
+            return values[None, :], np.array([derivative.mean()])
+        if derivative.ndim != 1:
+            raise ValueError("Expected one mean ICA contrast derivative per component")
+        return values, derivative
+
+    return evaluate
+
+
 class FastICA(_Latent):
-    """Separate independent sources by symmetric or deflationary fixed-point updates."""
+    """Separate independent sources by symmetric or deflationary fixed-point updates.
+
+    A callable ``fun(x, **fun_args)`` returns the contrast values and the
+    derivative averaged over the last axis. ``x`` holds one row per component
+    in parallel mode and a single vector in deflation mode.
+    """
     _params = ("n_components", "algorithm", "whiten", "fun", "fun_args", "max_iter",
                "tol", "w_init", "whiten_solver", "random_state")
 
@@ -62,13 +100,12 @@ class FastICA(_Latent):
         elif self.whiten not in ("unit-variance", "arbitrary-variance"):
             raise ValueError("Expected whiten='unit-variance', 'arbitrary-variance' or False")
         args = {} if self.fun_args is None else self.fun_args
-        if not isinstance(args, dict) or set(args) - {"alpha"} or not 1 <= args.get("alpha", 1.) <= 2:
+        if not isinstance(args, dict) or not 1 <= args.get("alpha", 1.) <= 2:
             raise ValueError("Expected fun_args with alpha in [1, 2]")
-        if self.fun not in ("logcosh", "exp", "cube"):
-            raise ValueError("Expected logcosh, exp or cube")
+        fun = _ica_contrast(self.fun, args, self.algorithm) if callable(self.fun) else self.fun
         init = None if self.w_init is None else _array(self.w_init)
         settings = (k, _integer(self.max_iter, "max_iter", 1), self.tol, _seed(self.random_state))
-        opts = (self.algorithm, self.whiten or None, self.fun, args.get("alpha", 1.), self.whiten_solver)
+        opts = (self.algorithm, self.whiten or None, fun, args.get("alpha", 1.), self.whiten_solver)
         return self._finish(_native.Latent.ica(x, settings, opts, init), x)
 
 
@@ -114,8 +151,10 @@ def _dictionary_options(model, method, left, right):
 
 
 class _Coding(_Transformer):
-    _params = ("transform_algorithm", "transform_n_nonzero_coefs", "transform_alpha",
-               "split_sign", "positive_code", "transform_max_iter")
+    _params: tuple[str, ...] = (
+        "transform_algorithm", "transform_n_nonzero_coefs", "transform_alpha",
+        "split_sign", "positive_code", "transform_max_iter",
+    )
 
     def _options(self):
         budget = self.transform_n_nonzero_coefs
@@ -137,9 +176,11 @@ class _Coding(_Transformer):
         return _native.sparse_code(_array(X), self._atoms(), self._options(), True)
 
     def get_feature_names_out(self, input_features=None):
-        prefix = type(self).__name__.lower()
+        # A fixed dictionary can transform before fit, but input names require a fitted width.
+        if not hasattr(self, "n_features_in_"):
+            raise _not_fitted()
         count = len(self._atoms()) * (2 if self.split_sign else 1)
-        return np.array([f"{prefix}{i}" for i in range(count)], dtype=object)
+        return self._prefixed_names(input_features, count)
 
 
 class SparseCoder(_Coding):
@@ -215,7 +256,7 @@ class SparsePCA(_Components):
         return self._store(model, x)
 
 
-class MiniBatchDictionaryLearning(_Transformer):
+class MiniBatchDictionaryLearning(_ComponentNames):
     """Mini-batch dictionary learning."""
     _params = ("n_components", "alpha", "batch_size", "max_iter", "random_state")
 
@@ -241,7 +282,7 @@ class MiniBatchDictionaryLearning(_Transformer):
         return self._fitted().inverse(_array(X))
 
 
-class MiniBatchSparsePCA(_Transformer):
+class MiniBatchSparsePCA(_Components):
     """Mini-batch sparse principal components analysis."""
     _params = ("n_components", "alpha", "batch_size", "max_iter", "random_state")
 
@@ -264,14 +305,8 @@ class MiniBatchSparsePCA(_Transformer):
         self.n_components_ = len(self.components_)
         return self._store(model, x)
 
-    def transform(self, X):
-        return self._fitted().transform(_features(X))
 
-    def inverse_transform(self, X):
-        return self._fitted().inverse(_array(X))
-
-
-class LatentDirichletAllocation(_Transformer):
+class LatentDirichletAllocation(_ComponentNames):
     """Variational Bayes topics for dense and sparse document counts."""
     _sparse_input = True
     _params = ("n_components", "doc_topic_prior", "topic_word_prior", "learning_method",
@@ -331,15 +366,12 @@ class LatentDirichletAllocation(_Transformer):
     def perplexity(self, X, sub_sampling=False):
         return self._fitted().perplexity(_features(X), sub_sampling)
 
-    def get_feature_names_out(self, input_features=None):
-        self._fitted()
-        return np.array([f"latentdirichletallocation{i}" for i in range(len(self.components_))],
-                        dtype=object)
-
 
 class _Nmf(_Components):
-    _params = ("n_components", "init", "beta_loss", "tol", "max_iter", "alpha_W",
-               "alpha_H", "l1_ratio", "random_state")
+    _params: tuple[str, ...] = (
+        "n_components", "init", "beta_loss", "tol", "max_iter", "alpha_W",
+        "alpha_H", "l1_ratio", "random_state",
+    )
 
     def _finish(self, model, x):
         attrs = model.attributes()
@@ -439,10 +471,19 @@ class MiniBatchNMF(_Nmf):
 
 
 class _Projection(_Components):
-    def transform(self, X):
+    singular_values_: NDArray[np.float64]
+    explained_variance_: NDArray[np.float64]
+    explained_variance_ratio_: NDArray[np.float64]
+    n_components_: int
+
+    if TYPE_CHECKING:
+        # The base forwards arbitrary fit parameters. These projections accept only X and y.
+        def fit_transform(self, X: _Rows, y: object = None) -> NDArray[np.float64]: ...  # type: ignore[override]
+
+    def transform(self, X: _Rows) -> NDArray[np.float64]:
         return self._fitted().transform(_features(X), getattr(self, "whiten", False))
 
-    def inverse_transform(self, X):
+    def inverse_transform(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().inverse(_array(X), getattr(self, "whiten", False))
 
     def _projection(self, model, x):
@@ -460,6 +501,10 @@ class PCA(_Projection):
     Dense fitting supports a count, a fraction or all axes. Sparse fitting
     requires a count below both dimensions and defaults to min(X.shape) - 1.
     """
+    mean_: NDArray[np.float64]
+    noise_variance_: float
+    n_samples_: int
+
     _sparse_input = True
     _params = ("n_components", "whiten", "random_state")
 
@@ -468,7 +513,7 @@ class PCA(_Projection):
         self.whiten = whiten
         self.random_state = random_state
 
-    def fit(self, X, y=None):
+    def fit(self: _PCA, X: _Rows, y: object = None) -> _PCA:
         x = _features(X)
         k = self.n_components
         count = fraction = None
@@ -486,6 +531,12 @@ class PCA(_Projection):
 
 class KernelPCA(_Transformer):
     """Centered kernel PCA using a dense eigensolver and optional ridge reconstruction."""
+    eigenvalues_: NDArray[np.float64]
+    eigenvectors_: NDArray[np.float64]
+    X_fit_: NDArray[np.float64] | _SparseRows
+    dual_coef_: NDArray[np.float64]
+    X_transformed_fit_: NDArray[np.float64]
+
     _sparse_input = True
     _params = ("n_components", "kernel", "gamma", "degree", "coef0", "alpha",
                "fit_inverse_transform", "eigen_solver", "remove_zero_eig")
@@ -502,10 +553,10 @@ class KernelPCA(_Transformer):
         self.eigen_solver = eigen_solver
         self.remove_zero_eig = remove_zero_eig
 
-    def fit(self, X, y=None):
+    def fit(self: _Kernel, X: _Rows, y: object = None) -> _Kernel:
         if self.eigen_solver not in ("auto", "dense"):
             raise ValueError("Supported eigen_solver values: 'auto' and 'dense'")
-        x = X.tocsr() if hasattr(X, "tocsr") else _array(X)
+        x: Any = X.tocsr() if hasattr(X, "tocsr") else _array(X)
         if x.ndim != 2 or min(x.shape) == 0:
             raise ValueError("Expected a nonempty matrix")
         if self.fit_inverse_transform and hasattr(x, "tocsr"):
@@ -522,24 +573,28 @@ class KernelPCA(_Transformer):
         self.X_fit_ = x.copy()
         return self._store(model, x)
 
-    def fit_transform(self, X, y=None):
+    def fit_transform(self, X: _Rows, y: object = None) -> NDArray[np.float64]:  # type: ignore[override]
         return self.fit(X, y)._model.coordinates()
 
-    def transform(self, X):
+    def transform(self, X: _Rows) -> NDArray[np.float64]:
         return self._fitted().transform(_features(X))
 
-    def inverse_transform(self, X):
+    def inverse_transform(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().inverse(_array(X))
 
-    def get_feature_names_out(self, input_features=None):
+    def get_feature_names_out(self, input_features: ArrayLike | None = None) -> NDArray[np.object_]:
         self._fitted()
-        if input_features is not None and len(input_features) != self.n_features_in_:
-            raise ValueError("Expected one name per input feature")
-        return np.asarray([f"kernelpca{i}" for i in range(len(self.eigenvalues_))], dtype=object)
+        return self._prefixed_names(input_features, len(self.eigenvalues_))
 
 
 class IncrementalPCA(_Projection):
     """Retain a truncated basis across batches. Sparse fit densifies one batch at a time."""
+    mean_: NDArray[np.float64]
+    var_: NDArray[np.float64]
+    noise_variance_: float
+    n_samples_seen_: int
+    batch_size_: int
+
     _sparse_input = True
     _params = ("n_components", "whiten", "batch_size")
 
@@ -565,7 +620,7 @@ class IncrementalPCA(_Projection):
         k = min(x.shape) if self.n_components is None else _integer(self.n_components, "n_components", 1)
         return _native.Axes.incremental(_array(x), k, self.whiten)
 
-    def partial_fit(self, X, y=None):
+    def partial_fit(self: _Incremental, X: ArrayLike, y: object = None) -> _Incremental:
         x = self._batch(X)
         if not hasattr(self, "_model"):
             model = self._start(x)
@@ -576,9 +631,13 @@ class IncrementalPCA(_Projection):
             model.update(_array(x))
         return self._finish(model, x)
 
-    def fit(self, X, y=None):
-        compressed = hasattr(X, "tocsr")
-        x = X.tocsr() if compressed else self._batch(X)
+    def fit(self: _Incremental, X: _Rows, y: object = None) -> _Incremental:
+        if hasattr(X, "tocsr"):
+            x: Any = X.tocsr()
+            compressed = True
+        else:
+            x = self._batch(X)
+            compressed = False
         if x.ndim != 2 or min(x.shape) == 0:
             raise ValueError("Expected a nonempty matrix")
         n, p = x.shape
@@ -616,7 +675,7 @@ class TruncatedSVD(_Projection):
         self.n_iter = n_iter
         self.random_state = random_state
 
-    def fit(self, X, y=None):
+    def fit(self: _SVD, X: _Rows, y: object = None) -> _SVD:
         x = _features(X)
         model = _native.Axes.svd(x, _integer(self.n_components, "n_components", 1),
                                  _integer(self.n_iter, "n_iter", 0),

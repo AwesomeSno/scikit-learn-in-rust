@@ -1,7 +1,7 @@
 use sklearn_rust::{
-    array,
+    Matrix, Vector, array,
     csr::Features,
-    svm::{ClassWeight, LinearOptions, LinearSVC, LinearSVR},
+    svm::{ClassWeight, LinearOptions, LinearSVC, LinearSVCFit, LinearSVR},
 };
 
 #[test]
@@ -69,6 +69,90 @@ fn sparse_one_vs_rest_and_honest_budget() {
             .status
             .iter()
             .any(|s| !s.converged && s.n_iter == 1 && s.violation > model.options.tol)
+    );
+}
+
+#[test]
+fn linear_svc_cancellation_does_not_turn_a_positive_margin_into_a_tie() {
+    // Two disjoint training rows give slopes -1/256 and +1/256 on
+    // alternating columns. Only the last feature survives cancellation.
+    let x = Matrix::from_shape_fn((2, 512), |(i, j)| f64::from(i == j % 2));
+    let classifier = LinearSVC {
+        squared: false,
+        options: LinearOptions {
+            fit_intercept: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let fit = classifier.fit(&x, &array![3, 9]).unwrap();
+    let mut query = Matrix::zeros((2, 512));
+    query[[0, 0]] = -2_f64.powi(63);
+    query[[0, 256]] = 2_f64.powi(63);
+    query[[0, 511]] = 256.;
+    let sparse = Features::from(&query).to_csr().unwrap();
+    for rows in [Features::from(&query), Features::from(&sparse)] {
+        assert_eq!(fit.decision_function(rows).unwrap(), array![[1.], [0.]]);
+        assert_eq!(fit.predict(rows).unwrap(), array![9, 3]);
+    }
+}
+
+#[test]
+fn batched_margins_keep_bias_and_product_rounding_at_both_tile_edges() {
+    let mut x = Matrix::from_shape_fn((139, 19), |(i, j)| ((i * 7 + j) % 11) as f64 / 7.);
+    // The product rounds to 1 before adding the bias of -1. A fused
+    // multiply-add or a regrouped dot product need not preserve that tie.
+    x.row_mut(138).fill(0.);
+    x[[138, 0]] = 1. + 2_f64.powi(-27);
+    let sparse = Features::from(&x).to_csr().unwrap();
+    for k in [1, 3, 4, 5, 10] {
+        let mut weights = Matrix::from_shape_fn((k, 19), |(j, f)| (j + 3 * f) as f64 / 13.);
+        weights[[k - 1, 0]] = 1. - 2_f64.powi(-27);
+        let bias = Vector::from_shape_fn(k, |i| i as f64 - k as f64);
+        let reference = Matrix::from_shape_fn((x.nrows(), k), |(i, j)| {
+            (0..x.ncols()).fold(bias[j], |s, f| s + x[[i, f]] * weights[[j, f]])
+        });
+        assert_eq!(reference[[138, k - 1]], 0.);
+        for rows in [Features::from(&x), Features::from(&sparse)] {
+            let scores = LinearSVCFit::decision_primal(rows, &weights, &bias).unwrap();
+            assert_eq!(scores, reference);
+        }
+    }
+}
+
+#[test]
+fn zero_cost_rows_are_validated_but_have_no_curvature() {
+    // Finite input, but its square is too large to use in a coordinate update.
+    let mut x = array![[1.], [-1.], [f64::MAX]];
+    let sparse = Features::from(&x).to_csr().unwrap();
+    let weights = array![1., 1., 0.];
+    let y = array![1., -1., 99.];
+    for squared in [false, true] {
+        let model = LinearSVR {
+            squared,
+            ..Default::default()
+        };
+        let active = model.fit(&array![[1.], [-1.]], &array![1., -1.]).unwrap();
+        for rows in [Features::from(&x), Features::from(&sparse)] {
+            let fit = model.fit_with_sample_weight(rows, &y, &weights).unwrap();
+            assert_eq!(fit.coef, active.coef);
+            assert_eq!(fit.intercept, active.intercept);
+            assert_eq!(fit.dual_coef[2], 0.);
+            assert_eq!(fit.status.n_iter, active.status.n_iter);
+            assert!(model.fit(rows, &y).is_err());
+        }
+    }
+    let classifier = LinearSVC::default();
+    let labels = array![1, 0, 0];
+    let fit = classifier
+        .fit_with_sample_weight(&sparse, &labels, &weights)
+        .unwrap();
+    assert_eq!(fit.dual_coef[[0, 2]], 0.);
+    x[[2, 0]] = f64::INFINITY;
+    assert!(
+        classifier
+            .fit_with_sample_weight(&x, &labels, &weights)
+            .is_err()
     );
 }
 

@@ -1,10 +1,11 @@
 //! Impute NaNs using training statistics, neighboring observations or chained regressions.
-use crate::{Matrix, Result, Vector, preprocessing::quantile};
+use crate::{Matrix, Result, Vector, array_all, preprocessing::quantile, reduction::roundoff};
 #[cfg(feature = "serde")]
 mod checkpoint;
 mod iterative;
 pub use iterative::{ChainedImputation, ImputationOrder, ImputationStep, IterativeImputer};
 mod knn;
+mod sparse;
 #[cfg(feature = "full")]
 pub use ferrolearn_preprocess::{ImputeStrategy, imputer as backend};
 pub use knn::{KNNImputer, NeighborImputation};
@@ -29,13 +30,83 @@ pub struct Imputation {
     statistics: Vector,
     #[cfg_attr(feature = "serde", serde(skip))]
     retained: Vec<usize>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    indicator: Option<MissingIndicator>,
 }
 
 fn validate(x: &Matrix) -> Result<()> {
-    if x.is_empty() || x.iter().any(|v| v.is_infinite()) {
+    if x.is_empty() || !array_all(x.view(), |v| !v.is_infinite()) {
         return Err("expected a nonempty matrix of finite values or NaNs");
     }
     Ok(())
+}
+
+// Count gaps, not stored values: a zero contributes to the divisor even
+// when CSR omits it. Imputation and class centroids both visit nonzero
+// observations in row order and supply the full row count for each group.
+#[derive(Clone, Copy)]
+pub(crate) struct Mean {
+    sum: f64,
+    tail: f64,
+    divisor: f64,
+    gaps: usize,
+}
+
+impl Mean {
+    pub(crate) const EMPTY: Self = Self {
+        sum: 0.,
+        tail: 0.,
+        divisor: 1.,
+        gaps: 0,
+    };
+
+    // Generic CSR fits can be compiled in the caller's crate. Keep the
+    // ordinary addition available there without a call per stored entry.
+    #[inline]
+    pub(crate) fn observe(&mut self, value: f64, rows: usize) {
+        if value.is_nan() {
+            self.gaps += 1;
+        } else if value != 0. {
+            let next = self.sum + value;
+            if self.divisor == 1. && next.is_finite() {
+                self.tail += roundoff(self.sum, value, next);
+                self.sum = next;
+            } else {
+                self.add_scaled(value, rows);
+            }
+        }
+    }
+
+    // A finite mean can have an unrepresentable sum. Scale the high part
+    // by a power of two with room for every remaining row. Keep the tail
+    // in input units, including any subnormal bits lost while scaling.
+    fn add_scaled(&mut self, value: f64, rows: usize) {
+        if self.divisor == 1. {
+            self.divisor = 2. * rows.next_power_of_two() as f64;
+            self.sum /= self.divisor;
+        }
+        let term = value / self.divisor;
+        let next = self.sum + term;
+        self.tail += roundoff(self.sum, term, next) * self.divisor + (value - term * self.divisor);
+        self.sum = next;
+    }
+
+    fn statistic(self, rows: usize) -> (usize, Option<f64>) {
+        let count = rows - self.gaps;
+        (count, (count > 0).then(|| self.finish(count as f64)))
+    }
+
+    pub(crate) fn finish(self, n: f64) -> f64 {
+        let total = self.sum * self.divisor + self.tail;
+        if total.is_finite() {
+            return total / n;
+        }
+        // Even the correction alone can push the sum over MAX. Divide
+        // first and account for rounding before restoring the input units.
+        let mean = self.sum / n;
+        let remainder = (-mean).mul_add(n, self.sum) + self.tail / self.divisor;
+        (mean + remainder / n) * self.divisor
+    }
 }
 
 impl SimpleImputer {
@@ -47,25 +118,69 @@ impl SimpleImputer {
     }
 
     pub fn fit(&self, x: &Matrix) -> Result<Imputation> {
+        self.fit_with_options(x, false)
+    }
+
+    /// Optionally append flags for training columns with missing values,
+    /// even when their imputed values are dropped.
+    pub fn fit_with_options(&self, x: &Matrix, add_indicator: bool) -> Result<Imputation> {
         validate(x)?;
-        let mut statistics = Vector::from_elem(x.ncols(), f64::NAN);
+        let (rows, width) = x.dim();
+        if matches!(self.strategy, Strategy::Mean) {
+            // Scan packed rows once instead of revisiting a cache line for
+            // each feature. Strided inputs need only one accumulator at a time.
+            if let Some(data) = x.as_slice() {
+                let mut means = vec![Mean::EMPTY; width];
+                for row in data.chunks_exact(width) {
+                    for (mean, &value) in means.iter_mut().zip(row) {
+                        mean.observe(value, rows);
+                    }
+                }
+                return self.fit_columns(x.dim(), add_indicator, |j| means[j].statistic(rows));
+            }
+            return self.fit_columns(x.dim(), add_indicator, |j| {
+                let mut mean = Mean::EMPTY;
+                for &value in x.column(j) {
+                    mean.observe(value, rows);
+                }
+                mean.statistic(rows)
+            });
+        }
+        self.fit_columns(x.dim(), add_indicator, |j| {
+            let mut values: Vec<_> = x
+                .column(j)
+                .iter()
+                .copied()
+                .filter(|v| !v.is_nan())
+                .collect();
+            values.sort_unstable_by(f64::total_cmp);
+            let median = (!values.is_empty()).then(|| quantile(&values, 0.5));
+            (values.len(), median)
+        })
+    }
+
+    // Both representations must learn the same output layout, including
+    // indicators for dropped columns and the keep-empty zero fallback.
+    fn fit_columns(
+        &self,
+        (rows, width): (usize, usize),
+        add_indicator: bool,
+        mut statistic: impl FnMut(usize) -> (usize, Option<f64>),
+    ) -> Result<Imputation> {
+        let mut statistics = Vector::from_elem(width, f64::NAN);
         let mut retained = Vec::new();
-        for (j, col) in x.columns().into_iter().enumerate() {
-            let present = col.iter().copied().filter(|v| !v.is_nan());
-            let value = match self.strategy {
-                Strategy::Mean => {
-                    let (n, mean) = present.fold((0_usize, 0.), |(n, m), v| {
-                        let k = (n + 1) as f64;
-                        (n + 1, m * (n as f64 / k) + v / k)
-                    });
-                    (n > 0).then_some(mean)
-                }
-                Strategy::Median => {
-                    let mut values: Vec<_> = present.collect();
-                    values.sort_unstable_by(f64::total_cmp);
-                    (!values.is_empty()).then(|| quantile(&values, 0.5))
-                }
-            };
+        let mut indicator = add_indicator.then(|| MissingIndicator {
+            width,
+            columns: Vec::new(),
+            error_on_new: false,
+        });
+        for j in 0..width {
+            let (count, value) = statistic(j);
+            if count < rows
+                && let Some(flags) = &mut indicator
+            {
+                flags.columns.push(j);
+            }
             if let Some(v) = value.or(self.keep_empty_features.then_some(0.)) {
                 if !v.is_finite() {
                     return Err("invalid imputation statistic");
@@ -77,11 +192,24 @@ impl SimpleImputer {
         Ok(Imputation {
             statistics,
             retained,
+            indicator,
         })
     }
 }
 
 impl Imputation {
+    /// Input column indices of the imputed values, before any indicators.
+    pub fn retained_features(&self) -> &[usize] {
+        &self.retained
+    }
+    /// Fitted flag columns, including an empty set when training had no gaps.
+    pub fn indicator(&self) -> Option<&MissingIndicator> {
+        self.indicator.as_ref()
+    }
+    /// Original input indices of flags appended by `transform`.
+    pub fn indicator_features(&self) -> &[usize] {
+        self.indicator().map_or(&[], MissingIndicator::features)
+    }
     pub fn statistics(&self) -> &Vector {
         &self.statistics
     }
@@ -90,9 +218,14 @@ impl Imputation {
         if x.ncols() != self.statistics.len() {
             return Err("feature count mismatch");
         }
+        let flags = self.indicator_features();
+        let width = self.retained.len();
         Ok(Matrix::from_shape_fn(
-            (x.nrows(), self.retained.len()),
+            (x.nrows(), width + flags.len()),
             |(i, j)| {
+                if j >= width {
+                    return f64::from(x[[i, flags[j - width]]].is_nan());
+                }
                 let c = self.retained[j];
                 let v = x[[i, c]];
                 if v.is_nan() { self.statistics[c] } else { v }

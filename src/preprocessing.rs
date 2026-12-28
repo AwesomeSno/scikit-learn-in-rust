@@ -1,11 +1,12 @@
 //! Feature transformations, categorical encodings and incremental scaling.
-use crate::{Axis, Matrix, Result, Vector, check};
+use crate::{Axis, Matrix, Result, Vector, check, csr::CsrMatrix};
+use ndarray::ArrayViewMut1;
 use rayon::prelude::*;
 
 mod standard;
-pub use standard::StandardScaler;
+pub use standard::{ObservedStandardScaler, StandardScaler};
 mod scaling;
-pub use scaling::{MaxAbsScaler, MinMaxScaler, RobustScaler};
+pub use scaling::{MaxAbsScaler, MinMaxScaler, RobustOptions, RobustScaler};
 pub(crate) mod quantiles;
 pub use quantiles::{QuantileMap, QuantileOutput, QuantileTransformer};
 mod power;
@@ -15,11 +16,18 @@ pub use bins::{BinMap, BinStrategy, KBinsDiscretizer, QuantileMethod};
 mod splines;
 pub use splines::{SplineExtrapolation, SplineKnots, SplineMap, SplineTransformer};
 mod labels;
-pub use labels::{LabelBinarizer, LabelEncoder, MultiLabelBinarizer};
+pub use labels::{LabelBinarizer, LabelEncoder};
+mod multilabel;
+pub use multilabel::MultiLabelBinarizer;
 mod categorical;
-pub use categorical::{DropCategory, OneHotEncoder, OrdinalEncoder};
+pub use categorical::{
+    CategoryOptions, DecodedCategory, DropCategory, MinFrequency, OneHotEncoder, OrdinalEncoder,
+    UnknownCategory,
+};
 mod target;
 pub use target::{TargetEncoder, TargetMap, TargetType};
+mod time_decay;
+pub use time_decay::{GroupTimeDecay, ReadingTime, group_time_decay};
 mod polynomial;
 pub use polynomial::{PolynomialFeatures, PolynomialMap};
 mod function;
@@ -59,6 +67,7 @@ pub(crate) fn standard_divisor(mean: f64, scatter: f64, n: f64) -> f64 {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Norm {
     L1,
     L2,
@@ -79,21 +88,37 @@ impl Normalizer {
         x.axis_iter_mut(Axis(0))
             .into_par_iter()
             .with_min_len(256)
-            .for_each(|mut row| {
-                let largest = row.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
-                if largest == 0. {
-                    return;
-                }
-                // Normalize in two stages so squaring extreme magnitudes stays finite.
-                row /= largest;
-                let norm = match self.0 {
-                    Norm::L1 => row.iter().map(|v| v.abs()).sum(),
-                    Norm::L2 => row.dot(&row).sqrt(),
-                    Norm::Max => return,
-                };
-                row /= norm;
-            });
+            .for_each(|row| self.normalize(row));
         Ok(())
+    }
+
+    /// Normalize only stored entries. Empty rows and explicit zeros retain
+    /// their positions; no buffer depends on the number of columns.
+    pub fn transform_sparse(&self, x: &CsrMatrix) -> CsrMatrix {
+        let mut out = x.clone();
+        self.transform_sparse_inplace(&mut out);
+        out
+    }
+
+    pub fn transform_sparse_inplace(&self, x: &mut CsrMatrix) {
+        for i in 0..x.shape().0 {
+            self.normalize(ArrayViewMut1::from(x.row_mut(i).1));
+        }
+    }
+
+    fn normalize(&self, mut row: ArrayViewMut1<'_, f64>) {
+        let largest = row.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+        if largest == 0. {
+            return;
+        }
+        // Normalize in two stages so squaring extreme magnitudes stays finite.
+        row /= largest;
+        let norm = match self.0 {
+            Norm::L1 => row.iter().map(|v| v.abs()).sum(),
+            Norm::L2 => row.dot(&row).sqrt(),
+            Norm::Max => return,
+        };
+        row /= norm;
     }
 }
 
@@ -108,10 +133,33 @@ impl Binarizer {
 
     pub fn transform_inplace(&self, x: &mut Matrix) -> Result<()> {
         check(x, x.ncols())?;
+        self.check_threshold()?;
+        x.mapv_inplace(|v| f64::from(v > self.0));
+        Ok(())
+    }
+
+    /// Keep a single one for each value above the threshold. A negative
+    /// threshold would turn even an absent entry into a one.
+    pub fn transform_sparse(&self, x: &CsrMatrix) -> Result<CsrMatrix> {
+        self.check_threshold()?;
+        if self.0 < 0. {
+            return Err("cannot binarize a sparse matrix with threshold < 0");
+        }
+        let mut offsets = Vec::with_capacity(x.shape().0 + 1);
+        let mut indices = Vec::new();
+        offsets.push(0);
+        for i in 0..x.shape().0 {
+            indices.extend(x.row(i).filter_map(|(j, v)| (v > self.0).then_some(j)));
+            offsets.push(indices.len());
+        }
+        let values = vec![1.; indices.len()];
+        CsrMatrix::new(x.shape(), offsets, indices, values)
+    }
+
+    fn check_threshold(&self) -> Result<()> {
         if !self.0.is_finite() {
             return Err("threshold must be finite");
         }
-        x.mapv_inplace(|v| f64::from(v > self.0));
         Ok(())
     }
 }
@@ -124,8 +172,22 @@ pub(crate) fn quantile(sorted: &[f64], q: f64) -> f64 {
 }
 
 /// Center a train Gram matrix or a test-by-train cross kernel in feature space.
+#[derive(Clone)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct KernelCenterer {
     column_mean: Vector,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for KernelCenterer {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "KernelCenterer", deny_unknown_fields)]
+        struct State {
+            column_mean: Vector,
+        }
+        Self::from_means(State::deserialize(d)?.column_mean).map_err(serde::de::Error::custom)
+    }
 }
 
 impl KernelCenterer {
@@ -134,9 +196,13 @@ impl KernelCenterer {
     }
     pub fn fit(k: &Matrix) -> Result<Self> {
         check(k, k.nrows())?;
-        Ok(Self {
-            column_mean: k.mean_axis(Axis(0)).unwrap(),
-        })
+        Self::from_means(k.mean_axis(Axis(0)).unwrap())
+    }
+    fn from_means(column_mean: Vector) -> Result<Self> {
+        if column_mean.mean().is_none_or(|mean| !mean.is_finite()) {
+            return Err("expected finite kernel means");
+        }
+        Ok(Self { column_mean })
     }
     pub fn transform(&self, k: &Matrix) -> Result<Matrix> {
         let mut centered = k.clone();

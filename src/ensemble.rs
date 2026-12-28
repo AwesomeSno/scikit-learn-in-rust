@@ -21,9 +21,9 @@ pub use voting_classifier::{
 
 mod histogram;
 pub use histogram::{
-    FittedHistGradientBoostingClassifier, FittedHistGradientBoostingRegressor, HistBoostedTrees,
-    HistBoostingOptions, HistGradientBoostingClassifier, HistGradientBoostingRegressor, HistNode,
-    HistTree,
+    FittedHistGradientBoostingClassifier, FittedHistGradientBoostingRegressor, HistAucSelection,
+    HistBoostedTrees, HistBoostingOptions, HistBoostingSeeds, HistGradientBoostingClassifier,
+    HistGradientBoostingRegressor, HistNode, HistRegressionLoss, HistTree,
 };
 
 mod isolation_forest;
@@ -38,7 +38,8 @@ pub use crate::tree::{
     },
     forest::{
         ExtraTreesClassifier, ExtraTreesRegressor, FittedForestClassifier, FittedForestRegressor,
-        Forest, ForestOptions, OutOfBag, RandomForestClassifier, RandomForestRegressor,
+        Forest, ForestClassWeight, ForestOptions, OutOfBag, RandomForestClassifier,
+        RandomForestRegressor,
     },
 };
 use crate::{Array1, Matrix, Result, Vector, check, supervised};
