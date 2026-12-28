@@ -128,6 +128,26 @@ sensitivity to group composition with **fixed predictions**. It excludes
 training and model-selection uncertainty and has no significance-test
 or competition-win interpretation.
 
+### When does a group-pair table pay off?
+
+For repeated draws from relatively few groups, call
+[`prepare_draws`](https://dmoliveira.github.io/scikit-learn-in-rust/api/sklearn_rust/metrics/native/struct.PairedAucBootstrap.html#method.prepare_draws)
+on the fitted AUC plan. The resulting `AucDrawTable` has the same `groups`,
+`difference`, `resample` and `sample` methods. It owns the group counts and
+the table, so you can drop the sorted plan if you no longer need it.
+
+Each cell counts twice the credit for positives in one group against
+negatives in another, first ranking minus second, including within-group
+pairs on the diagonal. A draw multiplies each cell by the two group
+multiplicities and sums the result before dividing by twice the resampled
+positive-negative pair count. The result matches the scan bit for bit.
+
+Building the table takes O(rows × groups) work. It keeps one signed count
+per ordered group pair and takes O(groups²) work per draw. Preparation
+rejects more than 128 groups or more than 16 million row-group
+combinations per ranking. For single draws and large group counts, use
+the original sorted plan. It remains the default.
+
 ## Two errors on the same items
 
 One item can change both conclusions. In the [ten-reading

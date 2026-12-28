@@ -1,6 +1,9 @@
 use super::binary_ranking::{auc_positive, concordance};
 use crate::{Labels, Result, Vector, mt19937::Mt19937};
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod profile;
+
 pub(super) fn validate_counts(counts: &[usize], groups: usize) -> Result<()> {
     if counts.len() != groups
         || counts.iter().try_fold(0usize, |a, &b| a.checked_add(b)) != Some(groups)
@@ -96,6 +99,38 @@ impl Order {
             pair
         }))
     }
+
+    // Indexed by positive group, then negative group. A tied pair adds
+    // one, and a strict win adds two. The second ordering subtracts.
+    fn add_pair_counts(&self, groups: usize, sign: i128, table: &mut [i128]) -> Vec<usize> {
+        let mut below = vec![0; groups];
+        let mut tied = vec![0; groups];
+        let mut start = 0;
+        for &end in &self.ends {
+            let block = &self.rows[start..end];
+            start = end;
+            for &(group, label) in block {
+                if label == 0 {
+                    tied[group] += 1;
+                }
+            }
+            for &(group, label) in block {
+                if label == 1 {
+                    let row = &mut table[group * groups..(group + 1) * groups];
+                    for ((cell, &lower), &equal) in row.iter_mut().zip(&below).zip(&tied) {
+                        *cell += sign * (2 * lower as i128 + equal as i128);
+                    }
+                }
+            }
+            for &(group, label) in block {
+                if label == 0 {
+                    below[group] += 1;
+                    tied[group] = 0;
+                }
+            }
+        }
+        below
+    }
 }
 
 /// Cache both ascending score orders and their tie blocks once. The higher
@@ -119,6 +154,21 @@ pub struct PairedAucBootstrap {
     sizes: Vec<usize>,
     first: Order,
     second: Order,
+}
+
+const MAX_TABLE_GROUPS: usize = 128;
+const MAX_TABLE_WORK: usize = 16_000_000;
+
+/// An owned group-pair table for repeated draws of a [`PairedAucBootstrap`].
+///
+/// Its integer counts give exactly the same differences as the sorted scan.
+/// It retains no per-observation predictions, so the original plan can be
+/// dropped once this table is prepared.
+#[derive(Debug)]
+pub struct AucDrawTable {
+    keys: Vec<usize>,
+    classes: Vec<(usize, usize)>,
+    pairs: Vec<i128>,
 }
 
 impl PairedAucBootstrap {
@@ -158,6 +208,44 @@ impl PairedAucBootstrap {
         &self.keys
     }
 
+    /// Prepare the group-pair table for many draws with few groups. Preparing
+    /// costs O(rows × groups) and retains O(groups²) counts. Reject more than
+    /// 128 groups or more than 16 million row-group combinations per ranking.
+    /// Use [`Self::difference`], [`Self::resample`] or [`Self::sample`] for
+    /// short runs or inputs outside these bounds.
+    ///
+    /// ```
+    /// use sklearn_rust::{array, metrics::PairedAucBootstrap};
+    /// let plan = PairedAucBootstrap::new(&array![1,0,1,0],
+    ///     &array![1.,0.,1.,0.], &array![0.,1.,0.,1.], &[10,10,20,20])?;
+    /// let table = plan.prepare_draws()?;
+    /// assert_eq!(table.sample(32, 42)?, plan.sample(32, 42)?);
+    /// assert_eq!(table.difference(&[0,2])?, Some(1.));
+    /// # Ok::<_, sklearn_rust::Error>(())
+    /// ```
+    pub fn prepare_draws(&self) -> Result<AucDrawTable> {
+        let groups = self.keys.len();
+        if groups > MAX_TABLE_GROUPS || self.first.rows.len() > MAX_TABLE_WORK / groups {
+            return Err(
+                "AUC draw table exceeds its group or preparation work limit; use the sorted scan",
+            );
+        }
+        let mut pairs = vec![0; groups * groups];
+        let negative = self.first.add_pair_counts(groups, 1, &mut pairs);
+        self.second.add_pair_counts(groups, -1, &mut pairs);
+        let classes = self
+            .sizes
+            .iter()
+            .zip(negative)
+            .map(|(&n, neg)| (neg, n - neg))
+            .collect();
+        Ok(AucDrawTable {
+            keys: self.keys.clone(),
+            classes,
+            pairs,
+        })
+    }
+
     /// Exactly G draws from G groups. A single-class draw is undefined.
     pub fn difference(&self, counts: &[usize]) -> Result<Option<f64>> {
         validate_counts(counts, self.keys.len())?;
@@ -169,9 +257,7 @@ impl PairedAucBootstrap {
         let (b, _) = self.second.count(counts);
         // Take the integer difference before conversion, so rounding two
         // near-equal AUCs cannot turn a win or loss into a tie.
-        let denom = 2 * neg as u128 * (n - neg) as u128;
-        let gap = a.abs_diff(b) as f64 / denom as f64;
-        Ok(Some(if a < b { -gap } else { gap }))
+        Ok(Some(normalize_gap(a as i128 - b as i128, neg, n - neg)))
     }
 
     /// Stream explicit multiplicity vectors. Repeated draws count separately.
@@ -180,52 +266,158 @@ impl PairedAucBootstrap {
         I: IntoIterator<Item = T>,
         T: AsRef<[usize]>,
     {
-        self.summarize(draws.into_iter().map(|d| self.difference(d.as_ref())))
+        summarize(
+            self.keys.len(),
+            draws.into_iter().map(|d| self.difference(d.as_ref())),
+            |counts| self.difference(counts),
+        )
     }
 
     /// MT19937 with masked rejection sampling of uniform group indices.
     /// Uses one G-element count vector and retains one scalar per valid
     /// draw for quantiles. Never replaces a single-class draw.
     pub fn sample(&self, draws: usize, seed: u32) -> Result<AucBootstrapReport> {
-        if draws > isize::MAX as usize / size_of::<f64>() {
-            return Err("too many bootstrap draws");
-        }
-        self.summarize(sampled(self.keys.len(), draws, seed, |counts| {
+        sample_report(self.keys.len(), draws, seed, |counts| {
             self.difference(counts)
-        }))
+        })
+    }
+}
+
+impl AucDrawTable {
+    /// Multiplicities use the same ascending group keys as the sorted scan.
+    pub fn groups(&self) -> &[usize] {
+        &self.keys
     }
 
-    fn summarize(
-        &self,
-        draws: impl Iterator<Item = Result<Option<f64>>>,
-    ) -> Result<AucBootstrapReport> {
-        let mut differences = Vec::new();
-        let (mut wins, mut losses, mut undefined) = (0, 0, 0);
-        for result in draws {
-            if let Some(d) = result? {
-                wins += usize::from(d > 0.);
-                losses += usize::from(d < 0.);
-                differences.push(d);
-            } else {
-                undefined += 1;
+    /// Evaluate one multiplicity vector in O(groups²) time, without scanning rows.
+    /// Single-class draws return `None` as on the sorted path.
+    pub fn difference(&self, counts: &[usize]) -> Result<Option<f64>> {
+        let groups = self.keys.len();
+        validate_counts(counts, groups)?;
+        let (neg, pos) = self
+            .classes
+            .iter()
+            .zip(counts)
+            .fold((0, 0), |(neg, pos), (&(n, p), &c)| {
+                (neg + n * c, pos + p * c)
+            });
+        if neg == 0 || pos == 0 {
+            return Ok(None);
+        }
+        // Each absolute cell is at most twice its number of positive-negative
+        // pairs. The sum of the absolute weighted cells is <= 2*pos*neg,
+        // which is below i128::MAX since pos + neg fits usize (at most 64 bits).
+        let mut numerator = 0i128;
+        for (row, &count) in self.pairs.chunks_exact(groups).zip(counts) {
+            if count != 0 {
+                let subtotal: i128 = row
+                    .iter()
+                    .zip(counts)
+                    .map(|(&gap, &c)| gap * c as i128)
+                    .sum();
+                numerator += subtotal * count as i128;
             }
         }
-        let valid = differences.len();
-        let attempted = valid + undefined;
-        if attempted == 0 {
-            return Err("expected at least one bootstrap draw");
-        }
-        differences.sort_unstable_by(f64::total_cmp);
-        let observed = self.difference(&vec![1; self.keys.len()])?.unwrap();
-        Ok(AucBootstrapReport {
-            observed,
-            attempted,
-            valid,
-            undefined,
-            wins,
-            ties: valid - wins - losses,
-            losses,
-            differences,
+        Ok(Some(normalize_gap(numerator, neg, pos)))
+    }
+
+    /// Stream explicit draws; validation and quantiles match the sorted scan.
+    pub fn resample<I, T>(&self, draws: I) -> Result<AucBootstrapReport>
+    where
+        I: IntoIterator<Item = T>,
+        T: AsRef<[usize]>,
+    {
+        summarize(
+            self.keys.len(),
+            draws.into_iter().map(|d| self.difference(d.as_ref())),
+            |counts| self.difference(counts),
+        )
+    }
+
+    /// Use the same seeded draws and reporting rules as the sorted scan.
+    pub fn sample(&self, draws: usize, seed: u32) -> Result<AucBootstrapReport> {
+        sample_report(self.keys.len(), draws, seed, |counts| {
+            self.difference(counts)
         })
+    }
+}
+
+fn normalize_gap(gap: i128, neg: usize, pos: usize) -> f64 {
+    let denom = 2 * neg as u128 * pos as u128;
+    gap as f64 / denom as f64
+}
+
+fn sample_report(
+    groups: usize,
+    draws: usize,
+    seed: u32,
+    difference: impl Fn(&[usize]) -> Result<Option<f64>>,
+) -> Result<AucBootstrapReport> {
+    if draws > isize::MAX as usize / size_of::<f64>() {
+        return Err("too many bootstrap draws");
+    }
+    summarize(
+        groups,
+        sampled(groups, draws, seed, &difference),
+        &difference,
+    )
+}
+
+fn summarize(
+    groups: usize,
+    draws: impl Iterator<Item = Result<Option<f64>>>,
+    difference: impl FnOnce(&[usize]) -> Result<Option<f64>>,
+) -> Result<AucBootstrapReport> {
+    let mut differences = Vec::new();
+    let (mut wins, mut losses, mut undefined) = (0, 0, 0);
+    for result in draws {
+        if let Some(d) = result? {
+            wins += usize::from(d > 0.);
+            losses += usize::from(d < 0.);
+            differences.push(d);
+        } else {
+            undefined += 1;
+        }
+    }
+    let valid = differences.len();
+    let attempted = valid + undefined;
+    if attempted == 0 {
+        return Err("expected at least one bootstrap draw");
+    }
+    differences.sort_unstable_by(f64::total_cmp);
+    let observed = difference(&vec![1; groups])?.unwrap();
+    Ok(AucBootstrapReport {
+        observed,
+        attempted,
+        valid,
+        undefined,
+        wins,
+        ties: valid - wins - losses,
+        losses,
+        differences,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_pair_counts_near_the_resampled_row_limit() -> Result<()> {
+        // The largest group drawn twice nearly reaches usize::MAX rows,
+        // even though such a row allocation is not possible in a test.
+        let positive = usize::MAX / 4;
+        let negative = positive + 1;
+        let gap = 2 * positive as i128 * negative as i128;
+        let table = AucDrawTable {
+            keys: vec![0, 1],
+            classes: vec![(negative, positive); 2],
+            pairs: vec![gap, gap, -gap, -gap],
+        };
+        assert_eq!(table.difference(&[2, 0])?, Some(1.));
+        assert_eq!(table.difference(&[0, 2])?, Some(-1.));
+        assert_eq!(table.difference(&[1, 1])?.unwrap().to_bits(), 0);
+        assert!(table.difference(&[usize::MAX, 1]).is_err());
+        Ok(())
     }
 }
