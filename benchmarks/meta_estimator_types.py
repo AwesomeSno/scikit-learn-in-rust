@@ -6,7 +6,7 @@ from numpy.typing import NDArray
 from typing_extensions import assert_type
 
 from sklearn_rust import (
-    CalibratedClassifierCV, ClassifierChain, ColumnTransformer, KernelRidge, LogisticRegression,
+    CalibratedClassifierCV, ClassifierChain, ColumnTransformer, FeatureUnion, KernelRidge, LogisticRegression,
     MultiOutputClassifier, MultiOutputRegressor,
     OneVsOneClassifier, OneVsRestClassifier, OutputCodeClassifier, RegressorChain, Ridge,
     TransformedTargetRegressor,
@@ -30,6 +30,10 @@ class Calibrated(CalibratedClassifierCV):
 
 
 class Columns(ColumnTransformer):
+    pass
+
+
+class Union(FeatureUnion):
     pass
 
 
@@ -61,6 +65,12 @@ def check_sparse(x: Sparse, y: NDArray[np.intp]) -> None:
     else:
         assert_type(block.format, Literal["csr"])
         assert_type(block.toarray(), NDArray[np.generic])
+    union = assert_type(Union([("raw", "passthrough")], n_jobs=2).fit(x, y), Union)
+    value = union.transform(x)
+    if isinstance(value, np.ndarray):
+        assert_type(value, NDArray[np.generic])
+    else:
+        assert_type(value.format, Literal["csr"])
 
 
 def check() -> None:
@@ -91,6 +101,12 @@ def check() -> None:
         assert_type(transformed, NDArray[np.generic])
     else:
         assert_type(transformed.nnz, int)
+    union = assert_type(Union([("raw", "passthrough")], n_jobs=2, verbose=False).fit(x), Union)
+    result = union.fit_transform(q)
+    if isinstance(result, np.ndarray):
+        assert_type(result, NDArray[np.generic])
+    else:
+        assert_type(result.nnz, int)
 
     rest = assert_type(OneVsRestClassifier(inner, verbose=0, n_jobs=2).fit(x, y), OneVsRestClassifier)
     assert_type(rest.classes_, NDArray[Any])
@@ -128,6 +144,8 @@ def check() -> None:
         cal.fit(x)  # type: ignore[call-arg]
         Columns([], n_jobs="two")  # type: ignore[arg-type]
         columns.transform()  # type: ignore[call-arg]
+        Union([], n_jobs="two")  # type: ignore[arg-type]
+        union.transform()  # type: ignore[call-arg]
 
 
 if __name__ == "__main__":
