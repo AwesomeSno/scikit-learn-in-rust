@@ -128,6 +128,66 @@ sensitivity to group composition with **fixed predictions**. It excludes
 training and model-selection uncertainty and has no significance-test
 or competition-win interpretation.
 
+### When does a group-pair table pay off?
+
+For repeated draws from relatively few groups, call
+[`prepare_draws`](https://dmoliveira.github.io/scikit-learn-in-rust/api/sklearn_rust/metrics/native/struct.PairedAucBootstrap.html#method.prepare_draws)
+on the fitted AUC plan. The resulting `AucDrawTable` has the same `groups`,
+`difference`, `resample` and `sample` methods. It owns the group counts and
+the table, so you can drop the sorted plan if you no longer need it.
+
+Each cell counts twice the credit for positives in one group against
+negatives in another, first ranking minus second, including within-group
+pairs on the diagonal. A draw multiplies each cell by the two group
+multiplicities and sums the result before dividing by twice the resampled
+positive-negative pair count. The result matches the scan bit for bit.
+
+Building the table takes O(rows × groups) work. It keeps one signed count
+per ordered group pair and takes O(groups²) work per draw. Preparation
+rejects more than 128 groups or more than 16 million row-group
+combinations per ranking. For single draws and large group counts, use
+the original sorted plan. It remains the default.
+
+One synthetic release run on an Apple M5 Pro (Rust 1.100.1) compared both
+paths on the same labels, scores and seeded draws. The test checked table
+support and warmed each path, then ran six alternating-order rounds with
+three timed calls per round.
+Preparation includes sorting both rankings and, for the table, counting
+the group pairs. Draw time includes sampling and building the report.
+Each cell is median **process CPU / elapsed milliseconds**; totals are
+timed directly. All 54 paired reports agreed.
+
+| Rows / groups / draws | Scan preparation | Scan draws | Scan total | Table preparation | Table draws | Table total |
+|---|---:|---:|---:|---:|---:|---:|
+| 1,000 / 32 / 1 | 0.110 / 0.108 | 0.027 / 0.026 | 0.140 / 0.139 | 0.196 / 0.194 | 0.009 / 0.008 | 0.208 / 0.207 |
+| 50,000 / 16 / 500 | 4.572 / 7.631 | 80.972 / 220.738 | 85.320 / 234.108 | 7.184 / 22.756 | 0.189 / 0.200 | 7.391 / 22.943 |
+| 50,000 / 128 / 500 | 5.021 / 15.889 | 80.674 / 282.987 | 85.594 / 313.618 | 17.181 / 47.240 | 5.892 / 17.790 | 22.998 / 66.554 |
+| 50,000 / 512 / 500 | 4.935 / 11.814 | 80.243 / 269.288 | 85.196 / 274.984 | — | — | — |
+
+For 16 groups, the median paired scan-to-table total ratio was 11.831×
+CPU (range 11.441–12.404×) and 10.760× elapsed (5.368–24.558×).
+For 128 groups it was 3.689× CPU and 3.621× elapsed. Host contention
+varied, especially for elapsed time. The 32-group single-draw case took
+longer with the table, and 512 groups exceeded the preparation limit.
+These timings compare two Rust execution paths on invented inputs.
+
+Repeating with the same release executable gave 11.639× CPU
+(10.822–12.193×) and 11.928× elapsed (8.309–21.282×) for 16 groups.
+All six CPU pairs and four of six elapsed pairs reached 10× in that
+repeat. At 128 groups the paired medians were 3.771× CPU and 4.446×
+elapsed. The single draw again favored the scan.
+
+Reproduce on Linux or macOS. The test prints one JSON record per call
+with preparation, draws and total in `[process_cpu_ns, elapsed_ns]` order.
+Take the median of three calls within each round, then the median across
+rounds. For paired speed ratios, divide scan time by table time within
+each call before taking these medians.
+
+```sh
+RAYON_NUM_THREADS=1 cargo test --locked --release --lib profile_paired_draw_table \
+  -- --ignored --nocapture
+```
+
 ## Two errors on the same items
 
 One item can change both conclusions. In the [ten-reading

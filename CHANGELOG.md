@@ -30,6 +30,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
   reference and pool rows out of fold, and keep query items fixed across
   support masks. See the [worked examples](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md)
   (#768, #769, #770).
+- Rust `PairedAucBootstrap::prepare_draws` builds an optional group-pair
+  table for [repeated AUC draws](docs/research/grouped-statistics.md#when-does-a-group-pair-table-pay-off)
+  with few groups. It gives the same results as the sorted scan (#789).
 - Rust `PairedRegressionBootstrap` resamples whole items to compare MAE
   and RMSE together at fixed predictions. It reports paired draws, joint
   outcomes and [leave-one-item changes](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/research/grouped-statistics.md#two-errors-on-the-same-items)
