@@ -1,3 +1,4 @@
+use super::site::sha256;
 use super::{chrome::Browser, notebooks::BOOKS, site};
 use anyhow::{Context, Result, ensure};
 use image::imageops::FilterType;
@@ -261,7 +262,7 @@ fn check_benchmarks(browser: &mut Browser, url: &str) -> Result<()> {
          return el('compareLink').href",
     )?;
     ensure!(
-        link == format!("{url}benchmarks/#digits"),
+        link == format!("{url}benchmarks/experiments.html#digits"),
         "benchmark link: {link}"
     );
     browser.open(link.as_str().unwrap())?;
@@ -305,7 +306,128 @@ fn check_benchmarks(browser: &mut Browser, url: &str) -> Result<()> {
         );
     }
     check_benchatlas(browser, url)?;
+    check_atlas_charts(browser, url)?;
     check_curves(browser, url)
+}
+
+fn check_atlas_charts(browser: &mut Browser, url: &str) -> Result<()> {
+    browser.open(&format!("{url}benchmarks/"))?;
+    ensure!(
+        browser.eval(
+            "const end=performance.now()+8000;
+             while(el('dashboard').hidden && performance.now()<end) await frame();
+             const last=el('versions').lastElementChild;
+             return last?.hasAttribute('aria-current') &&
+                 new URL(location.href).searchParams.get('run')===last.querySelector('b').textContent"
+        )? == true,
+        "Benchmarks should open the latest edition"
+    );
+    for width in [1280, 320] {
+        browser.resize(width, 850, 1.)?;
+        browser.open(&format!("{url}benchmarks/?run=v9&case=har-hist"))?;
+        let ok = browser.eval(r#"
+            const end=performance.now()+8000;
+            while(el('dashboard').hidden && performance.now()<end) await frame();
+            if(el('dashboard').hidden) throw Error(el('status').textContent);
+            const click=selector=>document.querySelector(selector).click();
+            const choose=(id,value)=>{
+                el(id).value=value;
+                el(id).dispatchEvent(new Event('change'));
+            };
+            const counts=()=>[...document.querySelectorAll('.wins b')].map(b=>b.textContent).join();
+            const tiles=()=>[...document.querySelectorAll('.tiles')].map(t=>t.querySelectorAll('.win').length).join();
+            const fits=[...document.querySelectorAll('#quartiles b')].map(b=>b.textContent);
+            if(counts()!=='47,51,64,14' || fits.join()!=='0.811×,1.28×,4.46×' ||
+               tiles()!==counts() || !el('intro').textContent.includes('58 of 71') ||
+               !el('intro').textContent.includes('In 31 of those') || el('reportBody').childElementCount ||
+               el('pick').value!=='har-hist' || el('variant').value!=='har-hist' || el('index').rows.length!==71 ||
+               el('whiskers').querySelectorAll('.outlier').length!==14 ||
+               document.documentElement.scrollWidth>innerWidth)
+                throw Error('v9 training distribution or deep link');
+            click('.tiles [data-case="energy-ridge-fold3"]');
+            if(el('pick').value!=='energy-ridge-fold3' || el('variant').value!==el('pick').value ||
+               el('counts').querySelectorAll('[data-active]').length!==4)
+                throw Error('tile did not select the same fold in all panels');
+            el('ranked').dispatchEvent(new KeyboardEvent('keydown',{key:'End'}));
+            if(el('pick').value!=='taxi-ridge' || !el('timed').href.endsWith('case=taxi-ridge#spread'))
+                throw Error('wrong highest ratio case');
+            click('[data-clock=cpu]');
+            click('[data-view=bars]');
+            const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+            if(!!el('ranked').querySelector('svg[data-moving]')===reduced)
+                throw Error('chart ignored the motion preference');
+            if(counts()!=='45,50,64,14' || tiles()!==counts() || el('clock').value!=='cpu' ||
+               el('counts').querySelectorAll('.shared').length!==4 || el('ranked').querySelectorAll('rect').length!==69 ||
+               el('leaders').firstElementChild.dataset.case!=='har-hist')
+                throw Error('wrong CPU ranking or shared replay included');
+            const bar=el('ranked').querySelector('rect');
+            const start=bar.getAttribute('height');
+            el('ranked').dispatchEvent(new KeyboardEvent('keydown',{key:'Home'}));
+            if(el('ranked').querySelector('[data-moving]') || el('pick').value!=='ames-ridge' ||
+               (!reduced && bar.getAttribute('height')===start))
+                throw Error('keyboard navigation did not settle the chart');
+            click('[data-metric=rss]');
+            choose('memoryScope','queryRSS');
+            if(el('leaders').firstElementChild.dataset.case!=='mnist-cluster-pixels')
+                throw Error('wrong query increase leader');
+            click('[data-metric=quality]');
+            if(el('scores').children.length!==71 || el('scores').querySelectorAll('.loss').length!==13)
+                throw Error('score directions');
+            choose('reference','baseline');
+            choose('filter','quality');
+            if(el('index').rows.length!==1 || el('index').querySelector('a').dataset.case!=='energy-ridge-fold3')
+                throw Error('wrong quality filter for historical Rust');
+            choose('pick','electricity-online-history');
+            if(counts()!=='60,59,39,0' || !el('curveTitle').textContent.includes('replay') ||
+               el('batches').max!=='2' || document.documentElement.scrollWidth>innerWidth)
+                throw Error('wrong v9 replay');
+
+            const versions=[...el('versions').children];
+            el('history').open=true;
+            const until=performance.now()+15000;
+            while(el('history').querySelector('table').hidden && performance.now()<until) await frame();
+            if(versions.length<9 || el('historyRows').rows.length!==versions.length ||
+               el('historyRows').textContent.includes('failed') || !el('permalink').href.endsWith('#history'))
+                throw Error('missing verified case history');
+            el('history').open=false;
+            choose('filter','all');
+            choose('reference','sklearn');
+            click('[data-metric=fit]');
+            click('[data-clock=elapsed]');
+            for(const [i,a] of versions.entries()) {
+                a.click();
+                while(el('dashboard').hasAttribute('aria-busy') && performance.now()<until) await frame();
+                const number=i+1, run='v'+number, n=number===1?70:71;
+                const raw=new URL(el('timed').href).searchParams;
+                if(!a.hasAttribute('aria-current') || el('pick').value!=='electricity-online-history' ||
+                   raw.get('run')!==run || raw.get('case')!==el('pick').value ||
+                   el('variant').value!==el('pick').value || tiles()!==counts() ||
+                   (raw.get('vs')||'sklearn')!=='sklearn' || el('cpu').disabled!==(number<6) ||
+                   el('issues').hidden!==(number!==9) || el('index').rows.length!==n ||
+                   a.querySelector('span').textContent!==counts().split(',')[0]+'/'+n ||
+                   el('ranked').querySelectorAll('rect').length!==n ||
+                   el('batches').max!==(i?'2':'3') || document.documentElement.scrollWidth>innerWidth)
+                    throw Error('wrong coverage, replay or trial link for '+run);
+                if(number===1 && counts()!=='29,38,63,13') throw Error('wrong original screen');
+                if(number===2 && counts()!=='39,35,62,14') throw Error('v2 charts must include Taxi');
+                if(number===7) {
+                    choose('reference','baseline');
+                    click('[data-metric=rss]');
+                    choose('memoryScope','queryRSS');
+                    if(el('unscaled').children.length!==2 || el('ranked').querySelectorAll('rect').length!==67 ||
+                       /NaN|Infinity/.test(el('ranked').innerHTML)) throw Error('zero RSS on a log scale');
+                    choose('reference','sklearn');
+                    click('[data-metric=fit]');
+                }
+            }
+            return true;
+        "#)?;
+        ensure!(ok == true, "BenchAtlas charts failed at {width}px");
+    }
+    println!(
+        "Verified every BenchAtlas edition, chart history, outcome tiles and motion at 1280 and 320 px"
+    );
+    Ok(())
 }
 
 #[test]
@@ -313,48 +435,87 @@ fn check_benchmarks(browser: &mut Browser, url: &str) -> Result<()> {
 fn benchatlas_study() -> Result<()> {
     let url = site::preview(super::root()?.join("docs"), 0)?;
     let mut browser = Browser::launch()?;
-    browser.open(&format!("{url}benchmarks/"))?;
+    browser.open(&format!("{url}benchmarks/experiments.html"))?;
     check_benchatlas(&mut browser, &url)
 }
 
 fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
-    let link = browser
-        .eval("return document.querySelector('a[href=\"benchatlas.html?run=v8#results\"]').href")?;
-    ensure!(link == format!("{url}benchmarks/benchatlas.html?run=v8#results"));
+    let link = browser.eval("return el('allTrials').href")?;
+    ensure!(link == format!("{url}benchmarks/#results"));
     browser.open(link.as_str().unwrap())?;
-    let mut study = Value::Null;
+    let mut verified = 0;
     for width in [1280, 320] {
         browser.resize(width, 850, 1.)?;
-        study = browser.eval(r#"
-            let verified=0;
-            const ready=async()=>{
-                const end=performance.now()+5000;
-                while((el('result').hidden || el('versus').disabled) && performance.now()<end) await frame();
-                if(el('result').hidden || el('versus').disabled) throw Error(el('status').textContent);
-            };
-            const choose=(id,value)=>{
-                el(id).value=value;
-                el(id).dispatchEvent(new Event('change'));
-            };
-            choose('run','screen');
-            await ready();
-            choose('versus','sklearn');
-            if([...el('counts').querySelectorAll('b')].map(b=>parseInt(b.textContent)).join()!=='29,38,63' ||
-               !el('comparison').textContent.includes('vs scikit-learn') ||
-               new URL(el('share').href).searchParams.get('vs')!=='sklearn')
-                throw Error('wrong comparison with scikit-learn');
-             for(const [run,expected] of [
-                 ['screen',70],['v8',71],['v7',71],['v6',71],['v5',71],['v4',71],['v3',71],['v2',71],
+        let runs = browser.eval(r#"
+             const end=performance.now()+5000;
+             while(el('result').hidden && performance.now()<end) await frame();
+             if(el('result').hidden) throw Error(el('status').textContent);
+             const editions=[...el('run').options].map(o=>o.value).filter(k=>/^v\d+$/.test(k));
+             if(editions.length<8) throw Error('missing benchmark editions');
+             return [
+                 ['screen',70],...editions.map(k=>[k,71]),
                  ['forest',9],['lanes',9],['paths',6],['housing',2],['terms',2],
                  ['gradients',10],['recheck',4],
                  ['binary',5],['softmax',2],['query',5],['blocks',5],['maximum',3],['wide',3],['widecheck',3],['ridge',6],
-                 ['bins',7],['scans',7],['histogram',7],['bounds',5],['lloyd',5],['quality',13],['paired',4],
-             ]) {
+                 ['bins',7],['scans',7],['histogram',7],['products',5],['bounds',5],['lloyd',5],['quality',13],['paired',4],
+             ];
+        "#)?;
+        // Keep the browser timeout per recording as editions accumulate.
+        verified = 0;
+        for spec in runs.as_array().context("missing BenchAtlas recordings")? {
+            let check = r#"
+                 const [run,expected]=RUN_AND_SIZE;
+                 const choose=(id,value)=>{
+                     el(id).value=value;
+                     el(id).dispatchEvent(new Event('change'));
+                 };
                  choose('run',run);
-                 await ready();
-                 const priorRun={v8:'v7',v7:'v6'}[run];
-                 if(el('clocks').hidden!==!['v6','v7','v8'].includes(run) ||
-                    el('recurring').hidden!==!priorRun || el('reuse').hidden!==(run!=='v8'))
+                 const deadline=performance.now()+5000;
+                 while(el('reference').disabled && performance.now()<deadline) await frame();
+                 if(el('reference').disabled || el('run').value!==run) throw Error(el('status').textContent);
+                 const version=/^v\d+$/.test(run)?Number(run.slice(1)):run==='screen'?1:0;
+                 choose('reference',version?'sklearn':'baseline');
+                 const screen={
+                     v9:['mnist-cluster-pixels','c0b779a6','47,51,64,14',31,52,35,'cancer-extra','v8',26,29,'ieee-linear',32],
+                     v8:['arxiv-ridge_class','164035a9','45,53,65,14',29,46,29,'cover-linear','v7',27,33,'mnist-cluster-pixels',30],
+                     v7:['fraud-hist','bb63a3ca','45,54,63,14',33,34,19,'cover-linear','v6',24,29,'cover-linear'],
+                     v6:['bank-hist','bf95fd5e','44,50,65,14',29,45,29,'har-linear','v5',25,28,'fraud-hist'],
+                     v5:['santander-linear','58fdd635','46,45,66,14',28,55,38,'har-linear','v4',21,24],
+                     v4:['cover-linear','66cd9b51','39,45,64,14',24,47,32,'har-linear','v3',20,25],
+                     v3:['mnist-cluster-pixels','0403547d','41,42,64,14',25,40,32,'concrete-hist'],
+                 }[run];
+                 const example=screen?.[0] ?? (version===2?'taxi-ridge':null);
+                 if(example) {
+                     choose('dataset',example.split('-')[0]);
+                     choose('variant',example);
+                 }
+                 if(el('counts').querySelectorAll('button').length!==4*expected ||
+                    el('report').hidden!==!version || el('markdown').hidden!==!version)
+                     throw Error(`wrong case matrix or report controls for ${run}`);
+                 if(version && window.d3) {
+                     el('report').open=true;
+                     const end=performance.now()+5000;
+                     while(!el('report-case') && performance.now()<end) await frame();
+                     const ids=[...el('pick').options].flatMap(o=>[o.value,o.value,o.value]);
+                     const report=el('report-case');
+                     if(!report || !el('reportStatus').textContent.includes(`Archived v${version} `) ||
+                        [...report.querySelectorAll('[data-case]')].map(b=>b.dataset.case).join()!==ids.join() ||
+                        report.querySelectorAll('[data-active]').length!==3 ||
+                        el('markdown').href!==new URL('report.md',el('jsonl').href).href ||
+                        !el('replayCommand').textContent.includes(`atlas-v${version}.md`) ||
+                        document.documentElement.scrollWidth>innerWidth)
+                         throw Error(`wrong ${run} written report: ${el('reportStatus').textContent}`);
+                     if(version===9) {
+                         report.querySelector('[data-case="energy-ridge-fold3"]').click();
+                         if(el('variant').value!=='energy-ridge-fold3' || el('pick').value!==el('variant').value)
+                             throw Error('written report lost the selected fold');
+                         choose('pick',example);
+                     }
+                     el('report').open=false;
+                 }
+                 const priorRun=version>=7?'v'+(version-1):null;
+                 if(el('clocks').hidden!==(version<6) || el('memory').hidden!==(version<9) ||
+                    el('recurring').hidden!==!priorRun || el('reuse').hidden!==(version<8))
                      throw Error(`wrong CPU summary visibility for ${run}`);
                  if(!el('clocks').hidden) {
                      el('clocks').open=true;
@@ -365,7 +526,7 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                      const key=r=>[r.name,r.model,r.tag,r.model==='isolation' && r.options.n_estimators].filter(Boolean).join('-');
                      if(previous) el('recurring').open=true;
                      for(const engine of ['baseline','sklearn']) {
-                         choose('versus',engine);
+                         choose('reference',engine);
                          const links=[];
                          const suffix=engine==='baseline'?'&vs=baseline':'';
                          for(const [i,phase] of ['fit','predict'].entries()) {
@@ -403,18 +564,56 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                                  });
                              }
                          }
-                         if(run==='v8') {
+                         if(version>=9) {
+                             el('memory').open=true;
+                             if(el('memoryPrior').textContent!==priorRun || el('memoryCurrent').textContent!==run)
+                                 throw Error(`wrong memory table headings for ${run}`);
+                             const peak=w=>Math.max(w.fit.peak_mib,w.predict.peak_mib);
+                             for(const phase of ['peak','fit','predict']) {
+                                 choose('memoryPhase',phase);
+                                 const end=performance.now()+5000;
+                                 while(el('memoryNote').textContent.startsWith('Checking') && performance.now()<end) await frame();
+                                 const amount=w=>phase==='peak'?peak(w):w[phase].peak_mib-w[phase].baseline_mib;
+                                 const gap=(r,f=amount)=>f(r.trials[0].rust)-f(r.trials[0][engine]);
+                                 const higher=r=>(phase==='peak'||r.model!=='online') && gap(r)>0;
+                                 const before=new Map(previous.filter(higher).map(r=>[key(r),r]));
+                                 const both=batch.filter(r=>higher(r)&&before.has(key(r))).sort((a,b)=>gap(b)-gap(a));
+                                 const shown=el('memoryRows').rows;
+                                 let lower=0;
+                                 if(shown.length!==both.length || el('memoryTable').hidden!==!both.length)
+                                     throw Error(`wrong ${engine} repeated memory count for ${phase}`);
+                                 both.forEach((r,i)=>{
+                                     const old=before.get(key(r));
+                                     const peaks=[gap(old,peak),gap(r,peak)];
+                                     const label=Math.max(...peaks)<0?'Lower':Math.min(...peaks)>0?'Higher':'Mixed or tied';
+                                     if(label==='Lower') lower++;
+                                     if(shown[i].cells[3].textContent!==label)
+                                         throw Error(`wrong ${engine} peaks for ${key(r)}`);
+                                     [old,r].forEach((item,j)=>{
+                                         const link=shown[i].cells[j+1].querySelector('a');
+                                         const value=gap(item).toLocaleString('en-US',{maximumSignificantDigits:6});
+                                         if(link.search!==`?run=${j?run:priorRun}&case=${key(r)}${suffix}` || link.textContent!==value)
+                                             throw Error(`wrong ${engine} ${phase} memory gap for ${key(r)}`);
+                                     });
+                                 });
+                                 if(phase!=='peak' && !el('memoryNote').textContent.includes(`In ${lower} of those`))
+                                     throw Error(`wrong lower peak count for ${phase} against ${engine}`);
+                             }
+                         }
+                         if(run==='v8' || run==='v9') {
                              el('reuse').open=true;
                              const end=performance.now()+5000;
                              while(!el('reuseRows').rows.length && performance.now()<end) await frame();
-                             const expected=engine==='baseline' ? '1,54,60,52,10,52,61,50,100,46,60,44'
-                                                                : '1,33,38,31,10,33,39,31,100,39,41,35';
+                             const [first,old,python]=run==='v9'
+                                 ? ['mnist-cluster-pixels','1,60,61,55,10,61,59,54,100,60,59,54','1,38,39,34,10,39,40,37,100,41,39,36']
+                                 : ['arxiv-ridge_class','1,54,60,52,10,52,61,50,100,46,60,44','1,33,38,31,10,33,39,31,100,39,41,35'];
                              const shown=[...el('reuseRows').querySelectorAll('th,td')].map(c=>c.textContent).join();
-                             if(shown!==expected ||
-                                el('reuseCase').options.length!==70 || el('reuseCase').value!=='arxiv-ridge_class')
+                             if(shown!==(engine==='baseline'?old:python) ||
+                                 el('reusePrior').textContent!==priorRun || el('reuseCurrent').textContent!==run ||
+                                 el('reuseCase').options.length!==70 || el('reuseCase').value!==first)
                                  throw Error(`wrong ${engine} projections: ${shown} (${el('reuseNote').textContent}) `+
                                      `case ${el('reuseCase').value} of ${el('reuseCase').options.length} at ${innerWidth}px`);
-                             if(engine==='sklearn') {
+                             if(run==='v8' && engine==='sklearn') {
                                  const outcomes=()=>[...el('projectionRows').rows].map(r=>r.cells[3].textContent).join();
                                  if(outcomes()!=='Yes,No,No') throw Error('wrong Arxiv projection');
                                  choose('reuseCase','fraud-hist');
@@ -429,23 +628,15 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                              throw Error(`wrong ${engine} single-clock links or overflow`);
                      }
                      el('clocks').open=false;
+                     el('memory').open=false;
                      el('recurring').open=false;
                      el('reuse').open=false;
                  }
-                 const screen={
-                     v8:['arxiv-ridge_class','164035a9','45,53,65,14',29,46,29,'cover-linear','v7',27,33,'mnist-cluster-pixels',30],
-                     v7:['fraud-hist','bb63a3ca','45,54,63,14',33,34,19,'cover-linear','v6',24,29,'cover-linear'],
-                     v6:['bank-hist','bf95fd5e','44,50,65,14',29,45,29,'har-linear','v5',25,28,'fraud-hist'],
-                     v5:['santander-linear','58fdd635','46,45,66,14',28,55,38,'har-linear','v4',21,24],
-                     v4:['cover-linear','66cd9b51','39,45,64,14',24,47,32,'har-linear','v3',20,25],
-                     v3:['mnist-cluster-pixels','0403547d','41,42,64,14',25,40,32,'concrete-hist'],
-                 }[run];
                  if(screen) {
                      const [first,revision,counts,joint,faster,lower,selected,prior,both,before,slowest='cover-linear',fast=joint]=screen;
-                     if(el('versus').value!=='sklearn' || el('variant').value!==first ||
+                     if(el('reference').value!=='sklearn' || el('variant').value!==first ||
                         !el('measure').textContent.includes(revision) ||
                         !el('jsonl').href.endsWith(`/research/benchatlas-${run}/screen.jsonl`) ||
-                        el('counts').querySelectorAll('i').length!==284 ||
                         [...el('counts').querySelectorAll('b')].map(b=>parseInt(b.textContent)).join()!==counts)
                          throw Error(`wrong ${run} recording or scikit-learn overview`);
                      if(run==='v4' && el('numbers').rows[1].cells[2].textContent!=='0.631277')
@@ -472,7 +663,7 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                      choose('gapMetric','quality');
                      if(el('gapRows').rows.length!==13 || document.documentElement.scrollWidth>innerWidth)
                          throw Error(`invalid ${run} quality gaps`);
-                     choose('versus','baseline');
+                     choose('reference','baseline');
                      if(totals()!==`All,70/71,${faster},${lower}` || el('jointCase').options.length!==lower+1 ||
                         el('jointCase').querySelector('option[value="energy-ridge-fold3"]'))
                          throw Error('wrong joint comparison with historical Rust');
@@ -490,7 +681,7 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                      !el('check').textContent.includes('7.4136 min') ||
                      !el('measure').textContent.includes('b872b275') ||
                      !el('counts').textContent.includes('Prediction quality') ||
-                     el('counts').querySelectorAll('i').length!==280 ||
+                     !el('originalCounts').textContent.includes('38 / 35 / 62 / 14') ||
                      !el('jsonl').href.endsWith('/research/benchatlas-v2/screen.jsonl')))
                      throw Error('the v2 Taxi case or the 70-case comparison is missing');
                  if(run==='terms' && (el('variant').value!=='imdb-nb' ||
@@ -500,14 +691,13 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                  if(run==='forest' || run==='lanes') {
                      const file=run==='forest'?'extra-trees':'forest-lanes';
                      if(el('dataset').value!=='fraud' || !el('check').textContent.includes('output hashes match') ||
-                        el('counts').querySelectorAll('i').length!==36 ||
                         !el('jsonl').href.endsWith(`/research/${file}.jsonl`) ||
                         (run==='lanes' && (el('calls').rows.length!==21 || el('clockControl').hidden)))
                          throw Error('the Extra Trees recheck is missing');
                      el('gaps').open=true;
                      choose('gapMetric','quality');
                      if(!el('gapTable').hidden) throw Error('identical forest predictions counted as losses');
-                     choose('versus','sklearn');
+                     choose('reference','sklearn');
                      if(el('gapTable').hidden || el('gapRows').rows.length!==5 ||
                         !el('gapRows').querySelector('a[href*="case=fraud-extra&vs=sklearn"]') ||
                         document.documentElement.scrollWidth>innerWidth)
@@ -516,7 +706,7 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                  if(run==='housing' &&
                     (el('variant').value!=='housing-extra-local' || !el('shape').textContent.includes('11 features') ||
                      !el('numbers').textContent.includes('Response CPU') ||
-                     !el('check').textContent.includes('48,165') || el('counts').querySelectorAll('i').length!==8))
+                     !el('check').textContent.includes('48,165')))
                      throw Error('the Housing recipe, coordinate check or CPU timing is missing');
                  if(run==='gradients' || run==='recheck') {
                      const [first,steps]=run==='gradients' ? ['ieee','108 / 108 / 100'] : ['har','123 / 123 / 111'];
@@ -527,7 +717,6 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                  }
                  if(run==='binary' &&
                     (el('dataset').value!=='santander' || !el('check').textContent.includes('8 / 8 / 8') ||
-                     el('counts').querySelectorAll('i').length!==20 ||
                      !el('jsonl').href.endsWith('/research/binary-logistic.jsonl')))
                      throw Error('the binary logistic comparison or its solver counts are missing');
                  if(run==='softmax' &&
@@ -562,7 +751,6 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                     (el('variant').value!=='m5-ridge' || !el('shape').textContent.includes('28 targets') ||
                      !el('check').textContent.includes('Largest change between Rust predictions') ||
                      !el('numbers').textContent.includes('Max solve error') ||
-                     el('counts').querySelectorAll('i').length!==24 ||
                      !el('jsonl').href.endsWith('/research/ridge-products.jsonl')))
                       throw Error('the M5 forecast or the independent Ridge check is missing');
                  if(run==='paths' &&
@@ -575,12 +763,12 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                  if(hist) {
                      const [first,file]=hist;
                      if(el('variant').value!==first || !el('check').textContent.includes('output hashes match') ||
-                        el('counts').querySelectorAll('i').length!==28 || el('calls').rows.length!==21 ||
+                        el('calls').rows.length!==21 ||
                         !el('jsonl').href.endsWith(`/research/histogram-${file}.jsonl`))
                          throw Error(`the six-round histogram ${file} study is missing`);
                  }
-                 if(run==='lloyd'||run==='bounds') {
-                     const file=run==='bounds'?'lloyd-bounds-confirm':'lloyd-tiles';
+                 if(['lloyd','bounds','products'].includes(run)) {
+                     const file={lloyd:'lloyd-tiles',bounds:'lloyd-bounds-confirm',products:'lloyd-products'}[run];
                      if(el('variant').value!=='mnist-cluster-pixels' || !el('check').textContent.includes('30 / 30 / 30') ||
                         !el('check').textContent.includes('identical labels') || el('calls').rows.length!==21 ||
                         !el('jsonl').href.endsWith(`/research/${file}.jsonl`))
@@ -593,6 +781,12 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                         choose('variant',variant.value);
                         const key=new URL(el('share').href).searchParams.get('case');
                         const {host,row}=JSON.parse(el('raw').textContent);
+                        const chart=new URL(el('chartCase').href||location.href).searchParams;
+                        if(el('chartCase').hidden!==!(version && window.d3) || (version &&
+                           (chart.get('run')!=='v'+version || chart.get('case')!==key ||
+                            (chart.get('vs')||'sklearn')!==el('reference').value ||
+                            (window.d3 && el('pick').value!==key))))
+                            throw Error(`wrong chart return link for ${run} ${key}`);
                         if(el('clockControl').hidden===Boolean(host.cpu_timer) ||
                            el('csrNote').hidden===(run==='terms'))
                             throw Error(`wrong clock or sparse input controls for ${key}`);
@@ -654,11 +848,10 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                 const csv=await (await fetch(el('csv').href)).text();
                 if(cases.size!==expected || csv.trim().split('\n').length!==1+3*expected)
                     throw Error('missing BenchAtlas results: '+run);
-                verified+=cases.size;
-                if(['v5','v6','v7','v8'].includes(run) && ((csv.match(/,shared_replay,,,,/g)||[]).length!==6 ||
+                if(version>=5 && ((csv.match(/,shared_replay,,,,/g)||[]).length!==6 ||
                    (csv.match(/,per_phase,/g)||[]).length!==207))
                     throw Error(`wrong memory scope in the ${run} CSV`);
-                if(['v6','v7','v8'].includes(run)) {
+                if(version>=6) {
                     const [header,...rows]=csv.trim().split(/\r?\n/);
                     if(!header.endsWith(',fit_cpu_ms,response_cpu_ms,replay_cpu_ms') ||
                        rows.some(line=>{
@@ -667,39 +860,55 @@ fn check_benchatlas(browser: &mut Browser, url: &str) -> Result<()> {
                                                                    : !(+fit>0 && +query>0) || replay;
                         })) throw Error(`wrong CPU scope in the ${run} CSV`);
                 }
-            }
-            choose('dataset','news');
-            choose('versus','sklearn');
-            return {share:el('share').href,verified};
-        "#)?;
+                return cases.size;
+            "#.replace("RUN_AND_SIZE", &spec.to_string());
+            verified += browser
+                .eval(&check)?
+                .as_u64()
+                .context("missing trial count")?;
+        }
     }
-    browser.open(study["share"].as_str().context("missing BenchAtlas link")?)?;
+    let share = browser.eval(
+        "el('dataset').value='news';el('dataset').dispatchEvent(new Event('change'));
+         el('reference').value='sklearn';el('reference').dispatchEvent(new Event('change'));
+         return el('share').href",
+    )?;
+    browser.open(share.as_str().context("missing BenchAtlas link")?)?;
     ensure!(
         browser.eval(
             "const end=performance.now()+5000;
              while(el('result').hidden && performance.now()<end) await frame();
              return el('run').value==='paired' && el('dataset').value==='news' &&
-                 el('versus').value==='sklearn' && el('comparison').textContent.includes('vs scikit-learn') &&
+                 el('reference').value==='sklearn' && el('comparison').textContent.includes('vs scikit-learn') &&
                  el('calls').rows.length===15 && el('share').href===location.href"
         )? == true,
         "the shared News link lost its paired trials"
     );
-    browser.open(&format!(
-        "{url}benchmarks/benchatlas.html?case=fraud-extra#results"
-    ))?;
+    // The legacy URL immediately replaces its document. Keep the test's
+    // execution context alive across both navigations.
     ensure!(
-        browser.eval(
-            "const end=performance.now()+5000;
-             while(el('result').hidden && performance.now()<end) await frame();
-             return el('run').value==='screen' && el('variant').value==='fraud-extra' &&
-                 el('measure').textContent.includes('746357ff')"
-        )? == true,
-        "legacy case links must open the original recording"
+        browser.eval(r#"
+             for (const [query,run,key,other] of [
+                 ['case=fraud-extra','screen','fraud-extra','baseline'],
+                 ['run=v9','v9','mnist-cluster-pixels','sklearn']
+             ]) {
+                 const view=document.createElement('iframe');
+                 view.src=`benchatlas.html?${query}#results`;
+                 document.body.append(view);
+                 const get=id=>view.contentDocument?.getElementById(id);
+                 const end=performance.now()+5000;
+                 while(get('result')?.hidden!==false && performance.now()<end) await frame();
+                 const target=view.contentWindow.location;
+                 if(target.pathname!==location.pathname || target.hash!=='#results' ||
+                    get('run')?.value!==run || get('variant').value!==key || get('reference').value!==other)
+                     throw Error(`legacy link lost its recording or case: ${query}`);
+                 view.remove();
+             }
+             return true
+        "#)? == true,
+        "legacy BenchAtlas links must open the unified report"
     );
-    println!(
-        "Verified {} BenchAtlas cases at 1280 and 320 px and paired and legacy links",
-        study["verified"]
-    );
+    println!("Verified {verified} BenchAtlas cases at 1280 and 320 px and paired and legacy links");
     Ok(())
 }
 
@@ -711,7 +920,7 @@ fn workload_curves() -> Result<()> {
 }
 
 fn check_curves(browser: &mut Browser, url: &str) -> Result<()> {
-    browser.open(&format!("{url}benchmarks/#digits"))?;
+    browser.open(&format!("{url}benchmarks/experiments.html#digits"))?;
     let link = browser.eval(
         "const end=performance.now()+5000;
          while(el('curves').hidden && performance.now()<end) await frame();
@@ -3945,14 +4154,6 @@ pub fn lessons() -> Result<()> {
     Ok(())
 }
 
-fn sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 fn check_published_file(browser: &mut Browser, filename: &str, local: &str) -> Result<()> {
     let expected =
         sha256(&fs::read(super::root()?.join(local)).with_context(|| format!("reading {local}"))?);
@@ -4064,22 +4265,23 @@ pub fn live() -> Result<()> {
         "notebooks.css",
         "research/notebook-anchors.json",
         "benchmarks/index.html",
+        "benchmarks/experiments.html",
+        "benchmarks/editions.js",
         "benchmarks/report.json",
         "benchmarks/report.csv",
         "benchmarks/benchatlas.html",
         "benchmarks/benchatlas.css",
+        "benchmarks/benchatlas-data.js",
         "benchmarks/benchatlas.js",
-        "research/benchatlas-v8/screen.jsonl",
-        "research/benchatlas-v7/screen.jsonl",
-        "research/benchatlas-v6/screen.jsonl",
+        "benchmarks/written-report.js",
+        "benchmarks/atlas-v9.html",
+        "benchmarks/atlas.css",
+        "benchmarks/atlas.js",
+        "benchmarks/atlas-plots.js",
         "research/fraud-selection.jsonl",
         "research/fraud-holdout.jsonl",
-        "research/benchatlas-v5/screen.jsonl",
         "research/benchatlas-v5/bytecode.jsonl",
         "research/benchatlas-v5/uncached-candidate.jsonl",
-        "research/benchatlas-v4/screen.jsonl",
-        "research/benchatlas-v3/screen.jsonl",
-        "research/benchatlas-v2/screen.jsonl",
         "research/extra-trees.jsonl",
         "research/forest-lanes.jsonl",
         "research/binary-counts.jsonl",
@@ -4140,6 +4342,12 @@ pub fn live() -> Result<()> {
         "research/histogram-scans-confirm.jsonl",
         "research/histogram-scans-responses.jsonl",
         "research/histogram-scans-pilots.jsonl",
+        "research/lloyd-products.jsonl",
+        "research/lloyd-products-initial.jsonl",
+        "research/lloyd-products-explicit.jsonl",
+        "research/lloyd-products-native.jsonl",
+        "research/lloyd-products-probes.jsonl",
+        "research/lloyd-products-resident.jsonl",
         "research/lloyd-bounds-confirm.jsonl",
         "research/lloyd-bounds.jsonl",
         "research/lloyd-bounds-repeat.jsonl",
@@ -4167,7 +4375,6 @@ pub fn live() -> Result<()> {
         "research/dense-ridge-response-confirm.jsonl",
         "research/dense-ridge-response-before.jsonl",
         "research/dense-ridge-response-after.jsonl",
-        "research/benchatlas-746357ff/screen.jsonl",
         "research/benchatlas-746357ff/paired.jsonl",
         "research/benchatlas-746357ff/quality.jsonl",
         "research/benchatlas-746357ff/ecg-training.json",
@@ -4225,6 +4432,17 @@ pub fn live() -> Result<()> {
     ] {
         check_published_file(&mut browser, filename, &format!("docs/{filename}"))?;
     }
+    for entry in fs::read_dir(super::root()?.join("docs/research"))? {
+        let entry = entry?;
+        let dir = entry.file_name();
+        let dir = dir.to_string_lossy();
+        if dir.starts_with("benchatlas-") && entry.path().join("screen.jsonl").is_file() {
+            for file in ["screen.jsonl", "report.md"] {
+                let filename = format!("research/{dir}/{file}");
+                check_published_file(&mut browser, &filename, &format!("docs/{filename}"))?;
+            }
+        }
+    }
     for (id, _) in BOOKS {
         let filename = format!("notebooks/{id}.ipynb");
         check_published_file(&mut browser, &filename, &filename)?;
@@ -4252,6 +4470,10 @@ pub fn live() -> Result<()> {
         &mut browser,
         "https://dmoliveira.github.io/scikit-learn-in-rust/",
         None,
+    )?;
+    check_atlas_charts(
+        &mut browser,
+        "https://dmoliveira.github.io/scikit-learn-in-rust/",
     )?;
     println!(
         "Published inventory, paired benchmarks, {} interactive models, {} notebooks and {count} lessons verified",

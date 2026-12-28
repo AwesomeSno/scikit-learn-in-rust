@@ -1,6 +1,8 @@
 # BenchAtlas · 18 December 2026
 
-[Interactive study](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/benchatlas.html) ·
+[Interactive v1 report](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/?run=v1&vs=baseline) ·
+[Markdown](report.md) ·
+[Recorded measurements](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/?run=v1&vs=baseline#results) ·
 [35 workload definitions and 15 exclusions](https://github.com/dmoliveira/scikit-learn-in-rust/blob/adf5de1c76ff855ed762b6352bdaeb1e5bb89e7a/docs/benchatlas.md#workloads) ·
 [BenchAtlas source catalog](https://github.com/dmoliveira/bench-atlas/tree/0b742aab4769b17891922229da1ce40b525a969d/docs/datasets)
 

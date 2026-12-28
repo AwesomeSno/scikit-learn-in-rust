@@ -23,13 +23,16 @@ python3 -m compileall -q -f --invalidation-mode checked-hash \
   "$OLD/sklearn_rust" "$NEW/sklearn_rust"
 ```
 
-The frozen v8 recording is a reference, not a resumable prefix. Use the
-resume-capable runner below, not the published pinned recorder, and
-keep the complete selection, rounds, repeats and comparison settings
-fixed for the final replay.
+The frozen v8 recording supplies the reference. Start a new run with
+`benchatlas_resume_cli.py`. It calls the original `benchatlas.py` measurement
+code and pins the additional resume and report sources. Historical studies
+can still verify their original recorder byte for byte. Standalone runs
+use version 9. A full `--suite local` replay advances the reference version
+by one, with a minimum of 9. Keep the complete selection, rounds, repeats
+and comparison settings fixed for the final replay.
 
 ```sh
-PYTHONPATH="$NEW${PYTHONPATH:+:$PYTHONPATH}" python3 -B benchmarks/benchatlas.py "$ATLAS" \
+PYTHONPATH="$NEW${PYTHONPATH:+:$PYTHONPATH}" python3 -B benchmarks/benchatlas_resume_cli.py "$ATLAS" \
   --suite local --tol 1e-4 --baseline "$OLD" --three-way --verify-screen "$FROZEN" \
   --old-revision "$OLD_REVISION" --new-revision "$NEW_REVISION" \
   --rounds 1 --repeats 2 --check-ridge --check-bytecode \
@@ -41,7 +44,7 @@ runner checkout, environment, installations, datasets and options. Replace
 `--resumable` with `--resume-from` and choose a new output path:
 
 ```sh
-PYTHONPATH="$NEW${PYTHONPATH:+:$PYTHONPATH}" python3 -B benchmarks/benchatlas.py "$ATLAS" \
+PYTHONPATH="$NEW${PYTHONPATH:+:$PYTHONPATH}" python3 -B benchmarks/benchatlas_resume_cli.py "$ATLAS" \
   --suite local --tol 1e-4 --baseline "$OLD" --three-way --verify-screen "$FROZEN" \
   --old-revision "$OLD_REVISION" --new-revision "$NEW_REVISION" \
   --rounds 1 --repeats 2 --check-ridge --check-bytecode \

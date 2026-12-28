@@ -19,6 +19,8 @@ pub type Labels = Array1<usize>;
 pub type Error = &'static str;
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[cfg(target_os = "macos")]
+mod accelerate;
 pub mod calibration;
 pub mod cluster;
 pub mod compose;
@@ -67,6 +69,7 @@ pub mod random_projection;
 mod reduction;
 mod sample_weight;
 pub mod semi_supervised;
+mod sum_squares;
 pub mod svm;
 pub mod tree;
 pub mod workflow;

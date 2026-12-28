@@ -267,6 +267,30 @@ fn weighted_regression_scores_continue_across_empty_and_nonempty_snapshots()
 }
 
 #[test]
+fn legacy_regression_and_ridge_records_resume_with_zero_corrections()
+-> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    struct Old(
+        #[serde(deserialize_with = "RegressionStats::deserialize_legacy")] RegressionStats,
+        #[serde(deserialize_with = "RidgeStats::deserialize_legacy")] RidgeStats,
+        u64,
+    );
+    let old = json!([
+        [2, 2., [[[-1., 1., 2.], [-2., 2., 8.], 2., 2., 8., 4.]]],
+        [2, array![0.], 0., array![[2.]], array![2.]],
+        19
+    ]);
+    let Old(scores, mut stats, marker) = from_value(old.clone())?;
+    assert_eq!(marker, 19);
+    assert_eq!(scores.score(RegressionMetric::R2)?, -3.);
+    let automatic: RegressionStats = from_value(old[0].clone())?;
+    assert_eq!(automatic.score(RegressionMetric::Rmse)?, 2.);
+    stats.partial_fit(&array![[-1.], [1.]], &array![-1., 1.])?;
+    assert!((stats.solve(1.)?.coef[0] - 0.8).abs() < 1e-12);
+    Ok(())
+}
+
+#[test]
 fn checkpoints_resume_training_and_accept_new_classes() -> Result<(), Box<dyn std::error::Error>> {
     let a = array![[0.1, 3.], [1., 4.], [2., 1.], [0.7, 3.]];
     let b = array![[2., 1.], [1., -1.]];

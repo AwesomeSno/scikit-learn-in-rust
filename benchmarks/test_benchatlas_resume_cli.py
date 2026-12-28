@@ -16,7 +16,8 @@ AVAILABLE = all(find_spec(module) is not None for module in
                 ("numpy", "scipy", "psutil", "threadpoolctl", "sklearn"))
 if AVAILABLE:
     import numpy as np
-    import benchatlas
+    import benchatlas_resume_cli as benchatlas
+    from workload_curve import engine_orders
     from atlas.case import Case
 
 
@@ -41,7 +42,7 @@ class CliTests(unittest.TestCase):
                                    repeats=2, profile_csr=False, check_bytecode=False)
         self.frozen_rows = {}
         for name, case in self.local_cases.items():
-            _, row, _, _ = benchatlas.prepare_case(case, settings)
+            row = benchatlas.prepare_case(case, settings)
             stats = dict(trials_ms=[2., 4.], median_ms=3., cpu_trials_ms=[1., 3.],
                          cpu_median_ms=2., baseline_mib=10., peak_mib=11., extra_mib=1.)
             trial = {}
@@ -57,14 +58,16 @@ class CliTests(unittest.TestCase):
         self.screen.write_bytes(encode({"benchmark_version": 6}, *self.frozen_rows.values()))
         self.calls = []
 
-    def command(self, output, resume=None, names=None, extra=()):
-        argv = ["benchatlas.py", str(self.root), "--datasets", *(names or self.names),
+    def command(self, output, resume=None, names=None, extra=(), local=False):
+        selection = ["--suite", "local"] if local else ["--datasets", *(names or self.names)]
+        argv = ["benchatlas.py", str(self.root), *selection,
                 "--baseline", str(self.baseline), "--three-way", "--verify-screen",
                 str(self.screen), "--old-revision", "old", "--new-revision", "new",
                 "--rounds", "4", "--repeats", "2", "--output", str(output),
                 *(["--resumable"] if resume is None else ["--resume-from", str(resume)]),
                 *extra]
         with (patch.object(benchatlas.sys, "argv", argv),
+              patch.object(benchatlas, "DATASETS", self.names),
               patch.object(benchatlas, "cases", side_effect=lambda root, name, models:
                            iter([deepcopy(self.local_cases[name])])),
               patch.object(benchatlas, "planned_builds", return_value=BUILDS),
@@ -75,11 +78,12 @@ class CliTests(unittest.TestCase):
     def measure(self, case, args, rng, builds, frozen):
         self.assertEqual(builds, BUILDS)
         # Use the real input/options preflight and canonical engine_orders.
-        benchatlas.prepare_case(case, args, frozen)
+        benchatlas.validate_case_metadata(benchatlas.prepare_case(case, args),
+                                         frozen[case.name, case.model, case.tag])
         row = deepcopy(self.frozen_rows[case.name])
         trial = row["trials"][0]
         row["trials"] = []
-        for order in benchatlas.engine_orders(ENGINES, args.rounds, rng, True):
+        for order in engine_orders(ENGINES, args.rounds, rng, True):
             row["trials"].append({engine: deepcopy(trial[engine]) for engine in order})
             self.calls.extend((case.name, engine) for engine in order)
         return row
@@ -114,6 +118,20 @@ class CliTests(unittest.TestCase):
             self.command(destination, resume=full)
         self.assertEqual(self.calls, [])
         self.assertFalse(destination.exists())
+
+    def test_local_replay_advances_version_and_resumes_with_that_version(self):
+        self.screen.write_bytes(encode({"benchmark_version": 9}, *self.frozen_rows.values()))
+        source = self.root / "source.jsonl"
+        self.command(source, local=True)
+        lines = source.read_bytes().splitlines(keepends=True)
+        self.assertEqual(json.loads(lines[0])["benchmark_version"], 10)
+        first = self.root / "first.jsonl"
+        first.write_bytes(b"".join(lines[:2]))
+        self.calls.clear()
+        resumed = self.root / "resumed.jsonl"
+        self.command(resumed, resume=first, local=True)
+        self.assertEqual(source.read_bytes(), resumed.read_bytes())
+        self.assertEqual({name for name, _ in self.calls}, {"concrete"})
 
     def test_identity_probe_is_not_a_measurement_and_carries_bytecode_flag(self):
         args = SimpleNamespace(check_bytecode=True, baseline=self.baseline, wrappers_only=False)

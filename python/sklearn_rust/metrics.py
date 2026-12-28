@@ -45,11 +45,85 @@ def _classification(y_true, y_pred, sample_weight, *, allow_column=True):
     return classes, codes[:len(a)], codes[len(a):], weights
 
 
-def accuracy_score(y_true, y_pred, *, sample_weight=None):
-    """Correct fraction of the evaluation mass, using nonnegative row weights."""
+def _mass(weights):
+    if (weights < 0).any() or not np.isfinite(weights).all():
+        raise ValueError("Expected finite nonnegative sample weights")
+    with np.errstate(over="ignore"):
+        total = weights.sum()
+    if not np.isfinite(total):
+        raise ValueError("Expected finite total weight")
+    return total
+
+
+def _classification_mass(y_true, y_pred, normalize, sample_weight, *, mistakes):
+    if not isinstance(normalize, (bool, np.bool_)):
+        raise ValueError("normalize must be a boolean")
     # Classifier.score requires vectors even for a single output column.
     _, a, b, weights = _classification(y_true, y_pred, sample_weight, allow_column=False)
-    return _native.accuracy(a, b, weights)
+    if normalize and not mistakes:
+        return _native.accuracy(a, b, weights)
+    selected = a != b if mistakes else a == b
+    if weights is None:
+        count = np.count_nonzero(selected)
+        return count / len(a) if normalize else count
+    total = _mass(weights)
+    if not total:
+        raise ValueError("Expected positive total weight")
+    # Subtracting the correct mass from the total can erase a small mistake.
+    count = float(weights[selected].sum())
+    return count / total if normalize else count
+
+
+def accuracy_score(y_true, y_pred, *, normalize=True, sample_weight=None):
+    """Fraction correct, or the count or weight of correct predictions."""
+    return _classification_mass(y_true, y_pred, normalize, sample_weight, mistakes=False)
+
+
+def zero_one_loss(y_true, y_pred, *, normalize=True, sample_weight=None):
+    """Fraction incorrect, or the count or weight of mistakes, summed directly."""
+    return _classification_mass(y_true, y_pred, normalize, sample_weight, mistakes=True)
+
+
+def confusion_matrix(y_true, y_pred, *, labels=None, sample_weight=None, normalize=None):
+    """True labels by predicted labels, in the requested order.
+
+    Keep only observations where both labels are selected. Normalize by row
+    ('true'), column ('pred') or the whole matrix ('all'); empty cells stay zero.
+    Weights must be finite and nonnegative.
+    """
+    if normalize not in (None, "true", "pred", "all"):
+        raise ValueError("normalize must be None, 'true', 'pred' or 'all'")
+    classes, a, b, w = _classification(y_true, y_pred, sample_weight)
+    codes = _label_codes(classes, labels)
+    size = len(codes)
+    if not size:
+        raise ValueError("Expected at least one label")
+    # Use one extra slot for all absent labels. A repeated label maps to
+    # its last requested position, as in the reference's dictionary.
+    order = np.full(len(classes) + 1, -1, dtype=np.intp)
+    order[codes] = np.arange(size)
+    rows, cols = order[a], order[b]
+    if not (rows >= 0).any():
+        raise ValueError("At least one label must be in y_true")
+    keep = (rows >= 0) & (cols >= 0)
+    integer = w is None or np.asarray(sample_weight).dtype.kind in "biu"
+    values = 1
+    if w is not None:
+        if not _mass(w):
+            raise ValueError("Expected positive total weight")
+        values = np.asarray(sample_weight)[keep] if integer else w[keep]
+        if integer and values.size and int(values.max()) > np.iinfo(np.int64).max // len(values):
+            if sum(map(int, values)) > np.iinfo(np.int64).max:
+                raise ValueError("Total integer count exceeds int64")
+    matrix = np.zeros((size, size), dtype=np.int64 if integer else np.float64)
+    np.add.at(matrix, (rows[keep], cols[keep]), np.asarray(values, dtype=matrix.dtype))
+    if size == 1:
+        warnings.warn("A single label was found in 'y_true' and 'y_pred'.", UserWarning, stacklevel=2)
+    if normalize is None:
+        return matrix
+    axis = {"true": 1, "pred": 0, "all": None}[normalize]
+    totals = matrix.sum(axis=axis, keepdims=True, dtype=np.float64)
+    return np.divide(matrix, totals, out=np.zeros_like(matrix, dtype=float), where=totals != 0)
 
 
 def matthews_corrcoef(y_true, y_pred, *, sample_weight=None):
@@ -242,7 +316,7 @@ def _positive_index(classes, pos_label):
     return int(matches[0])
 
 
-def _probability_labels(y, labels, width):
+def _score_labels(y, labels, width, *, ordered=False):
     from ._base import _Classifier, _label_array
     if labels is None:
         classes, codes = _Classifier._labels(y)
@@ -252,14 +326,76 @@ def _probability_labels(y, labels, width):
         if classes.size != vocab.size:
             raise ValueError("Expected distinct class labels")
         if not np.array_equal(classes, vocab):
+            if ordered:
+                raise ValueError("Class labels must be ordered")
             warnings.warn("Probability columns assume labels are ordered lexicographically. "
                           f"Use labels={classes.tolist()!r}.", UserWarning, stacklevel=4)
         codes = _Classifier._known_labels(y, classes)
     if len(classes) < 2:
         raise ValueError("Expected at least two classes. Provide all class labels with labels.")
     if len(classes) != max(2, width):
-        raise ValueError("Number of classes does not match the probability columns")
+        raise ValueError("Number of classes does not match the score columns")
     return codes
+
+
+def _shortlist_block(raw, codes):
+    from ._base import _real_array
+    if raw.shape[1] > 1 and raw.dtype.kind in "iuO":
+        # Relative order against the true column is enough. Compare wide
+        # integers in their original dtype before making float64 keys.
+        if raw.dtype.kind == "O":
+            from numbers import Integral
+            if not all(isinstance(v, Integral) or isinstance(v, Real) and np.isfinite(v)
+                       for v in raw.flat):
+                raise ValueError("Expected finite real scores")
+        target = raw[np.arange(len(raw)), codes, None]
+        return np.subtract(raw > target, raw < target, dtype=np.float64)
+    return _real_array(raw)
+
+
+def top_k_accuracy_score(y_true, y_score, *, k=2, normalize=True, sample_weight=None, labels=None):
+    """Fraction or weighted count of labels among the k highest scores.
+
+    Columns follow sorted class labels. Ties favor the higher column index.
+    For binary data, give one score per sample for the higher label. The
+    cutoff is 0.5 if all scores are in [0, 1], otherwise zero. A score equal
+    to the cutoff selects the lower label. Weights must be nonnegative.
+    """
+    from ._base import _integer, _label_array, _real_array
+    k = _integer(k, "k", 1)
+    if not isinstance(normalize, (bool, np.bool_)):
+        raise ValueError("normalize must be a boolean")
+    y, scores = _vector(_label_array(y_true)), _label_array(y_score)
+    if scores.ndim == 1:
+        scores = scores[:, None]
+    if scores.ndim != 2 or not scores.size or y.shape != (len(scores),) or scores.shape[1] == 2:
+        raise ValueError("Expected one score per binary label or at least three class columns")
+    width = scores.shape[1]
+    codes = _score_labels(y, labels, width, ordered=True)
+    weights = None if sample_weight is None else _real_array(sample_weight)
+    if weights is not None and weights.shape != y.shape:
+        raise ValueError("Expected one real weight per observation")
+    classes = max(2, width)
+    if k >= classes:
+        _undefined(f"'k' ({k}) greater than or equal to 'n_classes' ({classes}) "
+                   "will result in a perfect score and is therefore meaningless.", stacklevel=3)
+        k = classes
+
+    # Keep binary scores together for the global threshold. For multiclass
+    # inputs copy at most 2 MiB of doubles or one row per native call.
+    size = max(1, (1 << 18) // width)
+    if width == 1 or len(y) <= size:
+        return _native.top_k(codes, _shortlist_block(scores, codes), k, bool(normalize), weights)
+    total = 0.
+    for start in range(0, len(y), size):
+        part = slice(start, start + size)
+        block = _shortlist_block(scores[part], codes[part])
+        w = None if weights is None else weights[part]
+        total += _native.top_k(codes[part], block, k, False, w)
+    mass = len(y) if weights is None else weights.sum()
+    if not np.isfinite(mass) or not np.isfinite(total) or (normalize and not mass):
+        raise ValueError("Expected finite total weight and positive mass for normalization")
+    return float(min(total / mass, 1.) if normalize else total)
 
 
 def _binary_brier_labels(y, pos_label):
@@ -293,7 +429,7 @@ def _probability_loss(y_true, y_proba, sample_weight, labels, metric, option, po
     if metric == "brier" and p.shape[1] == 1:
         codes = _binary_brier_labels(y, pos_label)
     else:
-        codes = _probability_labels(y, labels, p.shape[1])
+        codes = _score_labels(y, labels, p.shape[1])
     weights = None if sample_weight is None else _real_array(sample_weight)
     if weights is not None and weights.shape != y.shape:
         raise ValueError("Expected one real weight per observation")
@@ -442,14 +578,57 @@ def average_precision_score(y_true, y_score, *, pos_label=1, sample_weight=None)
     return _ranking("average_precision", y_true, y_score, sample_weight, pos_label)
 
 
-def roc_auc_score(y_true, y_score, *, sample_weight=None, max_fpr=None):
-    """Binary ROC AUC for scores of the larger label, giving half credit for ties.
+def _ovr_auc(y_true, y_score, labels, weights, average):
+    from ._base import _label_array, _real_array
+
+    y, p = _vector(_label_array(y_true)), _real_array(y_score)
+    if p.ndim != 2 or p.shape[1] < 3 or not p.size or y.shape != (len(p),):
+        raise ValueError("Expected one probability row per label and at least three columns")
+    if not np.isfinite(p).all() or not np.allclose(p.sum(axis=1), 1.):
+        raise ValueError("Multiclass probabilities must be finite and sum to one")
+    codes = _score_labels(y, labels, p.shape[1], ordered=True)
+    if weights is not None:
+        weights = _real_array(weights)
+        if weights.shape != y.shape:
+            raise ValueError("Expected one weight per observation")
+        if not _mass(weights):
+            if average == "weighted":
+                return 0.
+            raise ValueError("Expected positive total weight")
+    if average == "micro":
+        truth = codes[:, None] == np.arange(p.shape[1])
+        w = None if weights is None else np.repeat(weights, p.shape[1])
+        return _ranking("roc_auc", truth.ravel(), p.ravel(), w)
+    scores = np.array([_ranking("roc_auc", codes == j, p[:, j], weights)
+                       for j in range(p.shape[1])])
+    if average is None:
+        return scores
+    if average == "weighted":
+        support = np.bincount(codes.astype(np.intp), weights=weights, minlength=len(scores))
+        scores[support == 0] = 0.
+        return float(np.average(scores, weights=support))
+    return float(scores.mean())
+
+
+def roc_auc_score(y_true, y_score, *, average="macro", sample_weight=None, max_fpr=None,
+                  multi_class="raise", labels=None):
+    """Binary ROC AUC or one-vs-rest AUC for multiclass probabilities.
 
     With 0 < max_fpr < 1, return the standardized area up to that false
     positive rate. The diagonal scores 0.5 and a perfect ranking scores 1.
+    For multiclass use multi_class='ovr' with sorted class columns and
+    average=None, 'macro', 'weighted' or 'micro'. Partial AUC is binary only.
     """
     if max_fpr is not None and (not isinstance(max_fpr, Real) or not 0 < max_fpr <= 1):
         raise ValueError("max_fpr must be in (0, 1]")
+    if multi_class not in ("raise", "ovr"):
+        raise ValueError("multi_class must be 'raise' or 'ovr'")
+    if average not in (None, "macro", "weighted", "micro"):
+        raise ValueError("Expected average=None, 'macro', 'weighted' or 'micro'")
+    if multi_class == "ovr" and np.ndim(y_score) == 2 and np.shape(y_score)[1] > 2:
+        if max_fpr not in (None, 1):
+            raise ValueError("Partial AUC is unavailable for multiclass scores")
+        return _ovr_auc(y_true, y_score, labels, sample_weight, average)
     return _ranking("roc_auc", y_true, y_score, sample_weight, max_fpr=max_fpr)
 
 

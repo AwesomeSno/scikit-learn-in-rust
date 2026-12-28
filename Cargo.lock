@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "scikit-learn-in-rust"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "ferrolearn-bayes",
  "ferrolearn-cluster",
@@ -2524,6 +2524,7 @@ dependencies = [
  "ferrolearn-preprocess",
  "ferrolearn-sparse",
  "ferrolearn-tree",
+ "libm",
  "murmur3",
  "nalgebra 0.35.0",
  "ndarray",
@@ -2661,7 +2662,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "sklearn-bench"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2691,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "sklearn-cli"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2705,7 +2706,7 @@ dependencies = [
 
 [[package]]
 name = "sklearn-rust-python"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bytemuck",
  "ciborium",
@@ -2726,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "sklearn_notebooks"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "scikit-learn-in-rust",
 ]
@@ -3553,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "base64",

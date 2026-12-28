@@ -10,6 +10,25 @@ use sklearn_rust::{
 };
 
 #[test]
+fn ridge_reloads_the_remainder_needed_by_the_next_batch() -> Result<()> {
+    let b = 2f64.powi(52);
+    for (x0, y0) in [(0., b), (b, 0.), (b, b)] {
+        let mut stats = RidgeStats::from_batch(&array![[x0]], &array![y0])?;
+        stats.partial_fit(&array![[x0 + 1.]], &array![y0 + 1.])?;
+        let saved = to_value(stats).unwrap();
+        let mut loaded: RidgeStats = from_value(saved.clone()).unwrap();
+        loaded.partial_fit(&array![[x0 + 2.]], &array![y0 + 2.])?;
+        assert!((loaded.solve(0.5)?.coef[0] - 0.8).abs() < 1e-12);
+        for path in ["/tail/x/data/0", "/tail/y"] {
+            let mut corrupt = saved.clone();
+            *corrupt.pointer_mut(path).unwrap() = json!(2.);
+            assert!(from_value::<RidgeStats>(corrupt).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn equal_lines_can_need_different_updates_after_reload() -> Result<()> {
     for (span, target, expected) in [(1., 1.5, 1.), (2., 2.25, 1.8)] {
         let stats = RidgeStats::from_batch(&array![[-span], [span]], &array![-target, target])?;

@@ -16,6 +16,146 @@ from sklearn.utils import get_tags
 import sklearn_rust as rust
 
 
+@pytest.mark.parametrize("shape", [(19, 27), (1031, 33)])
+def test_dense_full_centering_keeps_unit_weight_results_with_large_offsets(shape):
+    rng = np.random.default_rng(137)
+    x = 1e10 + rng.normal(size=shape)
+    y = 1e8 + rng.normal(size=(len(x), 2))
+    params = dict(store_cv_results=True, alpha_per_target=True)
+    plain = rust.RidgeCV(**params).fit(x, y)
+    weighted = rust.RidgeCV(**params).fit(x, y, sample_weight=np.ones(len(x)))
+    for field in ("alpha_", "coef_", "intercept_", "scores_", "cv_results_"):
+        assert_array_equal(getattr(plain, field), getattr(weighted, field))
+
+
+def test_centered_blocks_do_not_subtract_overflowing_ignored_values():
+    rng = np.random.default_rng(943)
+    x = rng.normal(size=(1027, 17))
+    y = rng.normal(size=(len(x), 2))
+    w = np.ones(len(x))
+    w[512] = 0.
+    # All included values in this column are identical. Centering an
+    # excluded value before checking its weight would yield 0 * infinity.
+    x[:, 0] = 1e308
+    expected = rust.RidgeCV(store_cv_results=True).fit(x, y, sample_weight=w)
+    x[512, 0] = -1e308
+    actual = rust.RidgeCV(store_cv_results=True).fit(x, y, sample_weight=w)
+    assert_array_equal(actual.scores_, expected.scores_)
+    assert_array_equal(actual.cv_results_, expected.cv_results_)
+    assert_array_equal(actual.cv_results_[512], 0.)
+
+
+@pytest.mark.parametrize("intercept", [True, False])
+@pytest.mark.parametrize("mode", ["single", "shared", "per_target", "class"])
+def test_blocked_deleted_errors_and_holdout_match_independent_fits(intercept, mode, restore):
+    rng = np.random.default_rng(733)
+    x = rng.normal(size=(1031, 32))
+    x[:, -1] = x[:, 1]
+    y = x[:, :3] + rng.normal(size=(len(x), 3))
+    if mode == "single":
+        y = y[:, 0]
+    if mode == "class":
+        y = np.array([2, 4, 11])[y.argmax(axis=1)]
+    w = rng.uniform(.1, 2., len(x))
+    w[::11] = 0.
+    q = rng.normal(size=(97, x.shape[1]))
+    grid = np.logspace(-2, 3, 31)
+    args = dict(alphas=grid, fit_intercept=intercept, store_cv_results=True)
+    if mode == "class":
+        cls, baseline = rust.RidgeClassifierCV, ref.RidgeClassifierCV
+    else:
+        cls, baseline = rust.RidgeCV, ref.RidgeCV
+        args["alpha_per_target"] = mode == "per_target"
+    expected = baseline(**args).fit(x, y, sample_weight=w)
+    fit = restore(cls(**args).fit(np.asfortranarray(x), y, sample_weight=w))
+    assert_array_equal(fit.alpha_, expected.alpha_)
+    assert_allclose(fit.best_score_, expected.best_score_, rtol=0, atol=1e-9)
+    assert_allclose(fit.cv_results_, expected.cv_results_, rtol=0, atol=1e-8)
+    assert_array_equal(fit.cv_results_[::11], 0.)
+    assert_allclose(fit.predict(q), expected.predict(q), rtol=0, atol=1e-9)
+    # Delete actual observations on both sides of a block boundary.
+    for i in (1, 511, 512, len(x) - 1):
+        keep = np.arange(len(x)) != i
+        estimator = ref.RidgeClassifier if mode == "class" else ref.Ridge
+        oracle = estimator(alpha=grid[12], fit_intercept=intercept, solver="svd")
+        oracle.fit(x[keep], y[keep], sample_weight=w[keep])
+        if mode == "class":
+            residual = np.where(oracle.classes_ == y[i], 1., -1.) - oracle.decision_function(x[[i]])[0]
+        else:
+            residual = y[i] - oracle.predict(x[[i]])[0]
+        assert_allclose(fit.cv_results_[i, ..., 12], w[i] * residual**2, rtol=0, atol=1e-9)
+
+
+def test_deleted_ties_and_late_high_leverage_replay_all_errors():
+    rng = np.random.default_rng(319)
+    x = rng.normal(size=(1027, 18))
+    x[:, -1] = 0.
+    x[-1, -1] = 500.
+    y = rng.normal(size=len(x))
+    args = dict(alphas=[1., 3., 1.], store_cv_results=True)
+    fit = rust.RidgeCV(**args).fit(x, y)
+    assert_array_equal(fit.cv_results_[:, 0], fit.cv_results_[:, 2])
+    for i in (31, 513, len(x) - 1):
+        keep = np.arange(len(x)) != i
+        for j, alpha in enumerate(args["alphas"]):
+            model = ref.Ridge(alpha=alpha, solver="svd").fit(x[keep], y[keep])
+            expected = (y[i] - model.predict(x[[i]])[0])**2
+            assert_allclose(fit.cv_results_[i, j], expected, rtol=0, atol=1e-8)
+    tied = rust.RidgeCV(alphas=[5., 1., 5.]).fit(x, np.zeros(len(x)))
+    assert tied.alpha_ == 5.
+    assert_array_equal(tied.scores_, 0.)
+
+
+@pytest.mark.parametrize("classification", [True, False])
+@pytest.mark.parametrize("intercept", [True, False])
+def test_tall_fold_products_use_only_weighted_training_rows(classification, intercept, restore):
+    # A different permutation in every fold, plus ignored rows, repeated
+    # columns and a final partial block. A tiny penalty needs the SVD.
+    rng = np.random.default_rng(113)
+    x = rng.normal(size=(917, 16))
+    x[:, -1] = x[:, 2]
+    y = x[:, :3] + rng.normal(size=(len(x), 3))
+    if classification:
+        y = np.array([7, 23, 56])[y.argmax(axis=1)]
+    w = rng.uniform(.25, 2, len(x))
+    w[::7] = 0
+    folds = [(rng.permutation(train), rng.permutation(test))
+             for train, test in KFold(3, shuffle=True, random_state=10).split(x)]
+    grid = (1., 1e-10, 25., 1., 500.)
+    cls = rust.RidgeClassifierCV if classification else rust.RidgeCV
+    fitted = restore(cls(alphas=grid, cv=folds, fit_intercept=intercept).fit(x, y, sample_weight=w))
+    # Independent SVD solutions at each penalty. Explicit weighting also
+    # covers versions of sklearn CV that do not route weights to scoring.
+    def reference(alpha, rows):
+        base = ref.RidgeClassifier if classification else ref.Ridge
+        return base(alpha=alpha, solver="svd", fit_intercept=intercept).fit(
+            x[rows], y[rows], sample_weight=w[rows])
+
+    scores = [np.mean([reference(a, i).score(x[j], y[j], sample_weight=w[j])
+                       for i, j in folds]) for a in grid]
+    assert_allclose(fitted.scores_.ravel(), scores, atol=1e-9, rtol=0)
+    assert fitted.alpha_ == grid[np.argmax(scores)]
+    oracle = reference(fitted.alpha_, slice(None))
+    assert_allclose(fitted.predict(x), oracle.predict(x), atol=1e-9, rtol=0)
+
+
+def test_tall_classifier_equal_scores_keep_first_penalty():
+    x = np.tile([[1., -1.], [-1., 1.]], (400, 1))
+    y = np.tile([13, 7], 400)
+    fit = rust.RidgeClassifierCV(alphas=[7., 3., 1.], cv=4).fit(x, y)
+    assert_array_equal(fit.scores_.ravel(), np.ones(3))
+    assert fit.alpha_ == 7.
+
+
+def test_incremental_ridge_retains_a_fractional_mean_after_reload(restore):
+    b = 2.**52
+    model = rust.Ridge(alpha=.5).fit([[b], [b + 1]], [0., 1.])
+    assert_allclose(model.coef_, [.5], rtol=1e-12)
+    resumed = restore(model)
+    resumed.partial_fit([[b + 2]], [2.])
+    assert_allclose(resumed.coef_, [.8], rtol=1e-12)
+
+
 @pytest.mark.parametrize("rows", [np.asarray, sparse.csr_array])
 def test_ridge_balancing_counts_a_row_even_if_its_loss_has_zero_weight(rows, restore):
     # The same inputs as the native comparison, plus a query between two

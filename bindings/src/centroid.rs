@@ -1,10 +1,11 @@
 use super::{X, Y, features::Input, invalid, state};
-use numpy::{IntoPyArray, PyArray1, PyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use sklearn_rust::cluster::{
-    BisectingClusters, BisectingKMeans, BisectingStrategy, CentroidInit, Clusters, KMeans,
-    MiniBatchClusters, MiniBatchKMeans,
+    BisectingClusters, BisectingKMeans, BisectingStrategy, CentroidInit, Clusters,
+    DenseKMeansInput, KMeans, MiniBatchClusters, MiniBatchKMeans,
 };
+use sklearn_rust::{Labels, Matrix, csr::Features};
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Fit {
@@ -13,11 +14,77 @@ enum Fit {
     Mini(Box<MiniBatchClusters>),
 }
 
+impl Fit {
+    fn predict(&self, x: Features<'_>) -> sklearn_rust::Result<Labels> {
+        match self {
+            Self::Lloyd(model) => model.predict(x),
+            Self::Bisect(model) => model.predict(x),
+            Self::Mini(model) => model.predict(x),
+        }
+    }
+}
+
+fn predict_wide(py: Python<'_>, model: &Clusters, x: X<'_>) -> PyResult<Labels> {
+    let rows = x.shape()[0];
+    #[cfg(target_os = "macos")]
+    if model.can_bound_labels() {
+        let mut labels = vec![0; rows];
+        if prediction_blocks(&x, |start, block| {
+            let dst = &mut labels[start..start + block.nrows()];
+            Ok(py.detach(|| model.bounded_labels(block, dst)))
+        })? {
+            return Ok(Labels::from_vec(labels));
+        }
+        // An extreme or nonfinite block needs the original error ordering
+        // and global inertia reduction. Replay every row, including the prefix.
+    }
+    let mut prediction = model.dense_prediction(rows).map_err(invalid)?;
+    prediction_blocks(&x, |_, block| {
+        py.detach(|| prediction.push(block)).map_err(invalid)?;
+        Ok(true)
+    })?;
+    prediction.finish().map_err(invalid)
+}
+
+fn prediction_blocks(
+    x: &X<'_>,
+    mut push: impl FnMut(usize, &Matrix) -> PyResult<bool>,
+) -> PyResult<bool> {
+    let (rows, width) = x.as_array().dim();
+    let capacity = ((8 << 20) / size_of::<f64>() / width).max(1).min(rows);
+    let mut owned = Vec::with_capacity(capacity * width);
+    for start in (0..rows).step_by(capacity) {
+        let end = (start + capacity).min(rows);
+        let source = x
+            .as_slice()
+            .ok()
+            .and_then(|values| values.get(start * width..end * width))
+            .ok_or_else(|| invalid("expected contiguous dense rows for the whole query"))?;
+        owned.extend_from_slice(source);
+        // The NumPy view is only read while attached. Reuse the Rust-owned
+        // buffer for the next block after all distance workers have returned.
+        let block = Matrix::from_shape_vec((end - start, width), owned)
+            .map_err(|_| invalid("invalid dense prediction block"))?;
+        if !push(start, &block)? {
+            return Ok(false);
+        }
+        owned = block.into_raw_vec_and_offset().0;
+        owned.clear();
+    }
+    Ok(true)
+}
+
 #[pyclass(module = "sklearn_rust._native")]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Centroids(Fit);
 
 type MiniOptions = (usize, Option<usize>, Option<usize>, f64, bool, bool);
+
+#[derive(FromPyObject)]
+enum CentroidRows<'py> {
+    Owned(PyRef<'py, Input>),
+    Dense(X<'py>),
+}
 
 #[pymethods]
 impl Centroids {
@@ -32,7 +99,7 @@ impl Centroids {
     #[new]
     fn new(
         py: Python<'_>,
-        x: &Input,
+        x: CentroidRows<'_>,
         settings: (usize, usize, u32, Option<usize>, f64),
         initial: (&str, Option<X<'_>>),
         weights: Option<Y<'_>>,
@@ -51,6 +118,24 @@ impl Centroids {
             }
         };
         let weights = weights.map(|w| w.as_array().to_owned());
+        let lloyd = KMeans {
+            n_clusters,
+            max_iter,
+            seed: seed.into(),
+        };
+        let x: &Input = match &x {
+            CentroidRows::Owned(rows) => rows,
+            CentroidRows::Dense(rows) => {
+                if mini.is_some() || bisect.is_some() {
+                    return Err(invalid("expected owned input for this clustering strategy"));
+                }
+                let data = DenseKMeansInput::new(rows.as_array(), init).map_err(invalid)?;
+                return py
+                    .detach(move || data.fit(&lloyd, weights.as_ref(), n_init, tol))
+                    .map(|fit| Self(Fit::Lloyd(fit)))
+                    .map_err(invalid);
+            }
+        };
         py.detach(move || {
             if let Some(strategy) = bisect {
                 let cfg = BisectingKMeans {
@@ -81,13 +166,9 @@ impl Centroids {
                 online,
             )) = mini
             else {
-                return KMeans {
-                    n_clusters,
-                    max_iter,
-                    seed: seed.into(),
-                }
-                .fit_with_options(x.view(), weights.as_ref(), &init, n_init, tol)
-                .map(Fit::Lloyd);
+                return lloyd
+                    .fit_with_options(x.view(), weights.as_ref(), &init, n_init, tol)
+                    .map(Fit::Lloyd);
             };
             let cfg = MiniBatchKMeans {
                 n_clusters,
@@ -124,15 +205,32 @@ impl Centroids {
         })
         .map_err(invalid)
     }
-    fn predict<'py>(&self, py: Python<'py>, x: &Input) -> PyResult<Bound<'py, PyArray1<usize>>> {
-        Ok(py
-            .detach(|| match &self.0 {
-                Fit::Lloyd(m) => m.predict(x.view()),
-                Fit::Bisect(m) => m.predict(x.view()),
-                Fit::Mini(m) => m.predict(x.view()),
-            })
-            .map_err(invalid)?
-            .into_pyarray(py))
+    fn predict<'py>(
+        &self,
+        py: Python<'py>,
+        x: CentroidRows<'_>,
+    ) -> PyResult<Bound<'py, PyArray1<usize>>> {
+        let labels = match x {
+            CentroidRows::Owned(x) => {
+                let rows = x.view();
+                py.detach(|| self.0.predict(rows)).map_err(invalid)?
+            }
+            CentroidRows::Dense(x) => match &self.0 {
+                Fit::Lloyd(model)
+                    if x.is_c_contiguous()
+                        && !x.is_empty()
+                        && x.shape()[1] == model.centers.ncols() =>
+                {
+                    predict_wide(py, model, x)?
+                }
+                _ => {
+                    let owned = x.as_array().to_owned();
+                    py.detach(|| self.0.predict((&owned).into()))
+                        .map_err(invalid)?
+                }
+            },
+        };
+        Ok(labels.into_pyarray(py))
     }
     fn transform<'py>(&self, py: Python<'py>, x: &Input) -> PyResult<Bound<'py, PyArray2<f64>>> {
         Ok(py

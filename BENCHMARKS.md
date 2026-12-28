@@ -2,8 +2,9 @@
 
 | Question | Where to start |
 |---|---|
+| How many experiments fit in a fixed budget? | [Working paper and evidence](docs/research/scientific-iteration.md) · [Ridge searches](docs/research/model-search.md) · [K-means trials](docs/research/iteration-budget.md) |
 | How does Rust compare with scikit-learn? | [Seven workloads](#seven-default-experiments) · [Fit, inference and memory](#what-this-early-run-shows) · [How to read the comparison](#how-the-comparison-works) |
-| Where does scikit-learn still lead? | [Explore BenchAtlas v8: 36 datasets](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/benchatlas.html?run=v8#results) · [Reproduce the comparison](docs/research/benchatlas-v8/README.md) · [Version 7](docs/research/benchatlas-v7/README.md) · [Version 6](docs/research/benchatlas-v6/README.md) · [Version 5](docs/research/benchatlas-v5/README.md) · [Version 4](docs/research/benchatlas-v4/README.md) · [Version 3](docs/research/benchatlas-v3/README.md) · [Version 2](docs/research/benchatlas-v2/README.md) · [Original study](docs/research/benchatlas-746357ff/README.md) |
+| Where does scikit-learn still lead? | [BenchAtlas report](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/) · [Recorded measurements](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/#results) · [Edition guides and publishing instructions](docs/benchmarks/editions.md) |
 | What changes on larger inputs? | [Public datasets](#opt-in-public-datasets) · [Sparse rows](#a-million-rows-of-sparse-preprocessing) · [Streaming](#when-rows-outgrow-memory) |
 | When does one-hot structure help? | [Quantile fits against HiGHS and previous Rust, plus Taxi duration errors](docs/research/disjoint-quantiles.md) |
 | Should I tune a fraud model for ranking? | [Earlier validation windows, later transactions and the log loss trade-off](docs/research/fraud-selection.md) |
@@ -11,9 +12,22 @@
 | How much does feature extraction cost? | [Dictionaries](#does-a-numeric-dictionary-need-the-training-values) · [Hashed features](#does-streaming-feature-names-help) · [Learning a vocabulary](#which-part-of-learning-a-vocabulary-gets-faster) · [Dense queries](#how-much-memory-does-a-dense-query-need) · [Image patches](#can-we-copy-a-patch-one-row-at-a-time) |
 | What does restoring a model cost? | [Copy or reload](#does-copying-a-fitted-model-need-a-file-format) · [Ridge](#how-much-does-the-new-ridge-reader-save) · [Neighbor searches](#what-does-one-extra-training-row-cost) |
 
+## BenchAtlas editions
+
+[Open Benchmarks](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/)
+and select a square in the overview. The chart, score, three-engine measurements
+and timed calls follow that case. **Find in report** takes you to its rows in
+the full written report. Try [Energy Efficiency, fold 3](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/?run=v9&case=energy-ridge-fold3&vs=baseline#report-case).
+
+Select a measure to compare win counts across versions, or open the history
+for the same case. [MNIST prediction](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/?run=v9&case=mnist-cluster-pixels&metric=response&clock=cpu#history)
+shows the CPU cost of the same query batch wherever it was recorded. Use
+paired measurements to establish a speedup: both engines can run at different
+speeds on another day.
+
 ## Native Rust vs Python scikit-learn
 
-[Interactive charts](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/) ·
+[Quick suite charts](https://dmoliveira.github.io/scikit-learn-in-rust/benchmarks/experiments.html) ·
 [All scores and ratios](docs/benchmarks/README.md) ·
 [CSV](docs/benchmarks/report.csv) · [Raw trials and environment](docs/benchmarks/report.json) ·
 [Learner evidence dashboard](https://dmoliveira.github.io/scikit-learn-in-rust/reliability/) · [Scaling lessons](#scaling-lessons) ·

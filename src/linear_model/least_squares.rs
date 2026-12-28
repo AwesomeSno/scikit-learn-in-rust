@@ -142,7 +142,7 @@ pub(super) fn predict(x: Features<'_>, coef: &Matrix, intercept: &Vector) -> Res
     x.validate(|_| true)?;
     let mut z = match x {
         #[cfg(target_os = "macos")]
-        Features::Dense(a) => super::accelerate::score_product(a, coef),
+        Features::Dense(a) => crate::accelerate::score_product(a, coef),
         #[cfg(not(target_os = "macos"))]
         Features::Dense(a) => a.dot(&coef.t()),
         Features::Sparse(a) => a.dot_transposed(coef),
@@ -242,6 +242,23 @@ pub(super) struct Centering {
     pub scale: f64,
 }
 
+// Match the weighted loop's first-row offset and summation order without
+// constructing two views per observation. The caller supplies contiguous rows.
+fn dense_mean(values: &[f64], width: usize) -> Vector {
+    let base = &values[..width];
+    let mut sums = vec![0.; width];
+    for row in values.chunks_exact(width) {
+        for ((s, &x), &b) in sums.iter_mut().zip(row).zip(base) {
+            *s += x - b;
+        }
+    }
+    let n = (values.len() / width) as f64;
+    for (s, &b) in sums.iter_mut().zip(base) {
+        *s = *s / n + b;
+    }
+    Vector::from_vec(sums)
+}
+
 impl<'a> RegressionData<'a> {
     pub fn new(
         x: Features<'a>,
@@ -254,6 +271,31 @@ impl<'a> RegressionData<'a> {
         }
         sample_weight::check(weights, y.nrows(), Rules::POSITIVE)?;
         Ok(Self { x, y, weights })
+    }
+
+    pub fn center_all(&self, intercept: bool) -> Result<Centering> {
+        let (n, p) = self.x.shape();
+        if self.weights.is_none()
+            && let Features::Dense(x) = self.x
+            && let (Some(x), Some(y)) = (x.as_slice(), self.y.as_slice())
+        {
+            let k = self.y.ncols();
+            let (mx, my) = if intercept {
+                (dense_mean(x, p), dense_mean(y, k))
+            } else {
+                (Vector::zeros(p), Vector::zeros(k))
+            };
+            if mx.iter().chain(&my).any(|v| !v.is_finite()) {
+                return Err("weighted centering overflow");
+            }
+            return Ok(Centering {
+                root: Vector::ones(n),
+                mx,
+                my,
+                scale: 1.,
+            });
+        }
+        self.center(&(0..n).collect::<Vec<_>>(), intercept)
     }
 
     pub fn center(&self, rows: &[usize], intercept: bool) -> Result<Centering> {

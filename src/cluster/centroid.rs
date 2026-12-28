@@ -11,6 +11,10 @@ use crate::{
 use rayon::prelude::*;
 
 mod bounds;
+mod dense;
+pub use dense::DenseKMeansInput;
+#[cfg(target_os = "macos")]
+mod products;
 #[cfg(test)]
 mod study;
 
@@ -140,6 +144,9 @@ impl<'a> Batch<'a> {
         self.x.visit(self.row(i), |c, v| to[[j, c]] = v);
     }
     pub fn tolerance(self, tol: f64) -> Result<f64> {
+        self.tolerance_for_width(tol, self.x.shape().1)
+    }
+    fn tolerance_for_width(self, tol: f64, width: usize) -> Result<f64> {
         if !tol.is_finite() || tol < 0. {
             return Err("tolerance must be finite and nonnegative");
         }
@@ -161,7 +168,7 @@ impl<'a> Batch<'a> {
         for (m, c) in mean.iter().zip(count) {
             scatter += m * m * c * ((n as f64 - c) / n as f64);
         }
-        let threshold = scatter / n as f64 / p as f64 * tol;
+        let threshold = scatter / n as f64 / width as f64 * tol;
         if !threshold.is_finite() {
             return Err("variance overflow; rescale X");
         }
@@ -315,9 +322,18 @@ impl<'a> Batch<'a> {
         max_iter: usize,
         threshold: f64,
     ) -> Result<(Matrix, Assignments, usize)> {
+        #[cfg(target_os = "macos")]
+        let (start, converged) = products::advance(self, &mut centers, max_iter, threshold);
+        #[cfg(not(target_os = "macos"))]
+        let (start, converged) = (0, false);
+        // Always compute final distances and inertia with the ordered scan.
+        // If a product step was inconclusive, resume at its input centers.
         let mut assigned = self.assign(&centers)?;
+        if converged {
+            return Ok((centers, assigned, start));
+        }
         let mut lower = None;
-        let mut iterations = 0;
+        let mut iterations = start;
         let mut changed = true;
         while iterations < max_iter {
             iterations += 1;
@@ -328,7 +344,7 @@ impl<'a> Batch<'a> {
             let moved = shift(&centers, &next);
             // Early center moves are large. Skip the extra work altogether
             // if the first two updates already stabilized the partition.
-            if iterations == 3 && iterations < max_iter {
+            if iterations - start == 3 && iterations < max_iter {
                 lower = bounds::workspace(self, &centers);
             }
             changed = self.reassign(
@@ -668,7 +684,7 @@ pub(super) fn nearest_labels(x: Features<'_>, centers: &Matrix) -> Result<Labels
     }
     let metric = Distances::for_search(x, centers, x.shape().0)?;
     let mut labels = vec![0; x.shape().0];
-    let size = 1024.max(labels.len().div_ceil(64));
+    let size = prediction_partition(labels.len());
     let sums: Vec<f64> = labels
         .par_chunks_mut(size)
         .enumerate()
@@ -687,6 +703,60 @@ pub(super) fn nearest_labels(x: Features<'_>, centers: &Matrix) -> Result<Labels
         return Err("inertia overflow; rescale X or weights");
     }
     Ok(Labels::from_vec(labels))
+}
+
+fn prediction_partition(rows: usize) -> usize {
+    1024.max(rows.div_ceil(64))
+}
+
+/// Predict from a succession of owned, row-major dense blocks. Copy sizes
+/// may vary; the distance sums still follow the full query's partitions.
+pub struct DenseKMeansPrediction<'a> {
+    centers: &'a Matrix,
+    labels: Vec<usize>,
+    sums: Vec<f64>,
+    filled: usize,
+    partition: usize,
+}
+
+impl DenseKMeansPrediction<'_> {
+    pub fn push(&mut self, rows: &Matrix) -> Result<()> {
+        let count = rows.nrows();
+        if rows.is_empty() || !rows.is_standard_layout() || count > self.labels.len() - self.filled
+        {
+            return Err("invalid dense prediction block");
+        }
+        let end = self.filled + count;
+        let x = Features::Dense(rows);
+        let metric = Distances::for_search(x, self.centers, self.labels.len())?;
+        let mut distances = vec![0.; count];
+        self.labels[self.filled..end]
+            .par_iter_mut()
+            .zip(&mut distances)
+            .with_min_len(64)
+            .enumerate()
+            .for_each(|(i, (label, distance))| (*label, *distance) = metric.nearest(i));
+        // A block can overflow on finite data. Keep checking later blocks
+        // for nonfinite inputs before returning a whole-query overflow.
+        if distances.iter().any(|d| !d.is_finite()) {
+            x.validate(|_| true)?;
+        }
+        for (i, distance) in distances.into_iter().enumerate() {
+            self.sums[(self.filled + i) / self.partition] += distance;
+        }
+        self.filled = end;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<Labels> {
+        if self.filled != self.labels.len() {
+            return Err("incomplete dense prediction");
+        }
+        if !self.sums.into_iter().sum::<f64>().is_finite() {
+            return Err("inertia overflow; rescale X or weights");
+        }
+        Ok(Labels::from_vec(self.labels))
+    }
 }
 
 pub(super) fn transform(x: Features<'_>, centers: &Matrix) -> Result<Matrix> {
@@ -709,6 +779,21 @@ pub(super) fn transform(x: Features<'_>, centers: &Matrix) -> Result<Matrix> {
 impl Clusters {
     pub fn predict<'a>(&self, x: impl Into<Features<'a>>) -> Result<Labels> {
         nearest_labels(x.into(), &self.centers)
+    }
+    /// Start a fixed-length dense prediction whose rows will be supplied in blocks.
+    #[doc(hidden)]
+    pub fn dense_prediction(&self, rows: usize) -> Result<DenseKMeansPrediction<'_>> {
+        if rows == 0 {
+            return Err("expected a nonempty matrix without NaN, infinity or out-of-domain values");
+        }
+        let partition = prediction_partition(rows);
+        Ok(DenseKMeansPrediction {
+            centers: &self.centers,
+            labels: vec![0; rows],
+            sums: vec![0.; rows.div_ceil(partition)],
+            filled: 0,
+            partition,
+        })
     }
     /// Distance to every center in cluster-ID order.
     pub fn transform<'a>(&self, x: impl Into<Features<'a>>) -> Result<Matrix> {
@@ -776,10 +861,21 @@ impl KMeans {
         tol: f64,
     ) -> Result<Clusters> {
         let batch = Batch::new(x.into(), weights)?;
+        self.fit_batch(batch, init, n_init, tol, batch.x.shape().1)
+    }
+
+    fn fit_batch(
+        &self,
+        batch: Batch<'_>,
+        init: &CentroidInit,
+        n_init: Option<usize>,
+        tol: f64,
+        width: usize,
+    ) -> Result<Clusters> {
         if self.max_iter == 0 {
             return Err("max_iter must be positive");
         }
-        let threshold = batch.tolerance(tol)?;
+        let threshold = batch.tolerance_for_width(tol, width)?;
         let seed: u32 = self.seed.try_into().map_err(|_| "expected 32-bit seed")?;
         let mut rng = Mt19937::new(seed);
         let mut best: Option<Clusters> = None;

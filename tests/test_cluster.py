@@ -193,6 +193,100 @@ def cloud():
     return x, w
 
 
+@pytest.mark.parametrize("init", ["random", "k-means++", "explicit"])
+def test_padded_lloyd_restores_full_centers_before_prediction(init):
+    rng = np.random.default_rng(41)
+    x = np.zeros((1043, 320))
+    x[:, 41:298] = rng.normal(size=(len(x), 257))
+    x[-1, 7] = 19.
+    if init == "explicit":
+        init = x[:8].copy()
+        init[0, 6] = 30.  # Zero in training, but relevant to the initial assignment.
+    args = dict(n_clusters=8, init=init, random_state=42, n_init=1, max_iter=6)
+    full = rust.KMeans(**args).fit(np.asfortranarray(x))
+    model = pickle.loads(pickle.dumps(rust.KMeans(**args).fit(x)))
+    assert model.n_features_in_ == x.shape[1]
+    assert_array_equal(model.cluster_centers_, full.cluster_centers_)
+    assert_array_equal(model.labels_, full.labels_)
+    assert (model.inertia_, model.n_iter_) == (full.inertia_, full.n_iter_)
+    q = rng.normal(size=(17, 320))
+    assert_array_equal(model.predict(q), full.predict(q))
+    assert_array_equal(model.transform(q), full.transform(q))
+    assert model.score(q) == full.score(q)
+    x[-1, 0] = np.nan
+    with pytest.raises(ValueError):
+        model.fit(x)
+    assert_array_equal(model.labels_, full.labels_)
+
+
+@pytest.mark.parametrize("clusters", [1, 8])
+def test_lloyd_wide_prediction_checks_inertia_across_copies(clusters):
+    width = 512
+    centers = np.zeros((clusters, width))
+    centers[:, 1] = np.arange(clusters)
+    model = rust.KMeans(n_clusters=clusters, init=centers, n_init=1).fit(centers)
+    # Each 8 MiB input block has finite inertia, but together they overflow.
+    # The second large value is in the one-row tail and was zero in training.
+    q = np.zeros((4097, width))
+    q[0, 0] = q[-1, -1] = 1e154
+    for start in (0, 2048, 4096):
+        assert not model.predict(q[start:start + 2048]).any()
+    with pytest.raises(ValueError, match="inertia overflow"):
+        model.predict(q)
+
+    # A later nonfinite input takes precedence over an earlier finite-input
+    # overflow. Restoring a valid tail leaves the fitted model usable.
+    q[2048, 0] = 1e154
+    q[-1, -1] = np.nan
+    with pytest.raises(ValueError, match="without NaN"):
+        model.predict(q)
+    q[:, :] = 0.
+    assert not model.predict(q).any()
+    # An ordinary first copy may use the product screen. A later unsafe
+    # block must send the *entire* query through the normal reduction.
+    q[2048, 0] = q[-1, -1] = 1e154
+    with pytest.raises(ValueError, match="inertia overflow"):
+        model.predict(q)
+
+
+def test_lloyd_wide_prediction_keeps_first_ties_and_layout_fallbacks():
+    x = np.zeros((8, 512))
+    x[:, 0] = [0., 2., 8., 16., 24., 32., 40., 48.]
+    fitted = rust.KMeans(n_clusters=len(x), init=x, n_init=1).fit(x)
+    model = pickle.loads(pickle.dumps(fitted))
+    q = np.zeros((4097, x.shape[1]))
+    q[:, 0] = np.resize([1., np.nextafter(1., 2.), 5., 7., 47.], len(q))
+    expected = np.resize([0, 1, 1, 2, 7], len(q))
+    assert_array_equal(model.predict(q), expected)
+    assert_array_equal(model.predict(q[::-1]), expected[::-1])
+    assert_array_equal(model.predict(sparse.csr_array(q)), expected)
+    for n in (1, 32):
+        assert_array_equal(model.predict(q[:n]), expected[:n])
+
+
+def test_lloyd_short_wide_queries_match_reference_after_restore():
+    # Integer coordinates give exactly representable means and ties. The
+    # final feature occurs only at prediction time, including in row one.
+    initial = np.zeros((8, 784))
+    initial[:, 0] = np.arange(8) * 4
+    x = np.repeat(initial, 2, axis=0)
+    x[:, 1] = np.tile([-1., 1.], len(initial))
+    opts = dict(n_clusters=len(initial), init=initial, n_init=1, random_state=42)
+    ref = cluster.KMeans(**opts).fit(x)
+    model = pickle.loads(pickle.dumps(rust.KMeans(**opts).fit(x)))
+    assert_array_equal(model.cluster_centers_, ref.cluster_centers_)
+    assert_array_equal(model.labels_, ref.labels_)
+    assert model.inertia_ == ref.inertia_ == 16.
+    assert model.n_iter_ == ref.n_iter_
+    q = np.zeros((32, x.shape[1]))
+    q[:, 0] = np.arange(32)
+    q[:, -1] = np.arange(1, 33)
+    expected = np.minimum(7, (np.arange(32) + 1) // 4)
+    for n in (1, 32):
+        assert_array_equal(ref.predict(q[:n]), expected[:n])
+        assert_array_equal(model.predict(q[:n]), expected[:n])
+
+
 @pytest.mark.parametrize("name", ["KMeans", "MiniBatchKMeans"])
 @pytest.mark.parametrize("init", ["k-means++", "random", "explicit"])
 @pytest.mark.parametrize("compressed", [False, True])

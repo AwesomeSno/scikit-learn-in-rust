@@ -9,12 +9,15 @@ mod binary_ranking;
 mod class_scores;
 mod classification_stats;
 pub(crate) mod deviance;
+mod group_auc;
 mod kappa;
+mod log_error;
 mod matthews;
 pub mod pairwise;
 mod probability;
 mod regression_stats;
 mod rolling_error_rank;
+mod top_k;
 mod weighted_ranking;
 #[cfg(feature = "full")]
 pub use ferrolearn_metrics::{
@@ -37,7 +40,14 @@ pub mod native {
         d2_tweedie_score, d2_tweedie_score_with_sample_weight, mean_gamma_deviance,
         mean_poisson_deviance, mean_tweedie_deviance, mean_tweedie_deviance_with_sample_weight,
     };
+    pub use super::group_auc::{
+        AucComparison, AucOmission, GroupAuc, LeaveOneGroupOutAuc, WithinGroupAuc,
+        leave_one_group_out_roc_auc, within_group_roc_auc,
+    };
     pub use super::kappa::{KappaWeight, cohen_kappa_score};
+    pub use super::log_error::{
+        LogErrorStats, mean_squared_log_error, root_mean_squared_log_error,
+    };
     pub use super::matthews::matthews_corrcoef;
     pub use super::probability::{ProbabilityLoss, probability_loss};
     pub use super::regression_stats::{
@@ -45,6 +55,7 @@ pub mod native {
         mean_absolute_percentage_error, mean_pinball_loss, r2_score,
     };
     pub use super::rolling_error_rank::RollingErrorRank;
+    pub use super::top_k::top_k_accuracy_score;
     pub use super::weighted_ranking::{
         BinaryThresholdCounts, average_precision_score_with_sample_weight, binary_threshold_counts,
         partial_roc_auc_score, roc_auc_score_with_sample_weight,

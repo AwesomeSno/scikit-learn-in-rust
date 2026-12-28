@@ -223,6 +223,8 @@ impl Search<'_> {
         let mut histograms = [[Stats::default(); 256]; N];
         let mut suffix = [Stats::default(); 256];
         for block in blocks {
+            #[cfg(test)]
+            let start = std::time::Instant::now();
             let columns = block.map(|f| self.bins.columns[f].as_slice());
             for (hist, &feature) in histograms.iter_mut().zip(block) {
                 hist[..=self.bins.thresholds[feature].len()].fill(Stats::default());
@@ -259,12 +261,20 @@ impl Search<'_> {
                     }
                 }
             }
+            #[cfg(test)]
+            let scoring = std::time::Instant::now();
             for (hist, &feature) in histograms.iter().zip(block) {
                 if hist[MISSING as usize].count == 0 {
                     self.consider::<false>(feature, hist, &mut suffix, base, best)?;
                 } else {
                     self.consider::<true>(feature, hist, &mut suffix, base, best)?;
                 }
+            }
+            #[cfg(test)]
+            {
+                let elapsed = scoring.elapsed();
+                super::profile::BUILD.update(|sum| sum + (scoring - start));
+                super::profile::SCORE.update(|sum| sum + elapsed);
             }
         }
         Ok(())

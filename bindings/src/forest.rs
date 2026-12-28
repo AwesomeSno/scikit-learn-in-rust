@@ -12,6 +12,7 @@ type Settings = (
     Option<f64>,
 );
 type Oob<'py> = (f64, Bound<'py, PyArray1<usize>>, Bound<'py, PyArray2<f64>>);
+type SplitStats = (usize, usize, Vec<usize>, Option<(usize, f64)>);
 
 fn options(
     (base, n_estimators, bootstrap, max_samples, oob_score, fraction): Settings,
@@ -128,6 +129,28 @@ impl Grove {
     }
     fn importance(&self) -> Vec<f64> {
         self.forest().feature_importances().to_vec()
+    }
+    /// Aggregate split diagnostics for the forest study; no training rows.
+    fn split_stats(&self) -> Vec<SplitStats> {
+        use sklearn_rust::tree::Node;
+        self.forest()
+            .trees()
+            .iter()
+            .map(|tree| {
+                let mut counts = vec![0; self.forest().feature_importances().len()];
+                let mut root = None;
+                for node in tree.nodes() {
+                    if let Node::Split {
+                        feature, threshold, ..
+                    } = node
+                    {
+                        root.get_or_insert((*feature, *threshold));
+                        counts[*feature] += 1;
+                    }
+                }
+                (tree.depth(), tree.n_leaves(), counts, root)
+            })
+            .collect()
     }
     fn oob<'py>(&self, py: Python<'py>) -> Option<Oob<'py>> {
         self.forest().out_of_bag.as_ref().map(|o| {
