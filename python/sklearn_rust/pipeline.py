@@ -210,11 +210,12 @@ class Pipeline(_Estimator):
 class FeatureUnion(_Estimator):
     """Concatenate weighted branches, using CSR when any branch is sparse.
 
-    Branches are fitted independently. The default is serial; ``n_jobs``
-    bounds concurrent branch fits and transforms. Parallel branches receive
-    independent input copies, so a mutating transformer cannot change another
-    branch's input. The fitted branches replace their templates only after
-    every branch succeeds.
+    The default is serial and fits the supplied transformers in place.
+    ``n_jobs`` bounds concurrent branch fits and transforms. Parallel fits
+    copy estimator templates, respecting their clone hooks; frozen steps can
+    remain shared. Parallel branches also receive independent input copies,
+    so a mutating transformer cannot change another branch's input. Fitted
+    parallel branches replace their templates only after every branch succeeds.
     """
     _params = ("transformer_list", "n_jobs", "transformer_weights", "verbose",
                "verbose_feature_names_out")
@@ -275,7 +276,7 @@ class FeatureUnion(_Estimator):
             raise ValueError("transformer_weights contains a name outside transformer_list")
         active = [(i, name, trans) for i, (name, trans) in enumerate(branches)
                   if trans not in (None, "drop")]
-        return branches, active, min(workers, len(active))
+        return branches, active, workers
 
     @staticmethod
     def _width(X, branches):
@@ -323,7 +324,7 @@ class FeatureUnion(_Estimator):
             start = perf_counter()
             if trans != "passthrough":
                 x, target = (copy.deepcopy(X), copy.deepcopy(y)) if workers > 1 else (X, y)
-                trans = _fresh_estimator(trans).fit(x, target, **fit_params)
+                trans = (_fresh_estimator(trans) if workers > 1 else trans).fit(x, target, **fit_params)
             if self.verbose:
                 print(f"[FeatureUnion] Processing {name}, total={perf_counter() - start:.3f}s")
             return i, name, trans
@@ -358,7 +359,7 @@ class FeatureUnion(_Estimator):
             if trans == "passthrough":
                 out = x
             else:
-                trans = _fresh_estimator(trans)
+                trans = _fresh_estimator(trans) if workers > 1 else trans
                 out = _fit_transform(trans, x, target, **fit_params)
             block = self._weighted(name, _feature_block(out))
             if self.verbose:
