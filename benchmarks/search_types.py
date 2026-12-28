@@ -1,5 +1,5 @@
 """Downstream Python 3.12: mypy --follow-imports=silent benchmarks/search_types.py"""
-from typing import Any, assert_type
+from typing import Any, Literal, assert_type
 
 import numpy as np
 from numpy.typing import NDArray
@@ -39,7 +39,8 @@ def check_search() -> None:
     weights = [1., 2., 2., 1.]
     query = csc_array([[-1.], [0.], [1.]])
     space = {"C": [.1, 1.]}
-    grid = BoundaryGrid(Separator(), space, scoring="accuracy", cv=GroupKFold(2), return_train_score=True, n_jobs=2)
+    grid = BoundaryGrid(Separator(), space, scoring="accuracy", cv=GroupKFold(2),
+                        return_train_score=True, n_jobs=2, error_score="raise")
     fitted = grid.set_params(estimator__fit_intercept=False).fit(
         train, labels, sample_weight=weights, groups=[0, 1, 0, 1])
     assert_type(fitted, BoundaryGrid)
@@ -49,6 +50,7 @@ def check_search() -> None:
     assert_type(fitted.best_score_, float)
     assert_type(fitted.scorer_(fitted.best_estimator_, train, labels), float)
     assert_type(fitted.return_train_score, bool)
+    assert_type(fitted.error_score, float | Literal["raise"])
     assert_type(fitted.best_index_, int)
     assert_type(fitted.best_params_, dict[str, Any])
     assert_type(fitted.n_splits_, int)
@@ -73,9 +75,11 @@ def check_search() -> None:
     assert_type(pairs.best_estimator_.decision_function(query), NDArray[np.float64])
     assert_type(pairs.best_estimator_.predict(query), NDArray[Any])
 
-    draws = PenaltyDraws(LinearSVR(), space, cv=2, n_iter=1, random_state=np.random.RandomState(3), n_jobs=np.int64(2))
+    draws = PenaltyDraws(LinearSVR(), space, cv=2, n_iter=1, random_state=np.random.RandomState(3),
+                        n_jobs=np.int64(2), error_score=-1.)
     reg = draws.set_params(n_iter=2).fit(train, [-2., -1., 1., 2.], sample_weight=weights)
     assert_type(reg, PenaltyDraws)
+    assert_type(reg.error_score, float | Literal["raise"])
     assert_type(reg.best_estimator_, LinearSVR)
     assert_type(reg.predict(X=query), NDArray[np.float64])
 

@@ -49,8 +49,8 @@ def test_loss_uses_fitted_class_order_even_when_a_fold_has_one_label():
     search.fit(x, [0, 2, 1, 2, 0, 0])
     assert search.best_score_ == pytest.approx(np.log(.625))
     with pytest.raises(ValueError, match="predict_proba"):
-        rust.GridSearchCV(rust.RidgeClassifier(), {}, scoring="neg_brier_score", cv=folds).fit(
-            x, [0, 2, 1, 2, 0, 0])
+        rust.GridSearchCV(rust.RidgeClassifier(), {}, scoring="neg_brier_score", cv=folds,
+                          error_score="raise").fit(x, [0, 2, 1, 2, 0, 0])
 
 
 @pytest.mark.parametrize("kind", ["GridSearchCV", "RandomizedSearchCV"])
@@ -246,12 +246,14 @@ def test_ranking_prefers_margins_then_falls_back_to_positive_probabilities(scori
 def test_ranking_requires_a_binary_response_and_an_available_positive_label():
     x = np.arange(12.).reshape(-1, 1)
     y = ["day", "night"] * 6
-    search = rust.GridSearchCV(rust.RidgeClassifier(), {}, scoring="roc_auc", cv=2).fit(x, y)
+    search = rust.GridSearchCV(rust.RidgeClassifier(), {}, scoring="roc_auc", cv=2,
+                               error_score="raise").fit(x, y)
     assert search.score(x, y) == pytest.approx(7 / 12)
     with pytest.raises(ValueError, match="pos_label"):
         search.set_params(scoring="average_precision").fit(x, y)
     with pytest.raises(ValueError, match="binary classifier"):
         search.set_params(scoring="roc_auc").fit(x, [0, 1, 2] * 4)
     with pytest.raises(ValueError, match="binary classifier"):
-        rust.GridSearchCV(rust.Ridge(), {}, scoring="roc_auc", cv=2).fit(x, [0, 1] * 6)
+        rust.GridSearchCV(rust.Ridge(), {}, scoring="roc_auc", cv=2,
+                          error_score="raise").fit(x, [0, 1] * 6)
     assert search.score(x, y) == pytest.approx(7 / 12)

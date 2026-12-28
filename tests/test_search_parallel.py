@@ -242,7 +242,7 @@ def test_failed_parallel_fit_does_not_publish_partial_search():
 
     x = np.arange(24.).reshape(12, 2)
     y = x[:, 0]
-    model = rust.GridSearchCV(FitProbe(), {"fail": [False]}, cv=2, n_jobs=2).fit(x, y)
+    model = rust.GridSearchCV(FitProbe(), {"fail": [False]}, cv=2, n_jobs=2, error_score="raise").fit(x, y)
     saved, old = model.predict(x), (model.best_estimator_, model.cv_results_)
     model.set_params(param_grid={"fail": [False, True]})
     with pytest.raises(ValueError, match="fold failed"):
