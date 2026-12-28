@@ -1,0 +1,73 @@
+"""Strict installed-package callers for tree and forest estimators."""
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from numpy.typing import NDArray
+from typing_extensions import assert_type
+
+from sklearn_rust import (
+    DecisionTreeClassifier, DecisionTreeRegressor, ExtraTreeClassifier, ExtraTreeRegressor,
+    ExtraTreesClassifier, ExtraTreesRegressor, RandomForestClassifier, RandomForestRegressor,
+)
+
+
+class ClassTree(DecisionTreeClassifier):
+    pass
+
+
+class Regressor(ExtraTreesRegressor):
+    pass
+
+
+def check() -> None:
+    x = np.random.default_rng(166).normal(size=(48, 4))
+    labels = np.arange(len(x)) % 3
+    target = x[:, 0] - x[:, 1]
+    weights = np.ones(len(x), dtype=np.float64)
+    query = x[:7]
+
+    tree = assert_type(
+        ClassTree(max_depth=np.int64(3), min_samples_leaf=.1, random_state=4).fit(
+            x, labels, sample_weight=weights
+        ),
+        ClassTree,
+    )
+    assert_type(tree.classes_, NDArray[Any])
+    assert_type(tree.n_classes_, int)
+    assert_type(tree.n_outputs_, int)
+    assert_type(tree.feature_importances_, NDArray[np.float64])
+    assert_type(tree.predict(query), NDArray[Any])
+    assert_type(tree.predict_proba(query), NDArray[np.float64])
+    assert_type(tree.predict_log_proba(query), NDArray[np.float64])
+    assert_type(tree.apply(query), NDArray[np.intp])
+    assert_type(tree.score(x, labels), float)
+    assert_type(tree.get_depth(), int)
+    assert_type(tree.get_n_leaves(), int)
+    assert tree.predict_proba(query).shape == (len(query), 3)
+
+    forest = assert_type(
+        Regressor(n_estimators=np.int64(7), max_features=.7, random_state=11).fit(x, target),
+        Regressor,
+    )
+    assert_type(forest.predict(query), NDArray[np.float64])
+    assert_type(forest.apply(query), NDArray[np.intp])
+    assert_type(forest.score(x, target, sample_weight=weights), float)
+    assert_type(forest.feature_importances_, NDArray[np.float64])
+    assert forest.apply(query).shape == (len(query), 7)
+
+    assert_type(DecisionTreeRegressor(random_state=5).fit(x, target).predict(query), NDArray[np.float64])
+    assert_type(ExtraTreeRegressor(random_state=5).fit(x, target).apply(query), NDArray[np.intp])
+    assert_type(ExtraTreeClassifier(random_state=5).fit(x, labels).predict_proba(query), NDArray[np.float64])
+    assert_type(RandomForestClassifier(5, random_state=5).fit(x, labels).predict(query), NDArray[Any])
+    assert_type(RandomForestRegressor(5, random_state=5).fit(x, target).predict(query), NDArray[np.float64])
+    assert_type(ExtraTreesClassifier(5, random_state=5).fit(x, labels).predict_proba(query), NDArray[np.float64])
+
+    if TYPE_CHECKING:
+        ClassTree(max_depth="deep")  # type: ignore[arg-type]
+        Regressor(n_estimators="many")  # type: ignore[arg-type]
+        tree.fit(x)  # type: ignore[call-arg]
+        forest.predict()  # type: ignore[call-arg]
+
+
+if __name__ == "__main__":
+    check()

@@ -60,6 +60,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python decision trees, extra trees, random forests and extra forests
+  expose typed constructors, subclass-preserving fits, predictions and
+  leaf indices for downstream callers (#166).
 - Python `ColumnTransformer` accepts sparse input with compatible branches,
   including the remainder. `n_jobs`, `verbose` and `transformer_weights`
   control [branch execution and weighting](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/docs/model_selection.md).
