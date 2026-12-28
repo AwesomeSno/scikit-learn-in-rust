@@ -394,6 +394,24 @@ download once after one second. A `Retry-After` header, another HTTP error
 or a digest mismatch stops the check. Run the local recovery exercise with
 `cargo test --locked -p xtask --bin xtask playbook::published_file_recovery -- --ignored --exact`.
 
+For a **partial verification** after a failed download, keep the checkout
+clean at the deployed commit. Record the deployment ID and SHA before the
+audit and check them again after the recheck. In the repository root:
+
+```sh
+git rev-parse HEAD
+gh api 'repos/{owner}/{repo}/deployments?environment=github-pages&per_page=1' --jq '.[0] | [.id, .sha]'
+cargo xtask live --file streams/timing-constant.txt
+```
+
+Use the published path from the error, for example
+`research/lloyd-products-resident.jsonl`. The command checks one file from
+the live inventory, including the manifest hash for raw timing logs. Match
+the printed SHA-256 to the expected value in the failure. A rejected browser
+fetch has no HTTP status. Honor any `Retry-After` before trying again.
+If the deployment changed, check its status and start a new audit at its
+commit. A single download leaves the other files and browser flows unchecked.
+
 Notebook charts use the same one-retry rule for their frame files.
 `cargo xtask lessons` simulates temporary and persistent failures on
 loopback. It checks the static preview, the **Retry** button and the
