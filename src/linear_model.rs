@@ -114,7 +114,18 @@ impl LinearModel {
         match x {
             Features::Dense(x) => Ok(x.dot(&self.coef)),
             Features::Sparse(x) => Ok(Vector::from_shape_fn(x.shape().0, |i| {
-                x.row(i).map(|(j, v)| self.coef[j] * v).sum::<f64>()
+                // Avoid the inner iterator loop for short indicator rows.
+                // Accumulate stored columns in order, before the intercept.
+                let w = &self.coef;
+                match x.row_slices(i) {
+                    ([j, k], [a, b]) => w[*j] * a + w[*k] * b,
+                    ([j, k, l], [a, b, c]) => w[*j] * a + w[*k] * b + w[*l] * c,
+                    (columns, values) => columns
+                        .iter()
+                        .zip(values)
+                        .map(|(&j, &v)| w[j] * v)
+                        .sum::<f64>(),
+                }
             })),
         }
     }

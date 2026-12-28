@@ -172,11 +172,13 @@ impl<const ALLOW_NAN: bool> CsrMatrix<ALLOW_NAN> {
     }
 
     pub fn row(&self, i: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let (columns, values) = self.row_slices(i);
+        columns.iter().copied().zip(values.iter().copied())
+    }
+
+    pub(crate) fn row_slices(&self, i: usize) -> (&[usize], &[f64]) {
         let range = self.offsets[i]..self.offsets[i + 1];
-        self.indices[range.clone()]
-            .iter()
-            .copied()
-            .zip(self.values[range].iter().copied())
+        (&self.indices[range.clone()], &self.values[range])
     }
 
     pub(crate) fn row_indices(&self, i: usize) -> &[usize] {
