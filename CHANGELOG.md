@@ -98,6 +98,8 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `GridSearchCV` and `RandomizedSearchCV` accept `pre_dispatch` to
+  bound outstanding parallel search tasks (#167).
 - Python linear and quadratic discriminant analysis expose typed
   constructors, fitted state and responses; `fit` preserves subclasses (#166).
 - Python `GridSearchCV` and `RandomizedSearchCV` accept `verbose` for

@@ -70,8 +70,8 @@ def check_search() -> None:
     assert_type(boundary.n_iter_, NDArray[np.intp])
     assert_type(boundary.violation_, NDArray[np.float64])
     assert_type(boundary.score(train, labels, sample_weight=weights), float)
-    pairs = GridSearchCV(boundary, space, cv=2,
-                         verbose=np.int64(0)).fit(train, labels, sample_weight=weights)
+    pairs = GridSearchCV(boundary, space, cv=2, verbose=np.int64(0),
+                         pre_dispatch=np.int64(1)).fit(train, labels, sample_weight=weights)
     assert_type(pairs.best_estimator_, PairwiseBoundary)
     assert_type(pairs.best_estimator_.decision_function(query), NDArray[np.float64])
     assert_type(pairs.best_estimator_.predict(query), NDArray[Any])
@@ -123,7 +123,8 @@ def check_search() -> None:
     # Without a target, predictions are row assignments, not classifier labels.
     clusters = RandomizedSearchCV(KMeans(random_state=4), {"n_clusters": [1, 2]},
                                   n_iter=2, cv=2, random_state=3,
-                                  verbose=np.bool_(False)).fit(train, sample_weight=weights)
+                                  verbose=np.bool_(False),
+                                  pre_dispatch="all").fit(train, sample_weight=weights)
     assert_type(clusters, RandomizedSearchCV[KMeans])
     assert_type(clusters.predict(query), NDArray[np.intp])
     assert_type(clusters.score(train), float)

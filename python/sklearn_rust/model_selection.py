@@ -1,8 +1,10 @@
 """Model selection, hyperparameter search, and decision threshold tuning."""
+import ast
 import copy
 import itertools
 import math
 import numbers
+import operator
 import sys
 import traceback
 import warnings
@@ -436,22 +438,72 @@ def _report_fit_failures(errors, total, error_score):
                   f"will be set to {error_score}.\n{summary}", FitFailedWarning, stacklevel=3)
 
 
-def _search_ordered(func, tasks, workers):
+def _search_ordered(func, tasks, workers, window=None):
     """Keep a bounded window of jobs and yield results in declaration order."""
     if workers <= 1:
         yield from map(func, tasks)
         return
     from concurrent.futures import ThreadPoolExecutor
 
+    window = workers if window is None else window
+    if window < 1:
+        raise ValueError("pre_dispatch must select at least one task")
     tasks = iter(tasks)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        pending = deque(pool.submit(func, task) for task in itertools.islice(tasks, workers))
+        pending = deque(pool.submit(func, task) for task in itertools.islice(tasks, window))
         while pending:
             result = pending.popleft().result()
             task = next(tasks, None)
             if task is not None:
                 pending.append(pool.submit(func, task))
             yield result
+
+
+_DISPATCH_OPERATORS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+
+
+def _dispatch_expression(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        result = node.value
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        result = -_dispatch_expression(node.operand)
+    elif isinstance(node, ast.BinOp) and type(node.op) in _DISPATCH_OPERATORS:
+        left, right = _dispatch_expression(node.left), _dispatch_expression(node.right)
+        if (isinstance(node.op, ast.Pow) and left != 0 and abs(left) != 1
+                and right * math.log(abs(left)) > math.log(1_000_000) + 1e-12):
+            raise ValueError("pre_dispatch expression exceeds the numeric limit")
+        result = _DISPATCH_OPERATORS[type(node.op)](left, right)
+    else:
+        raise ValueError("unsupported pre_dispatch expression")
+    if not isinstance(result, (int, float)) or not math.isfinite(result) or abs(result) > 1_000_000:
+        raise ValueError("pre_dispatch expression exceeds the numeric limit")
+    return result
+
+
+def _dispatch_window(value, workers, total):
+    if not isinstance(value, (numbers.Integral, str)):
+        raise ValueError("pre_dispatch must be an integer or string")
+    if workers <= 1:
+        return 1
+    if isinstance(value, str):
+        if value == "all":
+            return total
+        expression = value.replace("n_jobs", str(workers))
+        if len(expression) > 30:
+            raise ValueError("pre_dispatch expression is too long")
+        try:
+            count = int(_dispatch_expression(ast.parse(expression, mode="eval").body))
+        except (TypeError, ValueError, OverflowError, ZeroDivisionError, SyntaxError) as exc:
+            raise ValueError("invalid pre_dispatch expression") from exc
+    else:
+        count = int(value)
+    if count < 1 or count > sys.maxsize:
+        raise ValueError("pre_dispatch must select at least one representable task")
+    return min(count, total)
 
 
 def _search_verbosity(value):
@@ -513,6 +565,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
     error_score: float | Literal["raise"] = np.nan  # Also the default for earlier pickles.
     n_jobs: int | np.integer[Any] | None = None  # Also the default for earlier pickles.
     verbose: int | np.integer[Any] | np.bool_ = 0  # Also the default for earlier pickles.
+    pre_dispatch: int | np.integer[Any] | str = "2*n_jobs"  # Also the default for earlier pickles.
     scorer_: Callable[..., float]
     multimetric_: bool
     refit: bool
@@ -534,7 +587,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         # objects in the results, but fit fresh steps in every fold and refit.
         return _fresh_estimator(self.estimator).set_params(**_fresh_estimator(params))
 
-    def _evaluate(self, x, y, candidates, splits, routed, scorer, workers, verbose):
+    def _evaluate(self, x, y, candidates, splits, routed, scorer, workers, verbose, window):
         scores = np.empty((len(candidates), len(splits)))
         train_scores = np.empty_like(scores) if self.return_train_score else None
         # Ordered results allow timing storage to be reused one candidate at a time.
@@ -572,7 +625,8 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         tasks = ((i, j, params, train, test) for i, params in enumerate(candidates)
                  for j, (train, test) in enumerate(splits))
         limit = min(workers, len(candidates) * len(splits))
-        for i, j, (score, training, fit_time, score_time, fit_error) in _search_ordered(evaluate, tasks, limit):
+        for i, j, (score, training, fit_time, score_time, fit_error) in _search_ordered(
+                evaluate, tasks, limit, window):
             scores[i, j], times[0, j], times[1, j] = score, fit_time, score_time
             if fit_error is not None:
                 fit_errors.append(fit_error)
@@ -604,6 +658,8 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
 
     def _run_search(self, X, y, candidates, groups, fit_params):
         verbose = _search_verbosity(self.verbose)
+        if not isinstance(self.pre_dispatch, (numbers.Integral, str)):
+            raise ValueError("pre_dispatch must be an integer or string")
         if not isinstance(self.return_train_score, (bool, np.bool_)):
             raise ValueError("return_train_score must be a boolean")
         if not (isinstance(self.error_score, numbers.Real)
@@ -623,7 +679,8 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         if verbose:
             print(f"Fitting {len(splits)} folds for each of {len(params)} candidates, "
                   f"totalling {len(splits) * len(params)} fits")
-        results, count = self._evaluate(x, y, params, splits, routed, scorer, workers, verbose)
+        window = _dispatch_window(self.pre_dispatch, workers, len(splits) * len(params))
+        results, count = self._evaluate(x, y, params, splits, routed, scorer, workers, verbose, window)
         del splits  # Release explicit fold snapshots before refitting.
         # Select from the reported ranks, including the all-undefined tie.
         best = int(results["rank_test_score"].argmin())
@@ -735,20 +792,24 @@ class GridSearchCV(_BaseSearchCV[_Model]):
     estimator. Custom copy hooks and global state may still share objects.
     ``verbose`` reports cross-validation progress; parallel messages can
     appear in a different order from the results table.
+    ``pre_dispatch`` bounds outstanding parallel tasks; ``"all"`` queues
+    every candidate/fold task.
     """
     _params = ("estimator", "param_grid", "scoring", "cv", "refit", "return_train_score", "n_jobs",
-               "error_score", "verbose")
+               "error_score", "verbose", "pre_dispatch")
 
     def __init__(self, estimator: _Model, param_grid: _Space, *, scoring: _Scoring = None,
                  cv: Any = None, refit: bool = True, return_train_score: bool = False,
                  n_jobs: int | np.integer[Any] | None = None, error_score: float | Literal["raise"] = np.nan,
-                 verbose: int | np.integer[Any] | np.bool_ = 0):
+                 verbose: int | np.integer[Any] | np.bool_ = 0,
+                 pre_dispatch: int | np.integer[Any] | str = "2*n_jobs"):
         self.estimator = estimator
         self.param_grid = param_grid
         self.scoring = scoring
         self.n_jobs = n_jobs
         self.error_score = error_score
         self.verbose = verbose
+        self.pre_dispatch = pre_dispatch
         self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit
@@ -830,9 +891,11 @@ class RandomizedSearchCV(_BaseSearchCV[_Model]):
     and fit arguments; custom copy hooks and global state may still share objects.
     ``verbose`` reports cross-validation progress; parallel messages can
     appear in a different order from the results table.
+    ``pre_dispatch`` bounds outstanding parallel tasks; ``"all"`` queues
+    every candidate/fold task.
     """
     _params = ("estimator", "param_distributions", "n_iter", "scoring", "cv", "refit",
-               "random_state", "return_train_score", "n_jobs", "error_score", "verbose")
+               "random_state", "return_train_score", "n_jobs", "error_score", "verbose", "pre_dispatch")
 
     def __init__(self, estimator: _Model, param_distributions: _Space, *,
                  n_iter: int | np.integer[Any] = 10, scoring: _Scoring = None,
@@ -840,7 +903,8 @@ class RandomizedSearchCV(_BaseSearchCV[_Model]):
                  random_state: int | np.integer[Any] | np.random.RandomState | None = None,
                  return_train_score: bool = False, n_jobs: int | np.integer[Any] | None = None,
                  error_score: float | Literal["raise"] = np.nan,
-                 verbose: int | np.integer[Any] | np.bool_ = 0):
+                 verbose: int | np.integer[Any] | np.bool_ = 0,
+                 pre_dispatch: int | np.integer[Any] | str = "2*n_jobs"):
         self.estimator = estimator
         self.param_distributions = param_distributions
         self.n_iter = n_iter
@@ -848,6 +912,7 @@ class RandomizedSearchCV(_BaseSearchCV[_Model]):
         self.n_jobs = n_jobs
         self.error_score = error_score
         self.verbose = verbose
+        self.pre_dispatch = pre_dispatch
         self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit

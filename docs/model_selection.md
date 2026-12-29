@@ -775,6 +775,19 @@ from the results table. They include parameter values, so treat the output
 as part of your application logs. [Compare the progress levels](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/tests/test_search_verbose.py)
 with scikit-learn.
 
+For parallel searches, `pre_dispatch` limits outstanding candidate/fold
+tasks. The default is `"2*n_jobs"`; use `1` to keep at most one outstanding
+task, or `"all"` to queue every task, which can increase memory use.
+Arithmetic expressions can use numeric literals, `n_jobs`, parentheses,
+`+`, `-`, `*`, `/`, `//`, `%` and `**`; the result is truncated to an
+integer and must be positive. After substituting `n_jobs`, expressions are
+limited to 30 characters and each intermediate magnitude to one million;
+function calls and other Python expressions are not evaluated. With one
+worker, the parameter is type-checked but otherwise ignored. This is a
+bounded thread window, not joblib's process scheduler.
+[Compare dispatch behavior](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/tests/test_search_pre_dispatch.py)
+with scikit-learn.
+
 For a precomputed kernel, pass the square training matrix to `fit`.
 For `KernelRidge(kernel="precomputed")` or a pipeline starting with
 `KernelCenterer`, each fold trains on
