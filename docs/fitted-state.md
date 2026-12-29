@@ -110,7 +110,12 @@ The [round-trip tests](../tests/test_fitted_state.py) cover `pickle`,
   fitted distances, including the precision estimated by graphical lasso.
 - `LinearDiscriminantAnalysis` and `QuadraticDiscriminantAnalysis` keep
   class order, priors and decision scores. A linear projection can have
-  fewer axes than requested, including zero.
+  fewer axes than requested, including zero. Their Python constructors,
+  fitted state and responses are typed, and `fit` preserves subclasses.
+  Linear covariance is an array; quadratic covariance is a list of arrays.
+  Annotations do not make solver-dependent or optional attributes available.
+  The [downstream caller](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/benchmarks/discriminant_types.py)
+  checks Python 3.10 and 3.12 types.
 - `KernelRidge` keeps the fitted kernel, training basis and response shape.
   `IsotonicRegression` keeps the ends of each plateau and the fitted
   policy for queries outside the training range. Its Python constructor,

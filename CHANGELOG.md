@@ -98,6 +98,8 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python linear and quadratic discriminant analysis expose typed
+  constructors, fitted state and responses; `fit` preserves subclasses (#166).
 - Python `GridSearchCV` and `RandomizedSearchCV` accept `verbose` for
   cross-validation progress, including fold scores when requested (#167).
 - Python `IsotonicRegression` exposes typed constructors, fitted thresholds,

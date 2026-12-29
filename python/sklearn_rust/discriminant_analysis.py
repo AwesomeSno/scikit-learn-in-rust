@@ -1,5 +1,7 @@
 """Gaussian classification with pooled or separate covariance matrices."""
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 import warnings
+
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
@@ -7,11 +9,23 @@ from . import _native
 from ._base import _array, _Classifier, _Estimator, _integer, _Transformer
 from .covariance import EmpiricalCovariance
 
+_D = TypeVar("_D", bound="_Discriminant")
+_Q = TypeVar("_Q", bound="QuadraticDiscriminantAnalysis")
+_Real = float | np.integer[Any] | np.floating[Any]
+_Shrinkage = _Real | Literal["auto"] | None
+
 
 class _Discriminant(_Classifier):
     _params: tuple[str, ...] = (
         "solver", "shrinkage", "priors", "store_covariance", "tol", "covariance_estimator",
     )
+    solver: Literal["svd", "lsqr", "eigen"]
+    priors: ArrayLike | None
+    store_covariance: bool | np.bool_
+    tol: _Real
+    classes_: NDArray[Any]
+    priors_: NDArray[np.float64]
+    means_: NDArray[np.float64]
 
     def _regularization(self):
         estimator = self.covariance_estimator
@@ -31,7 +45,7 @@ class _Discriminant(_Classifier):
             return "auto", 0.
         return "fixed", self.shrinkage
 
-    def fit(self, X, y):
+    def fit(self: _D, X: ArrayLike, y: ArrayLike) -> _D:
         x = _array(X)
         classes, labels = self._labels(y)
         priors = None if self.priors is None else _array(self.priors)
@@ -56,16 +70,19 @@ class _Discriminant(_Classifier):
             # LDA's SVD can retain fewer axes than the requested limit. LSQR
             # still exposes the fitted limit for naming, but has no projection.
             limit = min(x.shape[1], len(classes) - 1) if k is None else k
-            self._n_features_out = min(limit, self.scalings_.shape[1]) if hasattr(self, "scalings_") else limit
+            self._n_features_out = (
+                min(limit, self.scalings_.shape[1])  # type: ignore[attr-defined]
+                if hasattr(self, "scalings_") else limit
+            )
         return self._store(model, x)
 
-    def predict_proba(self, X):
+    def predict_proba(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().scores(_array(X), "probability")
 
-    def predict_log_proba(self, X):
+    def predict_log_proba(self, X: ArrayLike) -> NDArray[np.float64]:
         return self._fitted().scores(_array(X), "log")
 
-    def decision_function(self, X):
+    def decision_function(self, X: ArrayLike) -> NDArray[np.float64]:
         scores = self._fitted().scores(_array(X), "decision")
         return scores[:, 0] if scores.shape[1] == 1 else scores
 
@@ -73,9 +90,18 @@ class _Discriminant(_Classifier):
 class LinearDiscriminantAnalysis(_Discriminant, _Transformer):
     """Shared covariance. SVD and eigen solvers also learn a supervised projection."""
     _params = _Discriminant._params + ("n_components",)
+    covariance_: NDArray[np.float64]
+    coef_: NDArray[np.float64]
+    intercept_: NDArray[np.float64]
+    scalings_: NDArray[np.float64]
+    explained_variance_ratio_: NDArray[np.float64]
+    xbar_: NDArray[np.float64]
 
-    def __init__(self, solver="svd", shrinkage=None, priors=None, n_components=None,
-                 store_covariance=False, tol=1e-4, covariance_estimator=None):
+    def __init__(self, solver: Literal["svd", "lsqr", "eigen"] = "svd",
+                 shrinkage: _Shrinkage = None, priors: ArrayLike | None = None,
+                 n_components: int | np.integer[Any] | None = None,
+                 store_covariance: bool | np.bool_ = False, tol: _Real = 1e-4,
+                 covariance_estimator: EmpiricalCovariance | None = None) -> None:
         self.solver = solver
         self.shrinkage = shrinkage
         self.priors = priors
@@ -84,7 +110,10 @@ class LinearDiscriminantAnalysis(_Discriminant, _Transformer):
         self.tol = tol
         self.covariance_estimator = covariance_estimator
 
-    def transform(self, X):
+    if TYPE_CHECKING:
+        def fit_transform(self, X: ArrayLike, y: ArrayLike) -> NDArray[np.float64]: ...  # type: ignore[override]
+
+    def transform(self, X: ArrayLike) -> NDArray[np.float64]:
         if self.solver == "lsqr":
             raise NotImplementedError("Use 'svd' or 'eigen' for a discriminant projection")
         return self._fitted().scores(_array(X), "transform")
@@ -98,9 +127,15 @@ class LinearDiscriminantAnalysis(_Discriminant, _Transformer):
 class QuadraticDiscriminantAnalysis(_Discriminant, _Estimator):
     """Class-specific covariance with SVD regularization or eigen shrinkage."""
     _params = _Discriminant._params + ("reg_param",)
+    covariance_: list[NDArray[np.float64]]
+    scalings_: list[NDArray[np.float64]]
+    rotations_: list[NDArray[np.float64]]
 
-    def __init__(self, *, solver="svd", shrinkage=None, priors=None, reg_param=0.,
-                 store_covariance=False, tol=1e-4, covariance_estimator=None):
+    def __init__(self, *, solver: Literal["svd", "eigen"] = "svd",
+                 shrinkage: _Shrinkage = None, priors: ArrayLike | None = None,
+                 reg_param: _Real = 0., store_covariance: bool | np.bool_ = False,
+                 tol: _Real = 1e-4,
+                 covariance_estimator: EmpiricalCovariance | None = None) -> None:
         self.solver = solver
         self.shrinkage = shrinkage
         self.priors = priors
@@ -109,7 +144,7 @@ class QuadraticDiscriminantAnalysis(_Discriminant, _Estimator):
         self.tol = tol
         self.covariance_estimator = covariance_estimator
 
-    def fit(self, X, y):
+    def fit(self: _Q, X: ArrayLike, y: ArrayLike) -> _Q:
         if self.reg_param is None:
             raise ValueError("Expected reg_param in [0, 1]")
         return super().fit(X, y)
