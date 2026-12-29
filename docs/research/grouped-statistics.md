@@ -202,6 +202,56 @@ sensitivity to group composition with **fixed predictions**. It excludes
 training and model-selection uncertainty and has no significance-test
 or competition-win interpretation.
 
+### What changed within and between groups?
+
+The pooled AUC can improve even when within-group rankings worsen. For
+three invented validation folds, compare the new score with the old score:
+
+```rust
+use sklearn_rust::{array, metrics::PairedAucBootstrap};
+
+fn main() -> sklearn_rust::Result<()> {
+    let labels = array![1,1,0,0, 1,1,0,0, 1,1,0,0];
+    let fold = [0,0,0,0, 1,1,1,1, 2,2,2,2];
+    let old = array![4.,3.,2.,1., 8.,7.,6.,5., 12.,11.,10.,9.];
+    let new = array![4.,3.,2.,1., 4.,2.,3.,1., 4.,2.,3.,1.];
+    let plan = PairedAucBootstrap::new(&labels, &new, &old, &fold)?;
+    let report = plan.decompose();
+    assert_eq!((report.within.pairs, report.within.double_credit_change), (12, -4));
+    assert_eq!((report.between.pairs, report.between.double_credit_change), (24, 16));
+    assert!((report.total.conditional_change.unwrap() - 1. / 6.).abs() < 2e-15);
+    Ok(())
+}
+```
+
+| Pair partition | Pairs | Conditional AUC change | Contribution to pooled change |
+|---|---:|---:|---:|
+| Same fold | 12 | −1/6 | −1/18 |
+| Different folds | 24 | +1/3 | +2/9 |
+| All | 36 | +1/6 | +1/6 |
+
+The direction is always **first minus second**. Double credits count a
+strict win as two and a tie, including signed zero, as one. Conditional
+changes divide by twice that partition's pair count; contributions divide
+by twice the total pair count. An empty partition has `None` for its
+conditional change and zero contribution. Single-class groups still
+participate in between-group pairs. Pairs, not folds, are weighted equally.
+Integer differences are exact; the reported quotients are `f64`, so summed
+contributions can differ from the total by rounding. Dividing every score
+above by 16 puts them in (0, 1) without changing any comparisons.
+
+`decompose` scans the cached orders with per-group scratch; it does not
+prepare a square table. If a bounded table is already useful for repeated
+draws, `table.group_pairs()` iterates its ordered cells, including empty
+ones, in positive-group then negative-group key order. Each cell exposes
+both group IDs, its pair count and its signed double-credit change.
+[The independent checker](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/benchmarks/check_auc_decomposition.py)
+enumerates pairs without using the sorted sweep.
+
+This explains fixed predictions on the observed pairs. Cross-fold scores
+from separately fitted models may or may not be comparable at inference;
+the report does not decide that question or quantify future-fit uncertainty.
+
 ### When does a group-pair table pay off?
 
 For repeated draws from relatively few groups, call

@@ -9,6 +9,9 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust paired ROC AUC plans report within- and between-group pair
+  contributions and expose directional cells from prepared draw tables.
+  The report describes fixed predictions, not future-fit uncertainty (#821).
 - Rust `endpoint_groups` builds stable connected-component IDs for rows
   whose entities can appear in either endpoint column, for use with grouped
   cross-validation (#818).
