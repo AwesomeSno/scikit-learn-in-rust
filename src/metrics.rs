@@ -48,7 +48,10 @@ pub mod native {
     pub use super::binary_ranking::{BinaryThreshold, DiscreteBinaryRanking};
     pub use super::class_scores::{ClassScore, precision_recall_fscore_support};
     pub use super::classification_stats::ClassificationStats;
-    pub use super::cluster_bootstrap::{AucBootstrapReport, AucDrawTable, PairedAucBootstrap};
+    pub use super::cluster_bootstrap::{
+        AucBootstrapReport, AucDrawTable, AucGroupPair, AucPairPartition, PairedAucBootstrap,
+        PairedAucDecomposition,
+    };
     pub use super::deviance::{
         d2_tweedie_score, d2_tweedie_score_with_sample_weight, mean_gamma_deviance,
         mean_poisson_deviance, mean_tweedie_deviance, mean_tweedie_deviance_with_sample_weight,

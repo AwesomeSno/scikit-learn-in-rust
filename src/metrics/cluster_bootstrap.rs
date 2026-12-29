@@ -68,6 +68,55 @@ impl AucBootstrapReport {
     }
 }
 
+/// The fixed-prediction change for one set of positive-negative pairs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AucPairPartition {
+    /// Number of positive-negative pairs in this partition.
+    pub pairs: u128,
+    /// First minus second in twice-concordance credits; a tie earns one.
+    pub double_credit_change: i128,
+    /// Change divided by twice this partition's pair count, or `None` if empty.
+    pub conditional_change: Option<f64>,
+    /// Change divided by twice the pair count across all partitions.
+    pub pooled_contribution: f64,
+}
+
+impl AucPairPartition {
+    fn new(pairs: u128, change: i128, total: u128) -> Self {
+        Self {
+            pairs,
+            double_credit_change: change,
+            conditional_change: (pairs != 0).then(|| change as f64 / (2 * pairs) as f64),
+            pooled_contribution: change as f64 / (2 * total) as f64,
+        }
+    }
+}
+
+/// Partition a pooled first-minus-second AUC change without refitting models.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PairedAucDecomposition {
+    pub within: AucPairPartition,
+    pub between: AucPairPartition,
+    pub total: AucPairPartition,
+}
+
+/// One ordered positive-group/negative-group cell from a prepared draw table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AucGroupPair {
+    pub positive_group: usize,
+    pub negative_group: usize,
+    pub pairs: u128,
+    /// First minus second in twice-concordance credits.
+    pub double_credit_change: i128,
+}
+
+struct PartitionCounts {
+    total_credit: u128,
+    within_credit: u128,
+    total_pairs: u128,
+    within_pairs: u128,
+}
+
 #[derive(Debug)]
 struct Order {
     rows: Vec<(usize, usize)>,
@@ -98,6 +147,53 @@ impl Order {
             start = end;
             pair
         }))
+    }
+
+    // Process complete tie blocks before adding their negatives to the
+    // per-group lower counts. The only scratch is indexed by observed groups.
+    fn partition_counts(&self, sizes: &[usize]) -> PartitionCounts {
+        let mut below = vec![0usize; sizes.len()];
+        let mut tied = vec![0usize; sizes.len()];
+        let (mut start, mut negatives) = (0, 0usize);
+        let (mut total_credit, mut within_credit) = (0u128, 0u128);
+        for &end in &self.ends {
+            let block = &self.rows[start..end];
+            start = end;
+            let mut equal_negatives = 0usize;
+            for &(group, label) in block {
+                if label == 0 {
+                    tied[group] += 1;
+                    equal_negatives += 1;
+                }
+            }
+            let mut positives = 0usize;
+            for &(group, label) in block {
+                if label == 1 {
+                    within_credit += 2 * below[group] as u128 + tied[group] as u128;
+                    positives += 1;
+                }
+            }
+            total_credit += positives as u128 * (2 * negatives as u128 + equal_negatives as u128);
+            for &(group, label) in block {
+                if label == 0 {
+                    below[group] += 1;
+                    tied[group] = 0;
+                }
+            }
+            negatives += equal_negatives;
+        }
+        let total_pairs = negatives as u128 * (self.rows.len() - negatives) as u128;
+        let within_pairs = sizes
+            .iter()
+            .zip(below)
+            .map(|(&size, neg)| neg as u128 * (size - neg) as u128)
+            .sum();
+        PartitionCounts {
+            total_credit,
+            within_credit,
+            total_pairs,
+            within_pairs,
+        }
     }
 
     // Indexed by positive group, then negative group. A tied pair adds
@@ -208,6 +304,45 @@ impl PairedAucBootstrap {
         &self.keys
     }
 
+    /// Partition first minus second AUC into within- and between-group pairs.
+    ///
+    /// The cached tie blocks are swept once per ranking using O(groups)
+    /// scratch and O(rows + groups) work. No group-pair table is prepared.
+    /// Integer credits are subtracted before conversion to `f64`. This
+    /// describes the supplied fixed predictions, not future fits or selection.
+    ///
+    /// ```
+    /// use sklearn_rust::{array, metrics::PairedAucBootstrap};
+    /// let plan = PairedAucBootstrap::new(
+    ///     &array![0, 0, 1, 1], &array![0., 0., 1., 1.],
+    ///     &array![1., 1., 0., 0.], &[3, 3, 9, 9])?;
+    /// let report = plan.decompose();
+    /// assert_eq!(report.within.conditional_change, None);
+    /// assert_eq!(report.within.pooled_contribution, 0.);
+    /// assert_eq!(report.between.conditional_change, Some(1.));
+    /// # Ok::<_, sklearn_rust::Error>(())
+    /// ```
+    pub fn decompose(&self) -> PairedAucDecomposition {
+        let first = self.first.partition_counts(&self.sizes);
+        let second = self.second.partition_counts(&self.sizes);
+        debug_assert_eq!(first.total_pairs, second.total_pairs);
+        debug_assert_eq!(first.within_pairs, second.within_pairs);
+        // Both credits are at most 2 * positives * negatives, below i128::MAX
+        // when the row count fits a 64-bit usize. Subtract before converting.
+        let total = first.total_credit as i128 - second.total_credit as i128;
+        let within = first.within_credit as i128 - second.within_credit as i128;
+        let between = total - within;
+        PairedAucDecomposition {
+            within: AucPairPartition::new(first.within_pairs, within, first.total_pairs),
+            between: AucPairPartition::new(
+                first.total_pairs - first.within_pairs,
+                between,
+                first.total_pairs,
+            ),
+            total: AucPairPartition::new(first.total_pairs, total, first.total_pairs),
+        }
+    }
+
     /// Prepare the group-pair table for many draws with few groups. Preparing
     /// costs O(rows × groups) and retains O(groups²) counts. Reject more than
     /// 128 groups or more than 16 million row-group combinations per ranking.
@@ -287,6 +422,27 @@ impl AucDrawTable {
     /// Multiplicities use the same ascending group keys as the sorted scan.
     pub fn groups(&self) -> &[usize] {
         &self.keys
+    }
+
+    /// Iterate every ordered cell, including empty cells, without allocation.
+    ///
+    /// Positive-group keys vary slowest and negative-group keys fastest;
+    /// both use the ascending order returned by [`Self::groups`]. Values
+    /// describe the original observations, before any resampling draw.
+    pub fn group_pairs(
+        &self,
+    ) -> impl ExactSizeIterator<Item = AucGroupPair> + DoubleEndedIterator + '_ {
+        let groups = self.keys.len();
+        self.pairs.iter().enumerate().map(move |(index, &change)| {
+            let positive = index / groups;
+            let negative = index % groups;
+            AucGroupPair {
+                positive_group: self.keys[positive],
+                negative_group: self.keys[negative],
+                pairs: self.classes[positive].1 as u128 * self.classes[negative].0 as u128,
+                double_credit_change: change,
+            }
+        })
     }
 
     /// Evaluate one multiplicity vector in O(groups²) time, without scanning rows.
@@ -417,7 +573,43 @@ mod tests {
         assert_eq!(table.difference(&[2, 0])?, Some(1.));
         assert_eq!(table.difference(&[0, 2])?, Some(-1.));
         assert_eq!(table.difference(&[1, 1])?.unwrap().to_bits(), 0);
+        let cells: Vec<_> = table.group_pairs().collect();
+        assert_eq!(cells.len(), 4);
+        assert_eq!(cells[0].pairs, positive as u128 * negative as u128);
+        assert_eq!((cells[0].positive_group, cells[0].negative_group), (0, 0));
+        assert_eq!((cells[2].positive_group, cells[2].negative_group), (1, 0));
+        assert_eq!(
+            (cells[0].double_credit_change, cells[2].double_credit_change),
+            (gap, -gap)
+        );
         assert!(table.difference(&[usize::MAX, 1]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn partition_ratios_preserve_extreme_integer_counts() {
+        let rows = (usize::MAX as u128).min(u64::MAX as u128);
+        let positives = rows / 2;
+        let negatives = rows - positives;
+        let pairs = positives * negatives;
+        let gap = 2 * pairs;
+        assert!(gap <= i128::MAX as u128);
+        let positive = AucPairPartition::new(pairs, gap as i128, pairs);
+        let negative = AucPairPartition::new(pairs, -(gap as i128), pairs);
+        assert_eq!(
+            (positive.conditional_change, positive.pooled_contribution),
+            (Some(1.), 1.)
+        );
+        assert_eq!(
+            (negative.conditional_change, negative.pooled_contribution),
+            (Some(-1.), -1.)
+        );
+        let tiny = AucPairPartition::new(pairs, 1, pairs);
+        assert!(tiny.conditional_change.unwrap() > 0.);
+        let empty = AucPairPartition::new(0, 0, pairs);
+        assert_eq!(
+            (empty.conditional_change, empty.pooled_contribution),
+            (None, 0.)
+        );
     }
 }
