@@ -98,6 +98,8 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `IsotonicRegression` exposes typed constructors, fitted thresholds,
+  predictions and transforms; `fit` preserves subclasses (#166).
 - Python `GridSearchCV` and `RandomizedSearchCV` now default to
   `error_score=np.nan`, reporting failed folds instead of immediately raising.
   Use `error_score="raise"` for the previous behavior; all-failed searches
