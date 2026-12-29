@@ -441,6 +441,11 @@ on rows with zero weight. Python warns when `k` covers every class.
 The [Rust scorer](../src/metrics/top_k.rs) takes zero-based class
 indices and counts competing columns without sorting a row.
 
+If a row has several acceptable actions with different realized costs,
+Rust's `ranked_decision_costs` reports the retained cost and excess for
+each requested shortlist size. See the [five-job comparison](research/decision-cost.md);
+executing additional actions has a separate cost.
+
 ### How much should you trust a probability?
 
 Two classifiers rank four payments in exactly the same order. Both miss

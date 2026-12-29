@@ -11,6 +11,7 @@ mod binary_ranking;
 mod class_scores;
 mod classification_stats;
 mod cluster_bootstrap;
+mod decision_cost;
 pub(crate) mod deviance;
 mod group_auc;
 mod kappa;
@@ -51,6 +52,9 @@ pub mod native {
     pub use super::cluster_bootstrap::{
         AucBootstrapReport, AucDrawTable, AucGroupPair, AucPairPartition, PairedAucBootstrap,
         PairedAucDecomposition,
+    };
+    pub use super::decision_cost::{
+        DecisionCostCutoff, DecisionCostReport, DecisionScoreOrder, ranked_decision_costs,
     };
     pub use super::deviance::{
         d2_tweedie_score, d2_tweedie_score_with_sample_weight, mean_gamma_deviance,
