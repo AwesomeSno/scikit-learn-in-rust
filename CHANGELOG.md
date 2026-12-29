@@ -9,6 +9,10 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Added
 
+- Rust `ranked_decision_costs` reports realized shortlist costs and per-row
+  excess against an observed oracle. See the
+  [five-job example](https://dmoliveira.github.io/scikit-learn-in-rust/research/decision-cost.md)
+  for ranking ties, weights and limitations (#822).
 - Rust paired ROC AUC plans report within- and between-group pair
   contributions and expose directional cells from prepared draw tables.
   The report describes fixed predictions, not future-fit uncertainty (#821).
