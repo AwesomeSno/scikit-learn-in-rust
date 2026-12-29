@@ -3,6 +3,7 @@ import copy
 import itertools
 import math
 import numbers
+import sys
 import traceback
 import warnings
 from bisect import bisect_right
@@ -453,6 +454,18 @@ def _search_ordered(func, tasks, workers):
             yield result
 
 
+def _search_verbosity(value):
+    if not isinstance(value, (bool, np.bool_, int, np.integer)) or value < 0:
+        raise ValueError("verbose must be a nonnegative integer or boolean")
+    return int(value)
+
+
+def _search_duration(seconds):
+    if sys.platform.startswith("win"):
+        seconds = max(0., seconds - .1)
+    return f"{seconds / 60:4.1f}min" if seconds > 60 else f" {seconds:5.1f}s"
+
+
 _Model = TypeVar("_Model")
 _Grid = TypeVar("_Grid", bound="GridSearchCV[Any]")
 _Random = TypeVar("_Random", bound="RandomizedSearchCV[Any]")
@@ -499,6 +512,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
     return_train_score: bool = False
     error_score: float | Literal["raise"] = np.nan  # Also the default for earlier pickles.
     n_jobs: int | np.integer[Any] | None = None  # Also the default for earlier pickles.
+    verbose: int | np.integer[Any] | np.bool_ = 0  # Also the default for earlier pickles.
     scorer_: Callable[..., float]
     multimetric_: bool
     refit: bool
@@ -520,7 +534,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         # objects in the results, but fit fresh steps in every fold and refit.
         return _fresh_estimator(self.estimator).set_params(**_fresh_estimator(params))
 
-    def _evaluate(self, x, y, candidates, splits, routed, scorer, workers):
+    def _evaluate(self, x, y, candidates, splits, routed, scorer, workers, verbose):
         scores = np.empty((len(candidates), len(splits)))
         train_scores = np.empty_like(scores) if self.return_train_score else None
         # Ordered results allow timing storage to be reused one candidate at a time.
@@ -531,8 +545,28 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
 
         def evaluate(task):
             i, j, params, train, test = task
-            result = _fit_score(self._candidate(params), x, y, train, test, routed, scorer,
+            model = self._candidate(params)
+            if verbose > 1:
+                progress = f" {j + 1}/{len(splits)}" if verbose > 2 else ""
+                if verbose > 9:
+                    progress += f"; {i + 1}/{len(candidates)}"
+                prefix = f"[CV{progress}]"
+                description = ", ".join(f"{key}={params[key]}" for key in sorted(params))
+                if verbose > 9:
+                    start = f"{prefix} START {description}"
+                    sys.stdout.write(start + "." * (80 - len(start)) + "\n")
+            result = _fit_score(model, x, y, train, test, routed, scorer,
                                 self.return_train_score, self.error_score, isolate=workers > 1)
+            if verbose > 1:
+                score, training, fit_time, score_time, _ = result
+                details = description + (";" if description else "")
+                if verbose > 2:
+                    score_text = (f"(train={training:.3f}, test={score:.3f})"
+                                  if self.return_train_score else f"{score:.3f}")
+                    details += f", score={score_text}"
+                details += f" total time={_search_duration(fit_time + score_time)}"
+                end = f"{prefix} END "
+                sys.stdout.write(end + "." * (80 - len(end) - len(details)) + details + "\n")
             return i, j, result
 
         tasks = ((i, j, params, train, test) for i, params in enumerate(candidates)
@@ -569,6 +603,7 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         return results, len(splits)
 
     def _run_search(self, X, y, candidates, groups, fit_params):
+        verbose = _search_verbosity(self.verbose)
         if not isinstance(self.return_train_score, (bool, np.bool_)):
             raise ValueError("return_train_score must be a boolean")
         if not (isinstance(self.error_score, numbers.Real)
@@ -585,7 +620,10 @@ class _BaseSearchCV(_Estimator, Generic[_Model]):
         if not params:
             raise ValueError("Expected at least one candidate")
         x, splits = _search_splits(self.cv, x, y, classifier=classifier, groups=groups)
-        results, count = self._evaluate(x, y, params, splits, routed, scorer, workers)
+        if verbose:
+            print(f"Fitting {len(splits)} folds for each of {len(params)} candidates, "
+                  f"totalling {len(splits) * len(params)} fits")
+        results, count = self._evaluate(x, y, params, splits, routed, scorer, workers, verbose)
         del splits  # Release explicit fold snapshots before refitting.
         # Select from the reported ranks, including the all-undefined tie.
         best = int(results["rank_test_score"].argmin())
@@ -695,18 +733,22 @@ class GridSearchCV(_BaseSearchCV[_Model]):
     The default runs folds serially; ``n_jobs`` bounds concurrent thread jobs.
     Parallel folds copy their inputs and fit arguments before calling a fresh
     estimator. Custom copy hooks and global state may still share objects.
+    ``verbose`` reports cross-validation progress; parallel messages can
+    appear in a different order from the results table.
     """
     _params = ("estimator", "param_grid", "scoring", "cv", "refit", "return_train_score", "n_jobs",
-               "error_score")
+               "error_score", "verbose")
 
     def __init__(self, estimator: _Model, param_grid: _Space, *, scoring: _Scoring = None,
                  cv: Any = None, refit: bool = True, return_train_score: bool = False,
-                 n_jobs: int | np.integer[Any] | None = None, error_score: float | Literal["raise"] = np.nan):
+                 n_jobs: int | np.integer[Any] | None = None, error_score: float | Literal["raise"] = np.nan,
+                 verbose: int | np.integer[Any] | np.bool_ = 0):
         self.estimator = estimator
         self.param_grid = param_grid
         self.scoring = scoring
         self.n_jobs = n_jobs
         self.error_score = error_score
+        self.verbose = verbose
         self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit
@@ -786,22 +828,26 @@ class RandomizedSearchCV(_BaseSearchCV[_Model]):
 
     ``n_jobs`` bounds concurrent thread jobs. Parallel folds copy their inputs
     and fit arguments; custom copy hooks and global state may still share objects.
+    ``verbose`` reports cross-validation progress; parallel messages can
+    appear in a different order from the results table.
     """
     _params = ("estimator", "param_distributions", "n_iter", "scoring", "cv", "refit",
-               "random_state", "return_train_score", "n_jobs", "error_score")
+               "random_state", "return_train_score", "n_jobs", "error_score", "verbose")
 
     def __init__(self, estimator: _Model, param_distributions: _Space, *,
                  n_iter: int | np.integer[Any] = 10, scoring: _Scoring = None,
                  cv: Any = None, refit: bool = True,
                  random_state: int | np.integer[Any] | np.random.RandomState | None = None,
                  return_train_score: bool = False, n_jobs: int | np.integer[Any] | None = None,
-                 error_score: float | Literal["raise"] = np.nan):
+                 error_score: float | Literal["raise"] = np.nan,
+                 verbose: int | np.integer[Any] | np.bool_ = 0):
         self.estimator = estimator
         self.param_distributions = param_distributions
         self.n_iter = n_iter
         self.scoring = scoring
         self.n_jobs = n_jobs
         self.error_score = error_score
+        self.verbose = verbose
         self.return_train_score = return_train_score
         self.cv = cv
         self.refit = refit

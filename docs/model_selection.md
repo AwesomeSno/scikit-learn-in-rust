@@ -767,6 +767,14 @@ containers, estimator clone or copy hooks, or global state may still share
 objects, so custom estimators and scorers must be thread-safe.
 [Check overlap, bounds and isolation](../tests/test_search_parallel.py).
 
+Both searches are silent by default. Set `verbose=1` to print the number
+of folds and candidates, `verbose=2` for each completed fold, or `verbose=3`
+to include fold numbers and scores. With `verbose=10`, start messages also
+show candidate numbers. Parallel messages can arrive in a different order
+from the results table. They include parameter values, so treat the output
+as part of your application logs. [Compare the progress levels](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/tests/test_search_verbose.py)
+with scikit-learn.
+
 For a precomputed kernel, pass the square training matrix to `fit`.
 For `KernelRidge(kernel="precomputed")` or a pipeline starting with
 `KernelCenterer`, each fold trains on

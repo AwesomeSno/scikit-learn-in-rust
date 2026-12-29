@@ -98,6 +98,8 @@ bindings. **Unreleased** collects changes on `main` since the last tag.
 
 ### Changed
 
+- Python `GridSearchCV` and `RandomizedSearchCV` accept `verbose` for
+  cross-validation progress, including fold scores when requested (#167).
 - Python `IsotonicRegression` exposes typed constructors, fitted thresholds,
   predictions and transforms; `fit` preserves subclasses (#166).
 - Python `GridSearchCV` and `RandomizedSearchCV` now default to
