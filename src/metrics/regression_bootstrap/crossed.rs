@@ -12,6 +12,27 @@ struct Cell {
     totals: Totals,
 }
 
+/// Fixed-forecast change after excluding one observed crossed intersection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossedIntersectionOmission {
+    pub left_key: usize,
+    pub right_key: usize,
+    pub omitted_rows: usize,
+    pub retained_rows: usize,
+    /// `None` means that no observations remain.
+    pub change: Option<RegressionChange>,
+}
+
+/// Fixed-forecast change after excluding one key on either axis.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrossedAxisOmission {
+    pub key: usize,
+    pub omitted_rows: usize,
+    pub retained_rows: usize,
+    /// `None` means that no observations remain.
+    pub change: Option<RegressionChange>,
+}
+
 /// Paired MAE and RMSE changes for two independently resampled group axes.
 ///
 /// Only observed intersections are retained. Each sampled intersection is
@@ -28,6 +49,7 @@ pub struct CrossedPairedRegressionBootstrap {
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
     cells: Vec<Cell>,
+    total: Totals,
     unit: i32,
     observed: RegressionChange,
 }
@@ -84,6 +106,7 @@ impl CrossedPairedRegressionBootstrap {
             left_keys,
             right_keys,
             cells,
+            total: all,
             unit,
             observed,
         })
@@ -107,6 +130,102 @@ impl CrossedPairedRegressionBootstrap {
     /// Changes on the original sessions with each axis key included once.
     pub fn observed(&self) -> RegressionChange {
         self.observed
+    }
+
+    fn without(&self, omitted: &Totals) -> Result<Option<RegressionChange>> {
+        let rows = self.total.rows - omitted.rows;
+        if rows == 0 {
+            return Ok(None);
+        }
+        let retained = Totals {
+            rows,
+            absolute_gap: &self.total.absolute_gap - &omitted.absolute_gap,
+            squared: [
+                &self.total.squared[0] - &omitted.squared[0],
+                &self.total.squared[1] - &omitted.squared[1],
+            ],
+        };
+        retained.change(self.unit).map(Some)
+    }
+
+    /// Leave out each observed intersection, in ascending `(left, right)` order.
+    ///
+    /// Each item reports the original keys and row counts. A single-cell
+    /// dataset gives `None` for its empty remainder. A nonrepresentable
+    /// nonempty change is an error for that item; later items can still be
+    /// inspected. Exact cell totals are subtracted before conversion; no raw
+    /// observations are rescanned.
+    ///
+    /// ```
+    /// use sklearn_rust::{array, metrics::CrossedPairedRegressionBootstrap};
+    /// let plan = CrossedPairedRegressionBootstrap::new(
+    ///     &array![0., 0., 0.], &array![4., 2., 4.], &array![1., 3., 1.],
+    ///     &[7, 9, 7], &[3, 3, 3])?;
+    /// let first = plan.leave_one_intersection_out().next().unwrap()?;
+    /// assert_eq!((first.left_key, first.right_key), (7, 3));
+    /// assert_eq!((first.omitted_rows, first.retained_rows), (2, 1));
+    /// assert_eq!(first.change.unwrap().mae, -1.);
+    /// # Ok::<_, sklearn_rust::Error>(())
+    /// ```
+    pub fn leave_one_intersection_out(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Result<CrossedIntersectionOmission>> + '_ {
+        self.cells.iter().map(move |cell| {
+            Ok(CrossedIntersectionOmission {
+                left_key: self.left_keys[cell.left],
+                right_key: self.right_keys[cell.right],
+                omitted_rows: cell.totals.rows,
+                retained_rows: self.total.rows - cell.totals.rows,
+                change: self.without(&cell.totals)?,
+            })
+        })
+    }
+
+    fn axis_omissions(
+        &self,
+        left: bool,
+    ) -> impl ExactSizeIterator<Item = Result<CrossedAxisOmission>> + '_ {
+        let keys = if left {
+            &self.left_keys
+        } else {
+            &self.right_keys
+        };
+        let mut totals: Vec<_> = keys.iter().map(|_| Totals::default()).collect();
+        for cell in &self.cells {
+            let index = if left { cell.left } else { cell.right };
+            // Each axis total is a subset of the checked original total.
+            totals[index].add(&cell.totals, 1);
+        }
+        keys.iter().copied().zip(totals).map(move |(key, omitted)| {
+            Ok(CrossedAxisOmission {
+                key,
+                omitted_rows: omitted.rows,
+                retained_rows: self.total.rows - omitted.rows,
+                change: self.without(&omitted)?,
+            })
+        })
+    }
+
+    /// Leave out each observed left-axis key, in ascending key order.
+    ///
+    /// Constructing the iterator aggregates cells once into O(left keys)
+    /// temporary totals. Empty remainders and nonrepresentable changes
+    /// follow [`Self::leave_one_intersection_out`].
+    pub fn leave_one_left_out(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Result<CrossedAxisOmission>> + '_ {
+        self.axis_omissions(true)
+    }
+
+    /// Leave out each observed right-axis key, in ascending key order.
+    ///
+    /// Constructing the iterator aggregates cells once into O(right keys)
+    /// temporary totals. Empty remainders and nonrepresentable changes
+    /// follow [`Self::leave_one_intersection_out`].
+    pub fn leave_one_right_out(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Result<CrossedAxisOmission>> + '_ {
+        self.axis_omissions(false)
     }
 
     /// Evaluate one pair of axis multiplicity vectors.

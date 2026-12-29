@@ -72,6 +72,57 @@ rejection controls. A local one-thread debug run had maximum absolute error
 `5.329e-15` against a `1e-12` tolerance. These examples check the
 calculation, not real-world forecast quality.
 
+## What if one observed intersection is removed?
+
+Two nonadjacent sessions below share depot 0 and vehicle 0. Every single-axis
+omission still favors the candidate, but excluding that whole intersection
+reverses both changes:
+
+```rust
+use sklearn_rust::{array, metrics::CrossedPairedRegressionBootstrap, Result};
+
+fn main() -> Result<()> {
+    let actual = array![30.,30.,30.,30.,30.,30.,30.];
+    let incumbent = array![37.,32.,32.,37.,32.,32.,37.];
+    let candidate = array![32.,36.,36.,32.,32.,32.,32.];
+    let left = [0,0,1,1,1,2,0];
+    let right = [0,1,0,1,2,1,0];
+    let plan = CrossedPairedRegressionBootstrap::new(
+        &actual, &incumbent, &candidate, &left, &right,
+    )?;
+    assert_eq!(plan.observed().mae, 1.);
+    let omitted = plan.leave_one_intersection_out().next().unwrap()?;
+    assert_eq!((omitted.left_key, omitted.right_key), (0, 0));
+    assert_eq!((omitted.omitted_rows, omitted.retained_rows), (2, 5));
+    let change = omitted.change.unwrap();
+    assert!((change.mae + 3. / 5.).abs() < 1e-14 && change.rmse < 0.);
+    Ok(())
+}
+```
+
+| Retained sessions | Rows | MAE change | RMSE change |
+|---|---:|---:|---:|
+| All | 7 | +1.000000 | +1.200219 |
+| Exclude depot 0 | 4 | +0.250000 | +0.441023 |
+| Exclude vehicle 0 | 4 | +0.250000 | +0.441023 |
+| Exclude only (0, 0) | 5 | −0.600000 | −0.493229 |
+
+`leave_one_intersection_out` walks only observed cells, ordered by their
+original left and right keys. `leave_one_left_out` and `leave_one_right_out`
+walk the respective ascending axis keys. Each fallible iterator item
+contains omitted and retained row counts and an optional change; an empty
+remainder is `None`, while a nonrepresentable nonempty change is an error.
+Each output keeps one copy of every other session.
+
+The plan retains exact totals for the whole sample and each observed cell.
+Axis iterators aggregate those cells once into per-axis scratch. Each
+omission subtracts exact totals before converting, using memory proportional
+to observed cells and axes rather than a Cartesian grid. This is a
+fixed-forecast sensitivity check; it does not estimate what retraining after
+an omission would do.
+[Independent filtering checks](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/benchmarks/check_crossed_omissions.py)
+compare every reported omission on invented rows.
+
 ## Arithmetic and interpretation
 
 Finite inputs are accumulated in exact binary units, reusing the numerical

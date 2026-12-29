@@ -7,7 +7,9 @@ use num_bigint::{BigInt, Sign};
 use std::{cmp::Ordering, collections::BTreeMap};
 
 mod crossed;
-pub use crossed::CrossedPairedRegressionBootstrap;
+pub use crossed::{
+    CrossedAxisOmission, CrossedIntersectionOmission, CrossedPairedRegressionBootstrap,
+};
 
 #[cfg(test)]
 mod tests;

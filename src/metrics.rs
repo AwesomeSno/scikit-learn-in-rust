@@ -74,8 +74,8 @@ pub mod native {
     };
     pub use super::probability::{ProbabilityLoss, probability_loss};
     pub use super::regression_bootstrap::{
-        CrossedPairedRegressionBootstrap, PairedRegressionBootstrap, RegressionBootstrapReport,
-        RegressionChange,
+        CrossedAxisOmission, CrossedIntersectionOmission, CrossedPairedRegressionBootstrap,
+        PairedRegressionBootstrap, RegressionBootstrapReport, RegressionChange,
     };
     pub use super::regression_stats::{
         RegressionMetric, RegressionStats, explained_variance_score,
