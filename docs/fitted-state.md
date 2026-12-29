@@ -113,7 +113,10 @@ The [round-trip tests](../tests/test_fitted_state.py) cover `pickle`,
   fewer axes than requested, including zero.
 - `KernelRidge` keeps the fitted kernel, training basis and response shape.
   `IsotonicRegression` keeps the ends of each plateau and the fitted
-  policy for queries outside the training range.
+  policy for queries outside the training range. Its Python constructor,
+  fitted thresholds, predictions and transforms are typed, and `fit`
+  preserves subclasses. The [downstream caller](https://github.com/dmoliveira/scikit-learn-in-rust/blob/main/benchmarks/isotonic_types.py)
+  checks Python 3.10 and 3.12 types.
 - The classifier and regressor versions of `DecisionTree`, `ExtraTree`,
   `RandomForest` and `ExtraTrees` keep their leaf IDs, feature importances
   and [out-of-bag votes](#when-does-zero-mean-no-votes).
